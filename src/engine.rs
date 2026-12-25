@@ -84,10 +84,12 @@ async fn send(email: &Email) -> laravel::Result<SentMessage> {
     let test: Option<Test> = email.option()?;
     let also = test.map(|test| test.connection);
     let place = log::Place::of_this_task().await?;
-    let mut known = match BEFORE.try_with(Clone::clone) {
-        Ok(before) => Some(Ok(Some(before))),
-        Err(_) if place.is_asked_here() => Some(store::settled(also).await),
-        Err(_) => None,
+    let before = BEFORE.try_with(Clone::clone).ok();
+    let is_word = before.is_some();
+    let mut known = match before {
+        Some(before) => Some(Ok(Some(before))),
+        None if place.is_asked_here() => Some(store::settled(also).await),
+        None => None,
     };
     let mut place = Some(place);
     let begun = Instant::now();
@@ -97,6 +99,7 @@ async fn send(email: &Email) -> laravel::Result<SentMessage> {
             test,
             known: known.take(),
             in_transaction: place.as_ref().is_some_and(log::Place::is_in_transaction),
+            is_first: is_word || test.is_some() || Private::marks(email),
             begun,
         };
         match work::to_its_end(delivery.run(place.take())).await? {
@@ -118,6 +121,10 @@ struct Delivery {
     /// The settings and connections, when they are known already: see [`store::settled`].
     known: Option<laravel::Result<Option<State>>>,
     in_transaction: bool,
+    /// Whether it goes before the ordinary mails: a private one, which somebody waits for; a test email,
+    /// with which a connection is mended; and the word that where mail goes was changed, which whoever
+    /// changed it could hold back with a flood of others.
+    is_first: bool,
     begun: Instant,
 }
 
@@ -185,7 +192,7 @@ impl Delivery {
             }
         }
 
-        Next::Ended(through(&mailer, email, choices, &named, place, self.begun).await)
+        Next::Ended(through(&mailer, email, choices, &named, place, self.is_first, self.begun).await)
     }
 }
 
@@ -220,12 +227,13 @@ async fn through(
     choices: &Choices,
     named: &[Named<'_>],
     place: log::Place,
+    is_first: bool,
     begun: Instant,
 ) -> laravel::Result<SentMessage> {
     let letter = Letter::new(email, sender(choices, email.from(), &laravel::config().mail.from));
     let turn = Turn {
         patience: patience(letter.weight().await, named.len(), begun.elapsed()),
-        is_first: Private::marks(email) || email.option::<Test>().is_ok_and(|test| test.is_some()),
+        is_first,
     };
 
     let mut tried = Vec::with_capacity(named.len());
@@ -276,8 +284,7 @@ async fn through(
 struct Turn {
     /// How long there is for it.
     patience: Duration,
-    /// Whether it goes before the ordinary mails: a private one, which somebody waits for, and a test
-    /// email, with which a connection is mended.
+    /// Whether it goes before the ordinary mails, as in [`Delivery`].
     is_first: bool,
 }
 
@@ -313,7 +320,7 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
         if !(failure.is_busy() && turn.is_first) || tokio::time::Instant::now() + PAUSE * 2 > end {
             return Err(failure
                 .without(letter.subject())
-                .without_secrets(service.secrets().map(|field| settings.get(&field.key))));
+                .without_secrets(service.secrets_in(&settings)));
         }
         tokio::time::sleep(PAUSE).await;
     }

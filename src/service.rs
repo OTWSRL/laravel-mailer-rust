@@ -262,15 +262,13 @@ impl Failure {
     /// The same without the words that repeat one of `secrets`: whoever reads them may not be who typed
     /// it.
     pub(crate) fn without_secrets<'a>(mut self, secrets: impl Iterator<Item = &'a str>) -> Self {
-        for secret in secrets {
-            if self.said.as_ref().is_some_and(|said| secret::is_in(said, secret)) {
-                self.said = Some("words that repeat the password or key, so they aren't shown.".to_owned());
-            }
-            // A shorter one may well stand in a sentence that has nothing to do with it.
-            if secret.len() >= secret::PART && secret::is_in(&self.why, secret) {
-                self.why = "It gave a reason that repeats the password or key, so it isn't shown.".to_owned();
-            }
+        let secrets: Vec<&str> = secrets.collect();
+        if let Some(said) = &self.said
+            && secrets.iter().any(|secret| secret::is_in(said, secret))
+        {
+            self.said = Some("words that repeat the password or key, so they aren't shown.".to_owned());
         }
+        self.why = not_repeating(self.why, secrets.into_iter());
 
         self
     }
@@ -325,6 +323,16 @@ pub(crate) fn in_a_line(text: &str) -> String {
         .collect();
 
     plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The reason `why`, or a word in its place when it repeats one of `secrets`.
+fn not_repeating<'a>(why: String, mut secrets: impl Iterator<Item = &'a str>) -> String {
+    // A shorter one may well stand in a sentence that has nothing to do with it.
+    if secrets.any(|secret| secret.len() >= secret::PART && secret::is_in(&why, secret)) {
+        return "It gave a reason that repeats the password or key, so it isn't shown.".to_owned();
+    }
+
+    why
 }
 
 /// `text` in one line of plain letters, no longer than what is kept.
@@ -393,11 +401,12 @@ impl Problem {
         }
     }
 
-    /// The same with no more words than a person reads: a service may have put a whole answer in.
-    fn in_short(self) -> Self {
+    /// The same with no more words than a person reads, for a service may have put a whole answer in,
+    /// and with none that repeat one of `secrets`: a kept one is judged whoever changes something else.
+    fn without_secrets<'a>(self, secrets: impl Iterator<Item = &'a str>) -> Self {
         Self {
             field: self.field.map(|key| key.chars().take(LONGEST).collect()),
-            why: cleaned(&self.why),
+            why: not_repeating(cleaned(&self.why), secrets),
         }
     }
 
@@ -468,7 +477,9 @@ impl Offered {
         });
         let late = || format!("it took more than {} seconds", JUDGING.as_secs());
         let why = match tokio::time::timeout(JUDGING, judging).await {
-            Ok(Ok(Ok(Ok(judged)))) => return judged.map_err(Problem::in_short),
+            Ok(Ok(Ok(Ok(judged)))) => {
+                return judged.map_err(|problem| problem.without_secrets(self.secrets_in(settings)));
+            }
             Ok(Ok(Ok(Err(error)))) => {
                 // It may quote what it was handed, so only its kind is said.
                 format!("it failed with the status {}", error.status().as_u16())
@@ -505,6 +516,11 @@ impl Offered {
     /// The fields that hold its passwords and keys.
     pub(crate) fn secrets(&self) -> impl Iterator<Item = &Field> {
         self.fields.iter().filter(|field| is_secret(field))
+    }
+
+    /// Its passwords and keys in `settings`.
+    pub(crate) fn secrets_in<'a>(&self, settings: &'a Settings) -> impl Iterator<Item = &'a str> {
+        self.secrets().map(|field| settings.get(&field.key))
     }
 }
 

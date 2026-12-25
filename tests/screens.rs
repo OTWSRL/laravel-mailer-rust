@@ -303,6 +303,10 @@ async fn a_service_that_can_not_judge_stops_the_save_and_nothing_else() -> larav
             (Mood::Panics, "couldn't be checked now, so nothing was saved"),
             (Mood::Refuses, "The pigeons are on strike."),
             (Mood::Unsure, "What is this?"),
+            (
+                Mood::Quotes,
+                "a reason that repeats the password or key, so it isn't shown",
+            ),
             (Mood::Rambles, "Coo Coo Coo"),
         ] {
             world.state().judging = mood;
@@ -977,6 +981,39 @@ async fn everybody_who_manages_users_is_told_and_switching_mail_off_first_hides_
         browser.save(SETTINGS, PASSWORD, &[("from_name", "Somebody")]).await;
         assert_eq!(said(browser.last()), "");
         until(async || world.asked() >= 2).await;
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever changes where mail goes could have the site's own contact form send all it can beside it.
+#[laravel::test]
+async fn the_word_to_the_managers_waits_behind_no_flood() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        account("Bo", "administrator").await?;
+        choose(Some(loft("Coop").await?), None).await?;
+        world.loft("Coop", Mood::Crowded);
+        world.state().room = Some(3);
+        let mut browser = Browser::of(&app, &ada).await;
+        let mut flood: Vec<_> = Vec::new();
+        for _ in 0..24 {
+            flood.push(laravel::task::spawn(async {
+                laravel::mail::to("office@example.test").send(note("Contact")).await
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        browser.save(SETTINGS, PASSWORD, &[("from_name", "Somebody")]).await;
+        assert_eq!(said(browser.last()), "");
+        for mail in flood {
+            let _ = mail.await;
+        }
+        let is_word = |one: &&common::Arrived| one.text.contains("changed how Acme Site");
+        let told = world.arrived().iter().filter(is_word).count();
+        assert_eq!(told, 2, "it waited in vain");
 
         Ok(())
     })

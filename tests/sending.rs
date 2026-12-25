@@ -420,19 +420,22 @@ async fn settings_that_are_locked_are_waited_for_three_seconds_and_hold_no_conne
         let (free, is_free) = oneshot::channel::<()>();
         laravel::task::background(hold(lock, locked, is_free))?;
         is_locked.await.expect("it is locked");
-        let began = Instant::now();
-        let codes = join_all((0..30).map(|_| laravel::task::spawn(code())));
-        let page = async {
-            sleep(Duration::from_millis(500)).await;
+        // What the first of them asked still stands behind the lock when the next ones come.
+        for _ in 0..4 {
             let began = Instant::now();
-            rows("accounts").await.map(|_| began.elapsed())
-        };
-        let (codes, page) = tokio::join!(codes, page);
-        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
-        assert!(page? < Duration::from_millis(500), "somebody else's page waits");
-        for one in codes {
-            let why = format!("{:#}", one?.unwrap_err());
-            assert!(why.contains("the mail settings can't be read"), "{why}");
+            let codes = join_all((0..30).map(|_| laravel::task::spawn(code())));
+            let page = async {
+                sleep(Duration::from_millis(500)).await;
+                let began = Instant::now();
+                rows("accounts").await.map(|_| began.elapsed())
+            };
+            let (codes, page) = tokio::join!(codes, page);
+            assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+            assert!(page? < Duration::from_millis(500), "somebody else's page waits");
+            for one in codes {
+                let why = format!("{:#}", one?.unwrap_err());
+                assert!(why.contains("the mail settings can't be read"), "{why}");
+            }
         }
         drop(free);
         assert_eq!(world.asked(), 0);

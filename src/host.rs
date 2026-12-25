@@ -131,7 +131,7 @@ async fn looked_up(host: &str, port: u16, own: bool) -> Option<Vec<SocketAddr>> 
     }
     let found = found(host, None).await;
 
-    match judged(found, own) {
+    match judged(found, own, is_this_machine) {
         Ok(found) => Some(
             found
                 .into_iter()
@@ -229,7 +229,7 @@ impl Resolve for Names {
             let judged = match own {
                 None if found.is_empty() => Err("its name could not be looked up"),
                 None => Ok(found),
-                Some(own) => judged(found, own),
+                Some(own) => judged(found, own, is_this_machine),
             };
             let addresses = judged.map_err(|why| {
                 tracing::warn!(host, "Email: an address was refused: {why}");
@@ -256,12 +256,12 @@ pub(crate) fn may_be_asked(host: &str, port: u16, inside: &Inside) -> bool {
 
 /// What a name's addresses say of it: every one of them has to be public, unless the server is
 /// one's own. A name that stands for one public address and one inside is refused, since nobody
-/// chooses which is connected to.
-fn judged(found: Vec<IpAddr>, own: bool) -> Result<Vec<IpAddr>, &'static str> {
+/// chooses which is connected to. `is_ours` tells the addresses of this machine, a public one too.
+fn judged(found: Vec<IpAddr>, own: bool, is_ours: impl Fn(IpAddr) -> bool) -> Result<Vec<IpAddr>, &'static str> {
     if found.is_empty() || found.len() > MOST_ADDRESSES {
         return Err("its name could not be looked up, or stands for too many addresses");
     }
-    if !own && !found.iter().all(|found| is_public(*found) && !is_this_machine(*found)) {
+    if !own && !found.iter().all(|found| is_public(*found) && !is_ours(*found)) {
         return Err(
             "its name leads to this server's own machine or network. If it is a server of your own, name it in \
              MAILER_HOSTS_INSIDE",
@@ -472,23 +472,29 @@ mod tests {
     fn a_name_is_judged_by_every_address_it_stands_for() {
         let at =
             |addresses: &[&str]| -> Vec<IpAddr> { addresses.iter().map(|address| address.parse().unwrap()).collect() };
+        let no_ours = |_| false;
 
-        assert!(judged(at(&["1.1.1.1", "2606:4700:4700::1111"]), false).is_ok());
+        assert!(judged(at(&["1.1.1.1", "2606:4700:4700::1111"]), false, no_ours).is_ok());
         for found in [
             at(&["127.0.0.1"]),
             at(&["1.1.1.1", "10.0.0.5"]),
             at(&["1.1.1.1", "::1"]),
         ] {
             assert!(
-                judged(found.clone(), false)
+                judged(found.clone(), false, no_ours)
                     .unwrap_err()
                     .contains("own machine or network"),
                 "{found:?}"
             );
-            assert_eq!(judged(found.clone(), true), Ok(found));
+            assert_eq!(judged(found.clone(), true, no_ours), Ok(found));
         }
-        assert!(judged(Vec::new(), true).is_err());
-        assert!(judged(at(&["1.1.1.1"; 33]), false).is_err());
+        assert!(judged(Vec::new(), true, no_ours).is_err());
+        assert!(judged(at(&["1.1.1.1"; 33]), false, no_ours).is_err());
+
+        let ours = |address: IpAddr| address == Ipv4Addr::new(1, 1, 1, 1);
+        assert!(judged(at(&["1.0.0.1"]), false, ours).is_ok());
+        assert!(judged(at(&["1.0.0.1", "1.1.1.1"]), false, ours).is_err());
+        assert!(judged(at(&["1.1.1.1"]), true, ours).is_ok());
     }
 
     #[test]

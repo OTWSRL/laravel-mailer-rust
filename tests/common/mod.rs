@@ -250,7 +250,11 @@ impl Service for Pigeons {
                 Ok(Err(Problem::field("loft", "No pigeon knows that loft.")))
             }
             Mood::Well => Ok(Ok(())),
-            Mood::Refuses | Mood::Quotes => Ok(Err(Problem::form("The pigeons are on strike."))),
+            Mood::Refuses => Ok(Err(Problem::form("The pigeons are on strike."))),
+            Mood::Quotes => Ok(Err(Problem::field(
+                "whistle",
+                format!("Nobody hears {whistle} up here."),
+            ))),
             // A field nobody has.
             Mood::Unsure => Ok(Err(Problem::field("_form\"><script>", "What is this?"))),
             Mood::Rambles => Ok(Err(Problem::form("Coo ".repeat(5_000_000)))),
