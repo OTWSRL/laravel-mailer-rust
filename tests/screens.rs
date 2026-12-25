@@ -485,6 +485,41 @@ async fn who_stops_being_a_manager_while_a_change_is_on_its_way_does_not_make_it
     .await
 }
 
+/// The same with "Delete all", for somebody who may read the log still and manage email no more.
+#[laravel::test]
+async fn who_may_manage_email_no_more_deletes_nothing_that_was_on_its_way() -> laravel::Result<()> {
+    keep_the_log();
+    let world = World::default();
+    let app = with(&world).with_env("BCRYPT_ROUNDS", "10").create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        role_with("reader", &[READ_MAIL_LOG]).await?;
+        choose(Some(loft("Coop").await?), None).await?;
+        send("The first").await?;
+        let browser = Browser::of(&app, &ada).await;
+        let clear = async |password: &str| {
+            let body = json!({ "action": "clear", "password": serde_json::to_string(password).unwrap() });
+            browser.cookies(app.post(format!("{LOG}/card"))).json(body).await
+        };
+        let begun = std::time::Instant::now();
+        clear("not my password").await;
+        let check = begun.elapsed();
+        let dismissed = async {
+            tokio::time::sleep(check / 2).await;
+            ada.sync_roles(["reader"]).await
+        };
+        let (answer, dismissed) = futures_util::join!(clear(PASSWORD), dismissed);
+        dismissed?;
+
+        answer.assert_status(403);
+        let cleared_to: Option<i64> = db::table("mailer_settings").value("cleared_to").await?;
+        assert_eq!(cleared_to, Some(0));
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn a_change_made_while_the_password_is_checked_is_not_written_over() -> laravel::Result<()> {
     let world = World::default();
@@ -987,28 +1022,40 @@ async fn everybody_who_manages_users_is_told_and_switching_mail_off_first_hides_
     .await
 }
 
-/// Whoever changes where mail goes could have the site's own contact form send all it can beside it.
+/// Whoever changes where mail goes could have the site's own contact form send all it can beside it. And
+/// whoever mends a connection beside such a crowd sees whether it works.
 #[laravel::test]
-async fn the_word_to_the_managers_waits_behind_no_flood() -> laravel::Result<()> {
+async fn the_word_to_the_managers_and_a_test_wait_behind_no_flood() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
         let ada = account("Ada", "administrator").await?;
         account("Bo", "administrator").await?;
-        choose(Some(loft("Coop").await?), None).await?;
+        let coop = loft("Coop").await?;
+        choose(Some(coop), None).await?;
         world.loft("Coop", Mood::Crowded);
         world.state().room = Some(3);
         let mut browser = Browser::of(&app, &ada).await;
-        let mut flood: Vec<_> = Vec::new();
-        for _ in 0..24 {
-            flood.push(laravel::task::spawn(async {
-                laravel::mail::to("office@example.test").send(note("Contact")).await
-            }));
+        let flood = async || {
+            let one = || async { laravel::mail::to("office@example.test").send(note("Contact")).await };
+            let sent: Vec<_> = (0..24).map(|_| laravel::task::spawn(one())).collect();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+            sent
+        };
+
+        let crowd = flood().await;
+        browser
+            .press(&card(&edit(coop)), "test", json!({ "to": "bo@example.test" }))
+            .await
+            .assert_ok();
+        for mail in crowd {
+            let _ = mail.await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let crowd = flood().await;
         browser.save(SETTINGS, PASSWORD, &[("from_name", "Somebody")]).await;
         assert_eq!(said(browser.last()), "");
-        for mail in flood {
+        for mail in crowd {
             let _ = mail.await;
         }
         let is_word = |one: &&common::Arrived| one.text.contains("changed how Acme Site");

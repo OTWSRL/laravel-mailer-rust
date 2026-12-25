@@ -27,7 +27,7 @@ async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> lara
         _ => return Ok(()),
     };
     let world = World::default();
-    let app = apart(&world, "readers", |builder| builder).await;
+    let app = apart(&world, "readers", |builder| builder.with_env("APP_DEBUG", "false")).await;
     app.scope(async || {
         role_with("reader", &[READ_MAIL_LOG]).await?;
         let (bob, eve) = (account("Bob", "reader").await?, account("Eve", "reader").await?);
@@ -82,6 +82,8 @@ async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> lara
         );
         for tab in &tabs {
             tab.assert_status(429);
+            // The error page, as a person reads it.
+            assert!(tab.text().contains("being searched already"), "{}", tab.text());
         }
         hers.assert_ok();
         assert!(
