@@ -10,6 +10,7 @@ use mail_builder::headers::address::Address as Written;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::http;
+use crate::log::lowered;
 use crate::service::{Failure, cleaned, in_a_line};
 
 /// The most the files of one mail may weigh together, in bytes. The framework's own limit for a
@@ -191,6 +192,13 @@ impl<'a> Letter<'a> {
     #[must_use]
     pub fn to(&self) -> &[Address] {
         self.email.to()
+    }
+
+    /// The first address it is for, in small letters.
+    pub(crate) fn whom(&self) -> String {
+        let all = [self.email.to(), self.email.cc(), self.email.bcc()];
+
+        lowered(all.concat().first().map_or("", Address::email))
     }
 
     /// Who gets a copy that the others see.

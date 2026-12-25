@@ -108,7 +108,8 @@ twice.
 - **When the backup fails too, the mail fails,** and whoever sent it gets the error. It never goes to the application's own
   mailer instead: with `log` that would write a sign-in code into the application's log.
 - **It takes twelve seconds at most:** six for each, or twelve for a connection without a backup, and one more for each
-  1.5 megabytes of files, up to 25. The log's entry has two seconds of its own. So somebody who waits for a code waits for
+  1.5 megabytes of files, up to 25, and [its place in the line](#many-at-once) where many are sent at once. After fifty
+  seconds it has failed in any case. The log's entry has two seconds of its own. So somebody who waits for a code waits for
   less than the fifteen seconds they are given. An ordinary mail that was handed over and has no answer yet is waited for
   longer, 25 seconds at most: a slow answer is no reason to send it a second time.
 - **A mail goes its way to the end,** and so does its entry in the log, when whoever sent it leaves, and past a transaction
@@ -126,8 +127,13 @@ A mail server takes a few calls at a time from one sender and turns the others a
 each copy of the application: three for SMTP unless its form says another number under "Emails at once", and ten for a
 service that is asked over HTTP. All of them but one are for ordinary mails. A mail with the private mark, such as a sign-in
 code or a link to a new password, may take the last one too and goes before those that wait, so a contact form that somebody
-sends a thousand times doesn't hold a code back. A mail waits for a place for half of its time at most. Then it is the
-backup's turn, or the queue's.
+sends a thousand times doesn't hold a code back. Of several private mails that wait the newest goes first, and one address
+never has all places: a page that sends a link to whoever types an address can be flooded too.
+
+A mail waits for a place for half of its time at most. Then it is the backup's turn, or the queue's. An ordinary one waits
+for up to fifteen seconds at its last connection. **What comes in bursts belongs into the queue:** `mail::to(..).queue(..)`.
+When hundreds of mails are sent at once with `send(..)`, those for whom there is no room in time fail, and whoever waits for
+the page gets the error. Queued, they are tried again.
 
 ### When a mail can come twice
 

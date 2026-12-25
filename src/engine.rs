@@ -11,6 +11,7 @@ use laravel_queue::queue::delivery::Refused;
 use otwdesign_admin::mail::Private;
 use serde::{Deserialize, Serialize};
 
+use crate::gate::Asks;
 use crate::letter::Letter;
 use crate::log::{self, Outcome, Status};
 use crate::notice;
@@ -39,8 +40,16 @@ const PAUSE: Duration = Duration::from_millis(500);
 const FOR_A_SECOND: usize = 1_500_000;
 
 /// The most it has for a mail with large files, and for the answer to an ordinary one that is out of the
-/// house: a queue's worker gives a mail a minute.
+/// house.
 const LONGEST_TRY: Duration = Duration::from_secs(25);
+
+/// How long an ordinary mail waits for a place at the last connection there is for it. One that is sent at
+/// once has no other try, so it is let down only when so many are before it that nobody would wait longer.
+const IN_LINE: Duration = Duration::from_secs(15);
+
+/// The most a mail has by all its connections together, from its beginning on, with its files and its waiting:
+/// a queue's worker gives a mail a minute.
+const WHOLE: Duration = Duration::from_secs(50);
 
 /// How many addresses a mail didn't go to are named with one reason.
 const MOST_LISTED: usize = 100;
@@ -262,13 +271,17 @@ async fn through(
     begun: Instant,
 ) -> laravel::Result<SentMessage> {
     let letter = Letter::new(email, sender(choices, email.from(), &laravel::config().mail.from));
-    let turn = Turn {
-        patience: patience(letter.weight().await, named.len(), begun.elapsed()),
+    let gone = begun.elapsed();
+    let mut turn = Turn {
+        patience: patience(letter.weight().await, named.len(), gone),
         rank,
+        is_last: false,
+        last: tokio::time::Instant::now() + WHOLE.saturating_sub(gone),
     };
 
     let mut tried = Vec::with_capacity(named.len());
-    for one in named {
+    for (nth, one) in named.iter().enumerate() {
+        turn.is_last = nth + 1 == named.len();
         match attempt(mailer, one, &letter, turn).await {
             Ok(Taken { sent, left_out }) => {
                 if !left_out.is_empty() {
@@ -324,6 +337,25 @@ struct Turn {
     /// How long there is for it.
     patience: Duration,
     rank: Rank,
+    /// Whether no other connection comes after this one.
+    is_last: bool,
+    /// When there is no more time for the mail at all.
+    last: tokio::time::Instant,
+}
+
+impl Turn {
+    /// How long the mail waits for a place, of the time until `end`.
+    fn in_line(self, end: tokio::time::Instant) -> Duration {
+        let now = tokio::time::Instant::now();
+        let half = end.saturating_duration_since(now) / 2;
+        if self.rank != Rank::Ordinary || !self.is_last {
+            return half;
+        }
+        // What the connection needs for the mail itself stays.
+        let most = self.last.saturating_duration_since(now + self.patience / 2);
+
+        half.max(IN_LINE.min(most))
+    }
 }
 
 /// A mail that a connection took.
@@ -364,7 +396,7 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
         .ok_or_else(|| Failure::not_now("The connection the mail settings name isn't there any more."))?;
     let (service, settings) = connection.ready(mailer).map_err(|why| Failure::not_now(why.said()))?;
     let now = tokio::time::Instant::now;
-    let end = now() + turn.patience;
+    let mut end = turn.last.min(now() + turn.patience);
     if !service.fetches_files {
         letter.fetch(&mailer.lanes().files, turn.patience / 2).await?;
     }
@@ -372,16 +404,21 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
         None
     } else {
         let places = service.at_once(&settings)?;
-        let is_first = turn.rank == Rank::First;
-        let within = end.saturating_duration_since(now()) / 2;
-        let place = mailer.gates().place(connection.id, places, is_first, within);
-
-        Some(place.await.ok_or_else(|| {
+        let asks = if turn.rank == Rank::First {
+            Asks::First(letter.whom())
+        } else {
+            Asks::Ordinary
+        };
+        let place = mailer.gates().place(connection.id, places, asks, turn.in_line(end));
+        let place = place.await.ok_or_else(|| {
             Failure::busy(format!(
                 "{} sends as many emails as it takes at once, and this one waited in vain.",
                 service.label
             ))
-        })?)
+        })?;
+        end = turn.last.min(end.max(now() + turn.patience / 2));
+
+        Some(place)
     };
 
     loop {
@@ -439,7 +476,7 @@ async fn once(
     if ended.is_err() && letter.is_out() && turn.rank != Rank::First {
         // The service has the mail and says nothing. Whoever waits for a code gets it from the backup
         // now, though it may come twice. For any other mail the answer is worth more.
-        ended = tokio::time::timeout_at(begun + LONGEST_TRY, &mut sending).await;
+        ended = tokio::time::timeout_at(turn.last.min(begun + LONGEST_TRY), &mut sending).await;
     }
 
     let took = begun.elapsed().as_secs();
@@ -594,7 +631,8 @@ mod tests {
             TRIES,
             "the reading is part of it"
         );
-        assert!(LONGEST_TRY * 2 < Duration::from_secs(60));
+        // With the reading, the entry in the log, and a little of the queue's own.
+        assert!(READING + WHOLE + Duration::from_secs(2) < Duration::from_secs(60));
     }
 
     #[test]

@@ -61,7 +61,7 @@ async fn a_flood_of_mails_leaves_room_for_a_code() -> laravel::Result<()> {
         choose(Some(loft("Coop").await?), None).await?;
         world.loft("Coop", Mood::Crowded);
         world.state().room = Some(3);
-        let flood = join_all((0..24).map(|_| send("Contact")));
+        let flood = join_all((0..40).map(|_| send("Contact")));
         let private = async {
             sleep(Duration::from_millis(300)).await;
             let began = Instant::now();
@@ -71,16 +71,48 @@ async fn a_flood_of_mails_leaves_room_for_a_code() -> laravel::Result<()> {
         code?;
         assert!(took < Duration::from_secs(3), "{took:?}");
         assert!(world.state().out.1 <= 3, "it is given no more than it takes at once");
-        // Twelve seconds of two at a time are enough for the first of them, and nobody is let down who
-        // could have been served: at one a second there is room for six seconds' worth.
+        // Whoever comes together with twenty others is served all the same: at one a second in each of two
+        // places there is room for fifteen seconds' worth.
         let went = sent.iter().filter(|one| one.is_ok()).count();
-        assert!((10..=16).contains(&went), "{went} went");
+        assert!((26..=34).contains(&went), "{went} went");
         let why = sent
             .into_iter()
             .find_map(Result::err)
             .expect("some waited in vain")
             .to_string();
         assert!(why.contains("waited in vain"), "{why}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A page that sends a link to a new password, or a code for the door, sends one to whoever types an address.
+#[laravel::test]
+async fn a_flood_of_private_mails_leaves_room_for_a_code() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        world.loft("Coop", Mood::Crowded);
+        world.state().room = Some(3);
+        let flood = join_all((0..60).map(|nth| async move {
+            let mail = note("A link").with(Private);
+            mail::to(format!("stranger{nth}@example.test")).send(mail).await
+        }));
+        let codes = async {
+            let mut took = Vec::new();
+            for _ in 0..3 {
+                sleep(Duration::from_millis(700)).await;
+                let began = Instant::now();
+                took.push((code().await.is_ok(), began.elapsed()));
+            }
+            took
+        };
+        let (_, codes) = tokio::join!(flood, codes);
+        for (went, took) in codes {
+            assert!(went && took < Duration::from_millis(2_500), "{went} {took:?}");
+        }
 
         Ok(())
     })
@@ -233,8 +265,11 @@ impl mail::TransportOption for Sandbox {
 /// carries.
 #[laravel::test]
 async fn what_a_package_told_its_mailer_is_carried_over_or_the_mail_stays() -> laravel::Result<()> {
+    /// Whether a mail was for the sandbox only, whether it was private, and its template.
+    type Read = (bool, bool, Option<String>);
+
     #[derive(Clone, Default)]
-    struct Careful(std::sync::Arc<std::sync::Mutex<Vec<(bool, bool, Option<String>)>>>);
+    struct Careful(std::sync::Arc<std::sync::Mutex<Vec<Read>>>);
 
     impl mail::Transport for Careful {
         async fn send(&self, email: &mail::Email) -> laravel::Result<mail::SentMessage> {
