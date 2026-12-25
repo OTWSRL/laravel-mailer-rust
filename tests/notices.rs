@@ -138,8 +138,16 @@ async fn a_word_that_does_not_go_is_brought_later_by_the_way_before() -> laravel
         let mut browser = Browser::of(&app, &ada).await;
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
         assert_eq!(said(browser.last()), "");
-        assert!(at_rest(&world).await >= 4, "one for each of them, and one by today's way");
-        let both = |by: &str| [(by.to_owned(), "ada@example.test".to_owned()), (by.to_owned(), "bo@example.test".to_owned())];
+        assert!(
+            at_rest(&world).await >= 4,
+            "one for each of them, and one by today's way"
+        );
+        let both = |by: &str| {
+            [
+                (by.to_owned(), "ada@example.test".to_owned()),
+                (by.to_owned(), "bo@example.test".to_owned()),
+            ]
+        };
         assert_eq!(words(&world), both("Barn"));
         assert_eq!(owed().await?, 2, "today's way may be somebody else's");
         clean(&app).await;
@@ -264,7 +272,11 @@ async fn a_way_that_is_gone_for_good_hides_no_later_change() -> laravel::Result<
         let arrived = world.arrived();
         let by: Vec<&str> = arrived.iter().map(|one| one.by.as_str()).collect();
         assert_eq!(by, ["Barn"], "the way before the first they haven't heard of");
-        assert!(arrived[0].text.contains("- the backup connection"), "{}", arrived[0].text);
+        assert!(
+            arrived[0].text.contains("- the backup connection"),
+            "{}",
+            arrived[0].text
+        );
         assert_eq!(owed().await?, 1, "and by the first way it is tried on");
 
         Ok(())
