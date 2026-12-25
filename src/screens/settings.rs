@@ -98,9 +98,9 @@ impl SettingsScreen for Settings {
                 )
                 .field_when(
                     Field::checkbox(KEEPS_CONTENT, "Keep what emails say too").help(
-                        "Then you can read an email in the log and send it again, and so can everybody who may read the log. \
-                         A private email is never kept, nor one with a link that looks like it lets its reader in. Files \
-                         aren't kept. Switching this off deletes what was kept.",
+                        "Then everybody who may read the log can read the emails in it, and you can send one again. A private \
+                         email is never kept, nor one with a link that looks like it lets its reader in. Files aren't kept. \
+                         Switching this off deletes what was kept.",
                     ),
                     When::is(KEEPS_LOG, "1"),
                 )

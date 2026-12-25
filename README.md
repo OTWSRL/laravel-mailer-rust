@@ -1,3 +1,407 @@
 # Email for the Laravel Rust admin
 
-In progress: not published, and not to be used yet.
+The mail of a [Laravel Rust](https://laravel.com/rust) application, set up in
+[the WordPress-style admin panel](https://crates.io/crates/otwdesign-laravel-admin): an SMTP server or an email service, a
+backup for when it fails, a test email, and a log of who was sent what and whether it went.
+
+The application goes on sending with `laravel::mail`, as it does now. No code of its own names this package, and nothing
+changes until somebody chooses a connection.
+
+It is early, and so is everything under it: Laravel Rust is in beta (0.5).
+
+- [Installing](#installing) and [the first connection](#the-first-connection)
+- [What goes through a connection](#what-goes-through-a-connection), [when a connection fails](#when-a-connection-fails)
+  and [when a mail can come twice](#when-a-mail-can-come-twice)
+- [Services](#services), and [one of your own](#a-service-of-your-own)
+- [The settings](#the-settings), [the log](#the-log) and [who may do what](#who-may-do-what)
+- [When mail doesn't go out](#when-mail-doesnt-go-out)
+- [The environment](#the-environment), [what is stored](#what-is-stored) and [what it costs](#what-it-costs)
+
+## Installing
+
+Add the crate beside the admin:
+
+```toml
+[dependencies]
+otwdesign-laravel-admin = "0.2"
+otwdesign-laravel-mailer = "0.1"
+```
+
+Register the provider after the admin's own, naming the same user type:
+
+```rust
+.with_providers(|providers| {
+    providers.add(otwdesign_admin::service_provider::<User>());
+    providers.add(otwdesign_mailer::service_provider::<User>());
+})
+```
+
+```sh
+cargo run -- migrate          # the six mailer_ tables
+cargo run -- admin:install    # the capabilities manage_mail and read_mail_log, for administrators
+```
+
+- **`APP_KEY` has to be set.** The passwords and keys of connections are encrypted with it. When it changes, put the old one
+  into `APP_PREVIOUS_KEYS`. Without that they have to be typed again, and until then those connections send nothing.
+- **An application that writes its whole mail section itself** (a function marked `#[config::section]` that returns a
+  `Mail`) puts it in the place of what this package did. The log says so at each start. Add one line:
+
+  ```rust
+  .with_config(|config, _env| otwdesign_mailer::take_over(config))
+  ```
+
+- **Until the migrations have run** the application's mail goes as it went before, and the log says so with each one.
+
+## The first connection
+
+In the admin, somebody who manages users:
+
+1. opens **Email → Connections**, adds a connection, chooses its service and types what the form asks for;
+2. opens that connection again and presses **Send test email**. It goes through this connection, whatever is chosen;
+3. looks whether it arrived, among the junk email too;
+4. chooses it as **Main connection** under **Email → Settings**.
+
+From then on every mail goes through it: at once, in every copy of the application and in every queue worker, without a
+restart. Take the choice back, and mail goes through the application's own mailer again.
+
+**Sign-in codes and links to a new password go the same way.** While email doesn't go out, somebody who gets their sign-in
+code by email needs another way or a backup code. So send the test email before you choose.
+
+## What goes through a connection
+
+| A mail that is sent | The connection and its backup | The sender of the settings | "Do not send" | The log |
+| --- | --- | --- | --- | --- |
+| with `mail::to(..).send(..)`, at once or by the queue, and by a notification | yes | yes | holds | yes |
+| the same, while no connection is chosen | no: the application's own mailer | no | holds | only what "Do not send" held back |
+| again, from the log | yes | yes | is refused | yes, as an entry of its own |
+| as a test email | the one it was sent from, without a backup | yes | goes all the same | yes |
+| with `mail::mailer("connections")` | yes | yes | holds | yes |
+| with another mailer by its name, `mail::mailer("ses")` | **no** | **no** | **goes all the same** | **no** |
+
+**The last line is the application's own choice, and this package doesn't see those mails.** Look for `mail::mailer(` in
+the application before you rely on "Do not send any email" or on the log.
+
+**Picking by hand.** With `MAILER_TAKE_OVER=false` the application sends as `MAIL_MAILER` says, and the mailer
+`connections` is there beside the others: for one mail, `mail::mailer("connections")`, or for all, `MAIL_MAILER=connections`.
+Then nothing stands behind the connections, and while none is chosen a mail fails and says so. `connections` may be a member
+of a `failover`: the next member has its turn when the connection and its backup both fail.
+
+**While no connection is chosen** a mail goes through the mailer that `MAIL_MAILER` names. The framework doesn't let one
+mailer hand a mail to another, so for `log`, `resend` and `failover` this package sends the same mail the same way. For
+SES and a mailer of the application's own it hands over a copy, which has another id and carries no transport options but
+the private mark, `Template` and `Topic`.
+
+## When a connection fails
+
+- **The backup connection has its turn,** whatever the reason was. The log's entry says why the first one didn't take it.
+- **When the backup fails too, the mail fails,** and whoever sent it gets the error. It never goes to the application's own
+  mailer instead: with `log` that would write a sign-in code into the application's log.
+- **It takes twelve seconds at most:** six for each, or twelve for a connection without a backup, and one more for each
+  1.5 megabytes of files, up to 25. The log's entry has two seconds of its own. So somebody who waits for a code waits for
+  less than the fifteen seconds they are given.
+- **A queued mail is tried again** by the queue, as often as the application's queue tries. It is given up at once only when
+  every connection refused this very mail, because an address doesn't exist, say. A wrong key or a server that can't be
+  reached is no such reason: somebody may mend it meanwhile.
+- **When the settings themselves can't be read,** the mail fails. It doesn't go the old way.
+
+### When a mail can come twice
+
+When a connection breaks, or takes too long, after it was handed the mail, nobody knows whether the mail went. The log then
+says "Not known". The backup sends it all the same, and so does the queue's next try, since a mail that comes twice is
+better than a sign-in code that never comes. A queued mail may also come twice when its worker is stopped right after the
+mail went and before the queue was told, as with everything a queue does.
+
+Resend is told each mail's own id and sends it once, however often it is asked within a day. The other services take no
+such id. A newsletter that must not come twice needs a service that keeps count itself.
+
+A mail server that takes the call and then says nothing at all is reported the same way, though it was never handed the
+mail: the time for it was up.
+
+## Services
+
+| Service | What it asks for |
+| --- | --- |
+| Other SMTP | The server's name, the encryption, and a user name with a password where it asks for them |
+| Amazon SES | An access key that may do `ses:SendRawEmail`, its secret, the region |
+| Resend | An API key |
+| SendGrid | An API key with Mail Send, the region |
+| Mailgun | A sending key of the domain, the domain, the region |
+| Postmark | The token of a server, the message stream |
+| Brevo | An API key, not the SMTP key |
+
+**None of the six services was tried against the real service.** Each is tested against a stand-in that is asked what its
+published documentation says. SMTP is tested against a mail server of the tests' own, over a real connection with real
+certificates. So send a test email before you choose one, and look whether it arrives.
+
+- **A password or key is never shown again,** not in a page, a log or an error. Leave its field empty to keep it.
+- **It goes only where it was typed for.** Change the server, the port, the encryption or the user name, and the password
+  has to be typed again. Otherwise whoever may change the server's name could send the password to a server of theirs.
+- **A mail server is one of the public internet.** A name that leads to the application's own machine or network is
+  refused, so nobody can use the form to look around there. Whoever runs the application names servers of their own in the
+  environment: `MAILER_HOSTS_INSIDE=mail.corp:587,127.0.0.1:1025`.
+- **Encryption that was asked for isn't done without.** With STARTTLS a server that doesn't offer it gets no mail, and a
+  certificate that isn't valid for the server's name is refused. There is no box to switch that off: for a certificate of
+  your own, name its file in `MAILER_CA_FILE`. "None" with a password is refused, unless the server is one of
+  `MAILER_HOSTS_INSIDE`.
+- **An address in other letters** (`jörg@…`) goes by SMTP only to a server that says it takes them.
+
+Without the crate's feature `smtp` (`default-features = false`) the six services stay, and the program is smaller.
+
+## The settings
+
+**Email → Settings**, with the password each time:
+
+| Setting | |
+| --- | --- |
+| Main connection, Backup connection | None at first |
+| Do not send any email | For a copy of a site that must not write to anybody. The application is told each mail was sent, and the log holds it as "Not sent on purpose". Codes by email are not offered meanwhile, and nobody's second step falls away. Test emails still go |
+| From address, From name | In the place of the application's own sender (`MAIL_FROM_ADDRESS`). A mail that names another sender keeps it |
+| For every email | Also for a mail that names a sender of its own |
+| Keep a log of emails | On at first |
+| Keep what emails say too | Off at first |
+| Days an entry is kept | 30 at first, 365 at most |
+
+Each change is a line in the application's log that names who changed what, and never a password or a key. When a change
+sends mail another way, whoever made it is told by one mail that still goes the old way: if it wasn't them, they learn it.
+
+## The log
+
+**Email → Email Log** says who was sent what, when, through which connection, and whether it went. "Sent" means that the
+service or the server took the mail. Whether it reached the inbox isn't known here.
+
+- **What emails say isn't kept** until somebody switches it on. Then an email can be read by everybody who may read the log,
+  and sent again by whoever may manage it. Files are never kept, and an email that had files can't be sent again. An email
+  over 200 kB, or to more than a hundred people, is logged without its text. Switching it off deletes what was kept.
+- **A private mail keeps neither its subject nor its text,** only who, when and whether it went. Whoever sends a code or
+  a link that opens an account marks the mail, in an application as in a package:
+
+  ```rust
+  use otwdesign_admin::mail::Private;
+
+  mail::to(address).send(Message::new().subject("Your code").text(code).with(Private)).await?;
+  ```
+
+- **A mail that nobody marked** isn't kept either when it holds a link or a long run of letters that looks like it lets its
+  reader in, and a subject that holds one isn't. The framework's own mails to choose a new password and to confirm an
+  address are such mails. Nobody can list what a secret looks like, so the rule is the other way round: what is plainly a
+  word, a short number or a date is plain, and everything else counts as a secret. So some harmless mails aren't kept, one
+  with a tracking number in a link, say.
+- **What this can't see is a code without a link** in a mail that nobody marked: "Your code is 123456". In the subject a
+  number of six digits or more stands as `…`, and so does a word like `A1B2C3`, but a shorter code stays, and so does the
+  text where keeping it is switched on. Look at what your packages send, and ask their authors for the mark.
+- **Entries end** after the days in the settings, once a night by the application's scheduler
+  (`cargo run -- schedule:work`) and with every hundredth mail. "Delete all" takes them from everybody's sight at once, and
+  the rows go in the background.
+- **When a user is deleted,** every entry of an email to their address goes with them, also one that went to others as well,
+  with what it said. That holds when the application deletes them as a model, as the Users screen does; a mass deletion by
+  a query tells nobody. For those, and for anybody else who asks: `cargo run -- mailer:forget ada@example.com`. An email to
+  somebody else that speaks of them stays until its days are over, and so does one that is sent to them after the deletion.
+- **Mail that doesn't go through a connection isn't in it:** see [the table above](#what-goes-through-a-connection).
+- **A log that can't be written fails no mail.** The application's log says that an entry is missing.
+
+## Who may do what
+
+| | |
+| --- | --- |
+| `read_mail_log` | See the log, with what emails say where that is kept |
+| `manage_mail` | Send logged emails again, delete from the log |
+| `manage_mail`, for somebody who manages users too | Connections and settings |
+
+Whoever chooses the connection receives every link to a new password. So connections and settings are for people who could
+change everybody's password anyway, and each change takes their password again and asks once more who they are before it is
+written.
+
+One person sends 20 test emails an hour, sends 60 logged emails again, and deletes from the log 60 times. The counts are in
+the database, for all copies of the application together, and nobody's count is filled by somebody else. A test email always
+says the same, so nobody can write to strangers with it. An email is sent again only to those it went to, and once in half a
+minute.
+
+## When mail doesn't go out
+
+The connections' screen says how mail stands, and so does the console, which sends nothing and shows no password:
+
+```sh
+cargo run -- mailer:status
+```
+
+- **"Its password or key can't be read any more":** `APP_KEY` was changed. Open the connection, type them again, save.
+- **"The service it was made for is no longer part of this site":** a package or the application's own service was taken out.
+  The connection stays as it is, for when it comes back, or can be deleted.
+- **Nobody can sign in to mend it,** because their codes don't arrive:
+
+  ```sh
+  cargo run -- mailer:own
+  ```
+
+  No connection is chosen any more, "Do not send any email" is off, and mail goes through the application's own mailer
+  again. The connections stay, to be chosen again. The command says when that mailer reaches nobody either: then sign in
+  with a backup code, or set `MAIL_MAILER` to one that sends and start the application again.
+- **Nothing is wrong and nothing arrives:** look at the log's entry. "Sent" with a number of the service's means that the
+  service has it: look for that number in your account there.
+
+## The environment
+
+| | |
+| --- | --- |
+| `MAILER_TAKE_OVER` | `true` at first. With `false` the application's mail goes as `MAIL_MAILER` says, and [the connections are picked by hand](#what-goes-through-a-connection) |
+| `MAILER_HOSTS_INSIDE` | Your own mail servers that aren't on the public internet, each with its port, with commas between them: `mail.corp:587,127.0.0.1:1025`. Only these are reached inside the network, and only to these may a password go unencrypted |
+| `MAILER_CA_FILE` | A file of certificates (PEM) that a mail server's certificate may be signed with, beside those the system trusts |
+| `MAILER_TIMEZONE` | The time zone the email screens show times in, `UTC` at first, such as `Europe/Rome` |
+
+One that can't be read stops the application when it starts, and says which. No password belongs here: they are typed in the
+admin.
+
+The package keeps nothing on the disk and nothing in memory between two mails, so the application may run in as many
+copies as you like.
+
+## A service of your own
+
+Whatever carries a mail is a `Service`. The seven above are nothing else, and one of yours has the same form, the same
+encryption, the same test email and the same place in the log.
+
+```rust
+use laravel::mail::SentMessage;
+use otwdesign_admin::Field;
+use otwdesign_mailer::{Failure, Letter, RegistersMailer, Service, Settings, http};
+use serde_json::json;
+
+pub struct Pigeons;
+
+impl Service for Pigeons {
+    /// Its name in the database: small letters, digits and `-`.
+    fn id(&self) -> &str {
+        "pigeons"
+    }
+
+    fn label(&self) -> &str {
+        "Pigeon post"
+    }
+
+    /// What the form asks for. A password field is kept encrypted and never shown again.
+    fn fields(&self) -> Vec<Field> {
+        vec![
+            Field::text("loft", "Loft").required().help("As it is painted on the door."),
+            Field::password("whistle", "Whistle").required(),
+        ]
+    }
+
+    async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+        let to: Vec<&str> = letter.recipients().map(|address| address.email()).collect();
+        let request = http::client()
+            .post("https://api.pigeons.example/fly")
+            .token(settings.get("whistle"))
+            .json(json!({ "from": settings.get("loft"), "to": to, "says": letter.text() }));
+        let answer = http::ask("Pigeon post", request)
+            .await?
+            .accepted(|said| said["reason"].as_str().map(Into::into))?;
+
+        Ok(SentMessage::new(answer["bird"].as_str().unwrap_or_default()))
+    }
+}
+
+// In a provider's `register`, or in the application's `with_services`:
+app.mailer().service(Pigeons);
+```
+
+- **Say how a failure ended:** `Failure::refused` when it will never take this mail, `not_now` when it may later, and
+  `not_known` when the mail was handed over and no answer came. `http::ask` and `accepted` say it for a service that is
+  asked over HTTP. Give the reason in words of your own: it is written into the log. What the service answered goes into
+  `said`, which only the person who sends a test email is shown.
+- **`check` judges what was typed,** beyond what the fields ask for, and has five seconds. When it fails, hangs or panics,
+  nothing is saved and the person is told so.
+- **`free` names the fields that may change while the password stays,** and only those that say nothing of where it goes.
+- **When sending hangs or panics,** it is a failure like another, and the backup has its turn. No lock and no transaction
+  of this package's is held while your code runs.
+- **A server that a person types** is looked up with `otwdesign_mailer::host::addresses`, and connected to at nothing but the
+  addresses it gives. It holds the rule about the application's own network.
+- **Two services with one id,** or with fields the form can't draw, stop the application when it starts, and it says which.
+
+The example site adds one (`site/src/postbox.rs`).
+
+## What is stored
+
+Six tables: `mailer_connections` (passwords and keys encrypted with `APP_KEY`, together with what they were typed for),
+`mailer_settings` (one row), `mailer_log`, `mailer_contents` (what emails said, where that is kept), `mailer_presses` (who
+sent a test email, sent one again or deleted from the log, for the limits, until the first clean-up after two hours) and
+`mailer_forget` (addresses of deleted users until their entries are gone, a moment later). People are named by the user's
+key, and in the log by their email address.
+
+## What it costs
+
+| | |
+| --- | --- |
+| Not installed | Nothing |
+| A page of the admin, and a sign-in | No statement. The menu's four items, 326 bytes of page data, for people who manage email |
+| The script of any page | Nothing: this package has none. Its screens are drawn by the admin's |
+| A mail while no connection is chosen | One statement |
+| A mail through a connection | Two: how mail goes, and the log's entry. The backup's turn costs none more. One more where what emails say is kept |
+| The screens | Between three and six statements, and two to five kilobytes of page data |
+| The time of a mail | 0.1 ms more while no connection is chosen. Through a connection 0.7 ms more, with a mail server on the same machine: with a real one, its answer is what takes time |
+| The program | 3.5 MB more of 43.6 MB, stripped (1.5 MB gzipped). Without the feature `smtp` 3.1 MB (1.3 MB gzipped) |
+| Memory | 2 MB more of 34 MB after 1,500 pages, and 3 MB more after 1,000 mails by SMTP |
+
+`tests/queries.rs` holds the statements and the page data.
+
+**With a million emails in the log,** each with the longest subject there is and one in a hundred to a hundred people, in
+seconds (`tests/size.sh`, a build without optimization, on a server with the database beside it):
+
+| | SQLite | PostgreSQL | MySQL | MariaDB |
+| --- | --- | --- | --- | --- |
+| The first page of the log | 0.2 | 0.1 | 0.5 | 1.8 |
+| The last page | 0.4 | 0.5 | 1.2 | 1.1 |
+| Those of one status | 0.02 | 0.04 | 0.1 | 0.1 |
+| A search | 0.8 | 1.2 | 2.7 | 3.7 |
+| A mail | 0.001 | 0.001 | 0.001 | 0.001 |
+| "Delete all": until nobody sees them, and until the rows are gone | 0.01, 13 | 0.02, 10 | 0.03, 25 | 0.03, 19 |
+| The clean-up at night, with a tenth of them too old | 3.3 | 1.2 | 1.8 | 2.0 |
+| All entries of a deleted user, or `mailer:forget` | 11 | 9 | 12 | 12 |
+| The slowest mail sent while one of these three deletes | 0.3 | 0.01 | 0.04 | 0.04 |
+
+Deleting runs in the background and holds the database for a thousand rows at a time.
+
+## Not in this version
+
+Rules that send some mails through one connection and some through another, a word to somebody when mail fails, reports,
+a look at the domain's DNS records, signing in to Google or Microsoft in place of a password, what happens to a mail after
+the service took it, and other services than these seven.
+
+## Developing
+
+The repository is cloned beside `laravel-admin-rust`, which `Cargo.toml` names by its path.
+
+```sh
+./test-all.sh --quick    # format, lint, the Rust tests and the races on SQLite: before a push
+```
+
+`./test-all.sh` is the check before a release. It also runs the Rust tests and the races on PostgreSQL, MySQL and
+MariaDB, and the browser tests (`e2e/`) in Chromium, Firefox and WebKit. It needs Node, the three browsers
+(`npm ci && npx playwright install chromium firefox webkit`) and three servers, which it never starts or removes:
+
+```sh
+docker compose -p mailer-tests -f tests/databases.yml up -d --wait
+./test-all.sh
+docker compose -p mailer-tests -f tests/databases.yml down --volumes
+```
+
+The races (`tests/races.sh sqlite|postgres|mysql|mariadb`) run two copies of the example site on one database and do the same
+thing in both at the same moment. `tests/size.sh` fills the log with a million emails and measures it. No test asks a real
+service or uses a real key.
+
+To look at the screens in a browser:
+
+```sh
+E2E_PASSWORD='<a password you choose>' ./e2e/serve.sh
+```
+
+Then open http://127.0.0.1:8991/admin and sign in with that password as `ada-chromium@example.test` (an administrator),
+`cleo-chromium@example.test` (somebody who reads the log) or `eve-chromium@example.test` (an editor). Every mail the site
+sends is a line in `e2e/.run/storage/app/outbox.jsonl`. The script empties the database it runs on, so it runs on its own
+SQLite file or, with `E2E_DATABASE`, on `mailer_e2e` on one of the three servers, and takes no address.
+
+## License
+
+GNU General Public License, version 2 or (at your option) any later version; see [LICENSE](LICENSE) and
+[NOTICE](NOTICE). Copyright 2026 OTW SRL.
+
+Some crates the framework is built with are under the Apache License 2.0 alone, which goes with version 3 of the GPL and
+not with version 2, so a program built from all of them is distributed under version 3 or later.
