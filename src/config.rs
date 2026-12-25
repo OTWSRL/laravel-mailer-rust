@@ -160,13 +160,17 @@ pub(crate) fn problem(config: &Config) -> Option<String> {
             settings.timezone
         ));
     }
-    if !settings.ca_file.is_empty()
-        && let Err(error) = std::fs::metadata(&settings.ca_file)
-    {
-        return Some(format!(
-            "MAILER_CA_FILE names `{}`, which can't be read: {error}",
-            settings.ca_file
-        ));
+    if !settings.ca_file.is_empty() {
+        let named = |why: String| Some(format!("MAILER_CA_FILE names `{}`, which {why}", settings.ca_file));
+        match std::fs::read(&settings.ca_file) {
+            Err(error) => return named(format!("can't be read: {error}")),
+            // Without one every mail server with a certificate of one's own would be refused, and nothing
+            // would say why.
+            Ok(written) if !String::from_utf8_lossy(&written).contains("-----BEGIN CERTIFICATE-----") => {
+                return named("holds no certificate in PEM".to_owned());
+            }
+            Ok(_) => {}
+        }
     }
 
     None

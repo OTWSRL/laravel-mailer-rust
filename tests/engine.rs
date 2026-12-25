@@ -473,3 +473,35 @@ async fn a_secret_goes_nowhere_but_where_it_was_typed_for() -> laravel::Result<(
     })
     .await
 }
+
+/// What whoever runs the site says about it is true, or the site doesn't start.
+#[laravel::test]
+async fn a_setting_that_can_not_be_true_stops_the_start() {
+    let world = World::default();
+    let here = env!("CARGO_MANIFEST_DIR");
+    let (folder, no_certificate) = (format!("{here}/tests"), format!("{here}/Cargo.toml"));
+    for (setting, value, told) in [
+        ("MAILER_HOSTS_INSIDE", "mail.corp", "isn't a mail server and its port"),
+        (
+            "MAILER_HOSTS_INSIDE",
+            "mail.corp:587,10.0.0.1:x",
+            "isn't a mail server and its port",
+        ),
+        ("MAILER_TIMEZONE", "Rome", "is no time zone's name"),
+        ("MAILER_CA_FILE", "/nowhere/authority.pem", "can't be read"),
+        ("MAILER_CA_FILE", &folder, "can't be read"),
+        ("MAILER_CA_FILE", &no_certificate, "holds no certificate"),
+        ("MAILER_CONTENTS_MB", "lots", "is invalid"),
+        ("MAILER_TAKE_OVER", "maybe", "is invalid"),
+    ] {
+        let started = match with(&world).with_env(setting, value).try_create() {
+            Ok(app) => app.boot().await.map(drop),
+            Err(why) => Err(why.into()),
+        };
+        let why = match started {
+            Err(why) => format!("{why:#}"),
+            Ok(()) => panic!("{setting}={value} lets the site start"),
+        };
+        assert!(why.contains(setting) && why.contains(told), "{setting}={value}: {why}");
+    }
+}
