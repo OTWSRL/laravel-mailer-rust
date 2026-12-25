@@ -1,0 +1,520 @@
+//! What sends the mail of a connection: a [`Service`], by this package, an application or
+//! another package.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use laravel::container::Registrar;
+use laravel::mail::SentMessage;
+use otwdesign_admin::{Field, Invalid};
+
+use crate::letter::Letter;
+
+/// The longest text of a failure that is kept or shown, in characters.
+const LONGEST: usize = 250;
+
+/// An email service, or another way out for mail, that a connection can be made with.
+///
+/// Its fields are data: the admin draws them on the connection's form, checks them, and hands
+/// back what was typed, the passwords too, to [`check`](Self::check) and to [`send`](Self::send).
+/// This package's own seven are nothing but users of this trait.
+///
+/// ```ignore
+/// struct Pigeons;
+///
+/// impl Service for Pigeons {
+///     fn id(&self) -> &str { "pigeons" }
+///
+///     fn label(&self) -> &str { "Pigeon post" }
+///
+///     fn fields(&self) -> Vec<Field> {
+///         vec![
+///             Field::text("loft", "Loft").required(),
+///             Field::password("whistle", "Whistle").required(),
+///         ]
+///     }
+///
+///     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+///         let bird = loft(settings.get("loft"), settings.get("whistle")).await
+///             .map_err(|_| Failure::not_now("The loft can't be reached."))?;
+///         bird.carry(letter.to(), letter.text()).await
+///             .map(SentMessage::new)
+///             .map_err(|_| Failure::not_known("The bird left and didn't come back."))
+///     }
+/// }
+///
+/// // In a provider's `register`, or in the application's `with_services`:
+/// app.mailer().service(Pigeons);
+/// ```
+pub trait Service: Send + Sync + 'static {
+    /// The service's name in the database: lowercase letters, digits and `-`, beginning with a
+    /// letter, 32 characters at most. A connection is kept under it, so it stays as it is.
+    fn id(&self) -> &str;
+
+    /// What people call it: "Postmark".
+    fn label(&self) -> &str;
+
+    /// What a connection with it needs. A [password](Field::password) field is a secret: it is
+    /// kept encrypted and never shown again.
+    ///
+    /// Of the admin's fields, text, email, password, textarea, select and checkbox fields can be
+    /// used, without a [condition](Field::when) of their own. A field's help says where a person
+    /// finds what it asks for.
+    fn fields(&self) -> Vec<Field>;
+
+    /// The keys of the fields that may change while the secrets stay as they are.
+    ///
+    /// Any other field, once changed, asks for the secrets again: a password was typed for one
+    /// server, and whoever may change the server's name must not be able to send it to another.
+    /// So name a field here only when nothing in it says where the secrets go.
+    fn free(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Judges what was typed, beyond what the fields themselves ask for. The outer result is for
+    /// something that went wrong while judging; the inner one is the person's to mend.
+    ///
+    /// It has five seconds. Nothing is held while it works.
+    fn check(&self, settings: &Settings) -> impl Future<Output = laravel::Result<Result<(), Invalid>>> + Send {
+        let _ = settings;
+
+        async { Ok(Ok(())) }
+    }
+
+    /// Sends one mail.
+    ///
+    /// It has a few seconds, more for a mail with large files, and is dropped after that: the
+    /// backup connection has to have its turn while somebody still waits. Nothing is held while
+    /// it works, and one that panics is a failure like another.
+    ///
+    /// Say how a failure ended with [`Failure::refused`], [`Failure::not_now`] or
+    /// [`Failure::not_known`]. Don't write the mail or the settings into a log.
+    fn send(
+        &self,
+        settings: &Settings,
+        letter: &Letter<'_>,
+    ) -> impl Future<Output = Result<SentMessage, Failure>> + Send;
+}
+
+/// What a connection's fields hold, the secrets with them, by the fields' keys.
+///
+/// A field nobody filled in is empty here. Printed for debugging it shows the names and none of
+/// the values.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Settings(BTreeMap<String, String>);
+
+impl Settings {
+    /// The value of the field `key`, or an empty text.
+    #[must_use]
+    pub fn get(&self, key: &str) -> &str {
+        self.0.get(key).map_or("", String::as_str)
+    }
+}
+
+impl<K: Into<String>, V: Into<String>> FromIterator<(K, V)> for Settings {
+    fn from_iter<T: IntoIterator<Item = (K, V)>>(values: T) -> Self {
+        Self(
+            values
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+        )
+    }
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Settings ")?;
+        formatter.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// How a mail that didn't go ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// The service won't take this mail, now or later: a recipient that doesn't exist, a mail
+    /// that is too large.
+    Refused,
+    /// The service couldn't take it now: it can't be reached, it asked to wait, it didn't accept
+    /// the key.
+    NotNow,
+    /// The mail was handed over and no answer came: it may have gone.
+    NotKnown,
+}
+
+/// Why a mail didn't go through a connection.
+///
+/// Whichever it was, the backup connection is tried. The queue tries again later, unless every
+/// connection refused the mail.
+#[derive(Clone)]
+pub struct Failure {
+    end: End,
+    why: String,
+    said: Option<String>,
+}
+
+impl Failure {
+    /// This mail will never go through this connection.
+    ///
+    /// `why` is written into the email log and the application's log. Say it in your own words,
+    /// with the service's number for it: "Postmark refused the mail (HTTP 422)." What a service
+    /// answers may repeat the mail or the key, so it goes into [`said`](Self::said) and nowhere
+    /// else.
+    #[must_use]
+    pub fn refused(why: impl AsRef<str>) -> Self {
+        Self::new(End::Refused, why.as_ref())
+    }
+
+    /// The service couldn't take the mail now. `why` as for [`refused`](Self::refused).
+    #[must_use]
+    pub fn not_now(why: impl AsRef<str>) -> Self {
+        Self::new(End::NotNow, why.as_ref())
+    }
+
+    /// The mail was handed over and no answer came, so it may have gone. `why` as for
+    /// [`refused`](Self::refused).
+    #[must_use]
+    pub fn not_known(why: impl AsRef<str>) -> Self {
+        Self::new(End::NotKnown, why.as_ref())
+    }
+
+    /// The service's own words. They are shown to the person who sends a test email, whose text
+    /// is always the same, and kept nowhere.
+    #[must_use]
+    pub fn said(mut self, words: impl AsRef<str>) -> Self {
+        let words = cleaned(words.as_ref());
+        self.said = (!words.is_empty()).then_some(words);
+        self
+    }
+
+    fn new(end: End, why: &str) -> Self {
+        Self {
+            end,
+            why: cleaned(why),
+            said: None,
+        }
+    }
+
+    /// How it ended.
+    #[must_use]
+    pub const fn end(&self) -> End {
+        self.end
+    }
+
+    /// Why, in the words of whoever wrote the service.
+    #[must_use]
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+
+    /// The service's own words, for the person who sends a test email.
+    pub(crate) fn words(&self) -> Option<&str> {
+        self.said.as_deref()
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.why)
+    }
+}
+
+/// Without the service's own words, which may repeat what it was sent.
+impl fmt::Debug for Failure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Failure")
+            .field("end", &self.end)
+            .field("why", &self.why)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// `text` in one line of plain letters, no longer than what is kept.
+pub(crate) fn cleaned(text: &str) -> String {
+    let plain: String = text
+        .chars()
+        .map(|letter| if is_plain(letter) { letter } else { ' ' })
+        .collect();
+    let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.chars().count() <= LONGEST {
+        return words;
+    }
+
+    let mut cut: String = words.chars().take(LONGEST - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// Whether `letter` can stand in a line without changing how the rest is read: no control
+/// characters, and none of those that turn the direction of a text around or don't show.
+fn is_plain(letter: char) -> bool {
+    !letter.is_control()
+        && !matches!(
+            letter,
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
+type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A [`Service`] behind a pointer.
+pub(crate) trait AnyService: Send + Sync {
+    fn id(&self) -> &str;
+    fn label(&self) -> &str;
+    fn fields(&self) -> Vec<Field>;
+    fn free(&self) -> &[&str];
+    fn check<'a>(&'a self, settings: &'a Settings) -> Pending<'a, laravel::Result<Result<(), Invalid>>>;
+    fn send<'a>(&'a self, settings: &'a Settings, letter: &'a Letter<'a>) -> Pending<'a, Result<SentMessage, Failure>>;
+}
+
+impl<S: Service> AnyService for S {
+    fn id(&self) -> &str {
+        Service::id(self)
+    }
+
+    fn label(&self) -> &str {
+        Service::label(self)
+    }
+
+    fn fields(&self) -> Vec<Field> {
+        Service::fields(self)
+    }
+
+    fn free(&self) -> &[&str] {
+        Service::free(self)
+    }
+
+    fn check<'a>(&'a self, settings: &'a Settings) -> Pending<'a, laravel::Result<Result<(), Invalid>>> {
+        Box::pin(Service::check(self, settings))
+    }
+
+    fn send<'a>(&'a self, settings: &'a Settings, letter: &'a Letter<'a>) -> Pending<'a, Result<SentMessage, Failure>> {
+        Box::pin(Service::send(self, settings, letter))
+    }
+}
+
+/// The registry of email services. Reach it with [`RegistersMailer::mailer`] inside a provider's
+/// `register` or the application's `with_services`.
+#[derive(Default)]
+pub struct Mailer {
+    services: Vec<Arc<dyn AnyService>>,
+}
+
+impl fmt::Debug for Mailer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<&str> = self.services.iter().map(|service| service.id()).collect();
+
+        formatter.debug_struct("Mailer").field("services", &ids).finish()
+    }
+}
+
+impl Mailer {
+    /// Adds a service. With two of one [id](Service::id) the application doesn't start, and says
+    /// which two.
+    pub fn service(&mut self, service: impl Service) -> &mut Self {
+        self.services.push(Arc::new(service));
+        self
+    }
+
+    /// The services, in the order they were added.
+    pub(crate) fn services(&self) -> &[Arc<dyn AnyService>] {
+        &self.services
+    }
+
+    pub(crate) fn find(&self, id: &str) -> Option<Arc<dyn AnyService>> {
+        self.services.iter().find(|service| service.id() == id).cloned()
+    }
+
+    /// What is wrong with the services that were added, in words for the developer.
+    pub(crate) fn problem(&self) -> Option<String> {
+        for (nth, service) in self.services.iter().enumerate() {
+            let id = service.id();
+            if !is_id(id) {
+                return Some(format!(
+                    "the service `{}` has the id `{id}`: an id is lowercase letters, digits and `-`, begins with a \
+                     letter and has 32 characters at most",
+                    service.label()
+                ));
+            }
+            if let Some(other) = self.services[..nth].iter().find(|other| other.id() == id) {
+                return Some(format!(
+                    "the services `{}` and `{}` both have the id `{id}`: remove one of them",
+                    other.label(),
+                    service.label()
+                ));
+            }
+            if let Some(problem) = problem_of_fields(service.as_ref()) {
+                return Some(format!("the service `{}` {problem}", service.label()));
+            }
+        }
+
+        None
+    }
+}
+
+/// What is wrong with a service's fields. They are read once, when the application starts.
+fn problem_of_fields(service: &dyn AnyService) -> Option<String> {
+    use otwdesign_admin::FieldKind;
+
+    let fields = service.fields();
+    for (nth, field) in fields.iter().enumerate() {
+        let key = &field.key;
+        if !is_key(key) {
+            return Some(format!(
+                "has a field with the key `{key}`: a key is lowercase letters, digits and `_`, begins with a letter \
+                 and has 32 characters at most"
+            ));
+        }
+        if fields[..nth].iter().any(|other| &other.key == key) {
+            return Some(format!("has two fields with the key `{key}`"));
+        }
+        if !matches!(
+            field.kind,
+            FieldKind::Text
+                | FieldKind::Email
+                | FieldKind::Password
+                | FieldKind::Textarea
+                | FieldKind::Select(_)
+                | FieldKind::Checkbox
+        ) {
+            return Some(format!(
+                "has the field `{key}` of a kind a connection's form doesn't take: use a text, an email, a password, \
+                 a textarea, a select or a checkbox field"
+            ));
+        }
+        if field.when.is_some() {
+            return Some(format!(
+                "has the field `{key}` with a condition of its own: a connection's form shows a service's fields when \
+                 that service is chosen"
+            ));
+        }
+        if matches!(field.kind, FieldKind::Password) && service.free().contains(&key.as_str()) {
+            return Some(format!("names its secret `{key}` as a field that is free to change"));
+        }
+    }
+
+    None
+}
+
+fn is_id(id: &str) -> bool {
+    is_name(id, b'-')
+}
+
+fn is_key(key: &str) -> bool {
+    is_name(key, b'_')
+}
+
+fn is_name(name: &str, joined_by: u8) -> bool {
+    name.len() <= 32
+        && name.starts_with(|first: char| first.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == joined_by)
+}
+
+/// Gives a provider's `register` and the application's `with_services` the registry of email
+/// services: `app.mailer()`.
+pub trait RegistersMailer {
+    /// The registry.
+    fn mailer(&mut self) -> &mut Mailer;
+}
+
+impl RegistersMailer for Registrar {
+    fn mailer(&mut self) -> &mut Mailer {
+        self.builder()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Named(&'static str, Vec<Field>);
+
+    impl Service for Named {
+        fn id(&self) -> &str {
+            self.0
+        }
+
+        fn label(&self) -> &str {
+            "Named"
+        }
+
+        fn fields(&self) -> Vec<Field> {
+            self.1.clone()
+        }
+
+        fn free(&self) -> &[&str] {
+            &["free"]
+        }
+
+        async fn send(&self, _: &Settings, _: &Letter<'_>) -> Result<SentMessage, Failure> {
+            Ok(SentMessage::default())
+        }
+    }
+
+    fn problem(services: Vec<Named>) -> String {
+        let mut mailer = Mailer::default();
+        for service in services {
+            mailer.service(service);
+        }
+
+        mailer.problem().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_service_is_added_under_a_name_of_its_own() {
+        assert_eq!(problem(vec![Named("one", vec![]), Named("two-2", vec![])]), "");
+        assert!(problem(vec![Named("one", vec![]), Named("one", vec![])]).contains("both have the id `one`"));
+        for id in ["", "One", "1one", "one_two", "one two", &"a".repeat(33)] {
+            let id: &'static str = String::from(id).leak();
+            assert!(
+                problem(vec![Named(id, vec![])]).contains("begins with a letter"),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_service_takes_the_fields_a_form_can_draw_for_it() {
+        let fields = |fields: Vec<Field>| problem(vec![Named("one", fields)]);
+
+        assert_eq!(
+            fields(vec![Field::text("host", "Host"), Field::password("key", "Key")]),
+            ""
+        );
+        assert!(fields(vec![Field::text("Host", "Host")]).contains("key `Host`"));
+        assert!(fields(vec![Field::text("a", "A"), Field::text("a", "B")]).contains("two fields"));
+        assert!(fields(vec![Field::rich_text("a", "A")]).contains("doesn't take"));
+        assert!(fields(vec![Field::password("free", "Key")]).contains("free to change"));
+    }
+
+    #[test]
+    fn neither_settings_nor_a_failure_print_what_they_hold() {
+        let settings: Settings = [("key", "s3cret"), ("host", "mail.example.com")].into_iter().collect();
+        assert_eq!(settings.get("key"), "s3cret");
+        assert_eq!(settings.get("none"), "");
+        assert_eq!(format!("{settings:?}"), r#"Settings {"host", "key"}"#);
+
+        let failure = Failure::refused("It refused the mail (HTTP 422).").said("no such key s3cret");
+        assert_eq!(failure.words(), Some("no such key s3cret"));
+        for printed in [format!("{failure}"), format!("{failure:?}"), format!("{failure:#?}")] {
+            assert!(printed.contains("HTTP 422") && !printed.contains("s3cret"), "{printed}");
+        }
+    }
+
+    #[test]
+    fn words_from_outside_are_one_plain_line_of_a_bounded_length() {
+        assert_eq!(cleaned("  one\r\n\ttwo\u{202e}three\0four "), "one two three four");
+        assert_eq!(cleaned("plain"), "plain");
+        let long = cleaned(&"é".repeat(5000));
+        assert_eq!(long.chars().count(), LONGEST);
+        assert!(long.ends_with('…'));
+        assert!(Failure::not_now("no").said(" \n ").words().is_none());
+    }
+}

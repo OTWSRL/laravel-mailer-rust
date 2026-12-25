@@ -1,0 +1,80 @@
+[package]
+name = "otwdesign-laravel-mailer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Email for the WordPress-style admin panel for Laravel Rust: SMTP and six email services set up in the admin, a backup, a log and a test email"
+readme = "README.md"
+license = "GPL-2.0-or-later"
+keywords = ["laravel", "admin", "email", "smtp", "mailer"]
+categories = ["email", "web-programming"]
+include = ["/src/", "/database/migrations/", "/build.rs", "/README.md", "/LICENSE", "/NOTICE", "!.DS_Store"]
+
+# The crate asks Laravel for its backend-neutral `database` feature, which builds only once
+# some crate picks a driver. An application does; a build of the crate alone has to.
+[package.metadata.docs.rs]
+features = ["laravel/database-sqlite"]
+
+[lib]
+name = "otwdesign_mailer"
+
+[features]
+default = ["smtp"]
+# Connections to any mail server that speaks SMTP. Without it the six services stay, which are
+# reached by the framework's own HTTP client.
+smtp = ["dep:lettre"]
+
+[dependencies]
+# How a mail's files are written in what a service is sent.
+base64 = "0.23"
+# Catches a service that panics, and joins what is waited for. The framework's own.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# The signature Amazon SES asks for, and the framework's own hashes at its versions, so the two
+# add nothing to a build.
+hmac = "0.13"
+laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = ["database"] }
+# The error that tells the framework's queue not to try a refused mail again.
+laravel-queue = { package = "laravel-rust-queue", version = "0.5", default-features = false }
+# SMTP, with the TLS the framework already builds.
+lettre = { version = "0.11", optional = true, default-features = false, features = [
+    "smtp-transport",
+    "tokio1-rustls",
+    "aws-lc-rs",
+    "rustls-native-certs",
+] }
+# Writes the sender's line of a mail as the framework does, when the settings name another sender.
+mail-builder = { version = "2", default-features = false }
+# The admin this package adds screens to. Here it is its repository, cloned beside this one; a
+# published crate asks for the version, which cargo puts in the path's place.
+otwdesign-laravel-admin = { version = "0.2.0", path = "../laravel-admin-rust" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", default-features = false, features = ["net", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+# Every driver: the tests run on each database in turn.
+laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = [
+    "inertia",
+    "minijinja",
+    "database-sqlite",
+    "database-postgres",
+    "database-mysql",
+] }
+# The tests' own mail server, and the certificates it is made with for one run.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# With the logging that another crate of an application may switch on: a test holds that nothing
+# of a password or a mail comes out of it.
+lettre = { version = "0.11", default-features = false, features = ["tracing"] }
+spatie-laravel-permission = "0.1.7"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+# `site` is a small application that hosts the admin and this package: the one `e2e/serve.sh` starts.
+[workspace]
+members = []

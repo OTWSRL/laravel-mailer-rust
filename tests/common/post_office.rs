@@ -1,0 +1,306 @@
+//! A mail server of the tests' own, which does what it is told: it takes mails, refuses them,
+//! asks for a password, speaks TLS with a certificate made for one run, breaks off, or never
+//! answers.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+/// A mail the server took.
+#[derive(Debug, Clone)]
+pub struct Taken {
+    pub from: String,
+    pub to: Vec<String>,
+    /// The mail's text as it came, with its files.
+    pub mime: String,
+    /// Who signed in to send it.
+    pub user: Option<String>,
+    pub encrypted: bool,
+}
+
+impl Taken {
+    /// The mail's head, its folded lines put back into one.
+    pub fn head(&self) -> String {
+        let head = self.mime.split("\r\n\r\n").next().unwrap_or_default();
+
+        head.replace("\r\n ", " ").replace("\r\n\t", " ")
+    }
+}
+
+#[derive(Default)]
+pub struct Office {
+    pub taken: Vec<Taken>,
+    /// Every line it was told, passwords and all.
+    pub told: Vec<String>,
+    pub calls: usize,
+    /// What it answers to a command, by the command's first word, in the place of a yes. An empty
+    /// answer breaks the connection off, and `...` never comes.
+    pub answers: HashMap<&'static str, &'static str>,
+    /// The user name and the password it asks for.
+    pub user: Option<(&'static str, &'static str)>,
+    /// Whether it offers STARTTLS, or speaks TLS from the first byte.
+    pub encryption: Encryption,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Encryption {
+    #[default]
+    None,
+    Offered,
+    FromTheStart,
+}
+
+/// The running server. It ends with the test's runtime.
+#[derive(Clone)]
+pub struct PostOffice {
+    pub port: u16,
+    /// The certificate its own is signed with, as a file.
+    pub authority: PathBuf,
+    office: Arc<Mutex<Office>>,
+}
+
+impl PostOffice {
+    /// A server on a free port of this machine, by the name `localhost`.
+    pub async fn open() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (authority, acceptor) = certificates(port);
+        let office = Arc::new(Mutex::new(Office::default()));
+        let theirs = Arc::clone(&office);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (office, acceptor) = (Arc::clone(&theirs), acceptor.clone());
+                tokio::spawn(async move {
+                    held(&office).calls += 1;
+                    if held(&office).encryption == Encryption::FromTheStart {
+                        if let Ok(stream) = acceptor.accept(stream).await {
+                            Talk::new(office, true).with(stream, None).await;
+                        }
+                        return;
+                    }
+                    if let Some(stream) = Talk::new(Arc::clone(&office), false).with(stream, Some(())).await
+                        && let Ok(stream) = acceptor.accept(stream).await
+                    {
+                        Talk::new(office, true).with(stream, None).await;
+                    }
+                });
+            }
+        });
+
+        Self {
+            port,
+            authority,
+            office,
+        }
+    }
+
+    pub fn state(&self) -> MutexGuard<'_, Office> {
+        held(&self.office)
+    }
+
+    /// The mails it took since the last look.
+    pub fn taken(&self) -> Vec<Taken> {
+        std::mem::take(&mut self.state().taken)
+    }
+}
+
+fn held(office: &Mutex<Office>) -> MutexGuard<'_, Office> {
+    office.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A certificate for `localhost`, and the file of the one it is signed with. The keys are made
+/// here and end with the run.
+fn certificates(port: u16) -> (PathBuf, TlsAcceptor) {
+    let mut params = CertificateParams::new(Vec::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let authority = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::new(vec!["localhost".to_owned()])
+        .unwrap()
+        .signed_by(&key, &authority)
+        .unwrap();
+
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("authority-{}-{port}.pem", std::process::id()));
+    std::fs::write(&path, authority.pem()).unwrap();
+    let chain: Vec<CertificateDer<'static>> = vec![certificate.der().clone()];
+    let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+
+    (path, TlsAcceptor::from(Arc::new(config)))
+}
+
+/// One conversation.
+struct Talk {
+    office: Arc<Mutex<Office>>,
+    encrypted: bool,
+    user: Option<String>,
+    from: String,
+    to: Vec<String>,
+}
+
+impl Talk {
+    fn new(office: Arc<Mutex<Office>>, encrypted: bool) -> Self {
+        Self {
+            office,
+            encrypted,
+            user: None,
+            from: String::new(),
+            to: Vec::new(),
+        }
+    }
+
+    /// Talks until the end, or until TLS begins: then it gives the stream back. After a STARTTLS
+    /// the caller begins with EHLO, without a greeting.
+    async fn with<S: AsyncRead + AsyncWrite + Unpin>(mut self, stream: S, may_encrypt: Option<()>) -> Option<S> {
+        let mut stream = BufReader::new(stream);
+        let greets = !self.encrypted || held(&self.office).encryption == Encryption::FromTheStart;
+        if greets && !self.says(&mut stream, "GREETING", "220 the tests' post office").await {
+            return None;
+        }
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return None;
+            }
+            let line = line.trim_end().to_owned();
+            held(&self.office).told.push(line.clone());
+            let word = line.split([' ', ':']).next().unwrap_or_default().to_ascii_uppercase();
+            let goes_on = match word.as_str() {
+                "EHLO" => {
+                    let mut offers = vec!["250-localhost"];
+                    let (user, encryption) = {
+                        let office = held(&self.office);
+                        (office.user, office.encryption)
+                    };
+                    if encryption == Encryption::Offered && !self.encrypted {
+                        offers.push("250-STARTTLS");
+                    }
+                    if user.is_some() {
+                        offers.push("250-AUTH PLAIN LOGIN");
+                    }
+                    offers.push("250 8BITMIME");
+                    self.says(&mut stream, "EHLO", &offers.join("\r\n")).await
+                }
+                "STARTTLS" => {
+                    if !self.says(&mut stream, "STARTTLS", "220 go on").await {
+                        return None;
+                    }
+                    if may_encrypt.is_some() {
+                        return Some(stream.into_inner());
+                    }
+                    false
+                }
+                "AUTH" => self.signs_in(&mut stream, &line).await,
+                "MAIL" => {
+                    self.from = between(&line);
+                    self.says(&mut stream, "MAIL", "250 ok").await
+                }
+                "RCPT" => {
+                    self.to.push(between(&line));
+                    self.says(&mut stream, "RCPT", "250 ok").await
+                }
+                "DATA" => {
+                    if !self.says(&mut stream, "DATA", "354 go on").await {
+                        return None;
+                    }
+                    if held(&self.office).answers.contains_key("DATA") {
+                        true
+                    } else {
+                        self.takes(&mut stream).await
+                    }
+                }
+                "QUIT" => {
+                    self.says(&mut stream, "QUIT", "221 bye").await;
+                    false
+                }
+                _ => self.says(&mut stream, "OTHER", "500 what").await,
+            };
+            if !goes_on {
+                return None;
+            }
+        }
+    }
+
+    async fn takes<S: AsyncRead + AsyncWrite + Unpin>(&mut self, stream: &mut BufReader<S>) -> bool {
+        let mut mime = Vec::new();
+        while !mime.ends_with(b"\r\n.\r\n") {
+            match stream.read_u8().await {
+                Ok(byte) => mime.push(byte),
+                Err(_) => return false,
+            }
+        }
+        mime.truncate(mime.len() - 3);
+        let refuses = held(&self.office)
+            .answers
+            .get("TEXT")
+            .is_some_and(|answer| answer.starts_with(['4', '5']));
+        if !refuses {
+            held(&self.office).taken.push(Taken {
+                from: self.from.clone(),
+                to: std::mem::take(&mut self.to),
+                mime: String::from_utf8_lossy(&mime).replace("\r\n..", "\r\n."),
+                user: self.user.clone(),
+                encrypted: self.encrypted,
+            });
+        }
+
+        self.says(stream, "TEXT", "250 taken").await
+    }
+
+    async fn signs_in<S: AsyncRead + AsyncWrite + Unpin>(&mut self, stream: &mut BufReader<S>, line: &str) -> bool {
+        let Some((user, password)) = held(&self.office).user else {
+            return self.says(stream, "AUTH", "503 nobody signs in here").await;
+        };
+        let right = line == format!("AUTH PLAIN {}", base64(&format!("\0{user}\0{password}")));
+        if right {
+            self.user = Some(user.to_owned());
+        }
+
+        self.says(stream, "AUTH", if right { "235 ok" } else { "535 wrong, you said it" })
+            .await
+    }
+
+    /// Answers `yes`, or what the test put in its place. `false` when it breaks off.
+    async fn says<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut BufReader<S>,
+        to: &'static str,
+        yes: &str,
+    ) -> bool {
+        let answer = held(&self.office).answers.get(to).copied().unwrap_or(yes).to_owned();
+        match answer.as_str() {
+            "" => false,
+            "..." => std::future::pending().await,
+            answer => {
+                stream.write_all(format!("{answer}\r\n").as_bytes()).await.is_ok() && stream.flush().await.is_ok()
+            }
+        }
+    }
+}
+
+/// What stands between `<` and `>`.
+fn between(line: &str) -> String {
+    let start = line.find('<').map_or(0, |at| at + 1);
+    let end = line.find('>').unwrap_or(line.len());
+
+    line[start..end].to_owned()
+}
+
+fn base64(text: &str) -> String {
+    use base64::Engine;
+
+    base64::engine::general_purpose::STANDARD.encode(text)
+}

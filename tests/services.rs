@@ -1,0 +1,429 @@
+//! The six services with an HTTP API: what each is asked, and what is made of its answers. The
+//! framework's own fake stands in for them; no service is contacted.
+
+mod common;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use common::*;
+use laravel::http::client::{self, response};
+use laravel::mail::{self, Attachment, Message, resend};
+use laravel::testing::prelude::*;
+use otwdesign_admin::mail::{Reach, reaches_people};
+use serde_json::{Value, json};
+
+const KEY: &str = "k3y-of-the-service";
+
+/// A mail with all there is to a mail.
+fn whole() -> Message {
+    Message::new()
+        .from(("shop@example.test", "The shop, \"open\""))
+        .reply_to("answers@example.test")
+        .subject("Grüße")
+        .text("words")
+        .html("<p>words</p><img src=\"cid:logo\">")
+        .header("X-Shop", "yes")
+        .tag("kind", "order")
+        .attach(Attachment::from_bytes("a file", "file.txt"))
+        .embed("logo", Attachment::from_bytes("a picture", "logo.png"))
+}
+
+async fn send_whole() -> laravel::Result<laravel::mail::SentMessage> {
+    mail::to(("ada@example.test", "Ada"))
+        .cc("bo@example.test")
+        .bcc("cy@example.test")
+        .send(whole())
+        .await
+}
+
+async fn chosen(service: &str, settings: Value, secret: &str) -> laravel::Result<()> {
+    let id = connection("Service", service, settings, json!({ secret: KEY })).await?;
+
+    choose(Some(id), None).await
+}
+
+const FROM: &str = "\"The shop, \\\"open\\\"\" <shop@example.test>";
+
+#[laravel::test]
+async fn resend_is_asked_as_it_asks_to_be() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        chosen("resend", json!({}), "key").await?;
+        assert_eq!(reaches_people().await, Reach::People);
+        let http = client::fake()
+            .with(
+                "https://api.resend.com/emails",
+                response().json(json!({ "id": "re-1" })),
+            )
+            .prevent_stray_requests();
+        let sent = send_whole().await?;
+        assert_eq!(sent.id(), Some("re-1"));
+
+        let asked = http.sent();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].has_header("Authorization", &format!("Bearer {KEY}")));
+        assert_eq!(
+            asked[0].header("Idempotency-Key").map(str::len),
+            Some(36),
+            "the mail's own id"
+        );
+        assert_eq!(
+            asked[0].json::<Value>()?,
+            json!({
+                "from": FROM,
+                "to": ["Ada <ada@example.test>"],
+                "cc": ["bo@example.test"],
+                "bcc": ["cy@example.test"],
+                "reply_to": ["answers@example.test"],
+                "subject": "Grüße",
+                "text": "words",
+                "html": "<p>words</p><img src=\"cid:logo\">",
+                "headers": { "X-Shop": "yes" },
+                "tags": [{ "name": "kind", "value": "order" }],
+                "attachments": [
+                    { "filename": "file.txt", "content_type": "text/plain", "content": STANDARD.encode("a file") },
+                    {
+                        "filename": "logo.png",
+                        "content_type": "image/png",
+                        "content": STANDARD.encode("a picture"),
+                        "content_id": "logo"
+                    },
+                ],
+            })
+        );
+
+        // What the framework's own options say to Resend it is told here too.
+        mail::to("ada@example.test")
+            .send(
+                Message::new()
+                    .subject("Hello")
+                    .with(resend::Template::new("welcome").variable("name", "Ada"))
+                    .with(resend::Topic::new("news")),
+            )
+            .await?;
+        let asked: Value = http.sent()[1].json()?;
+        assert_eq!(
+            asked["template"],
+            json!({ "id": "welcome", "variables": { "name": "Ada" } })
+        );
+        assert_eq!(asked["topic_id"], "news");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn postmark_is_asked_as_it_asks_to_be() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        chosen("postmark", json!({}), "token").await?;
+        let http = client::fake()
+            .with(
+                "https://api.postmarkapp.com/email",
+                response().json(json!({ "MessageID": "pm-1", "ErrorCode": 0 })),
+            )
+            .prevent_stray_requests();
+        assert_eq!(send_whole().await?.id(), Some("pm-1"));
+
+        let asked = &http.sent()[0];
+        assert!(asked.has_header("X-Postmark-Server-Token", KEY));
+        assert_eq!(
+            asked.json::<Value>()?,
+            json!({
+                "From": FROM,
+                "To": "Ada <ada@example.test>",
+                "Cc": "bo@example.test",
+                "Bcc": "cy@example.test",
+                "ReplyTo": "answers@example.test",
+                "Subject": "Grüße",
+                "TextBody": "words",
+                "HtmlBody": "<p>words</p><img src=\"cid:logo\">",
+                "MessageStream": "outbound",
+                "Headers": [{ "Name": "X-Shop", "Value": "yes" }],
+                "Attachments": [
+                    { "Name": "file.txt", "ContentType": "text/plain", "Content": STANDARD.encode("a file") },
+                    {
+                        "Name": "logo.png",
+                        "ContentType": "image/png",
+                        "Content": STANDARD.encode("a picture"),
+                        "ContentID": "cid:logo"
+                    },
+                ],
+            })
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn sendgrid_is_asked_as_it_asks_to_be() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        chosen("sendgrid", json!({ "region": "eu" }), "key").await?;
+        let http = client::fake()
+            .with(
+                "https://api.eu.sendgrid.com/v3/mail/send",
+                response().status(202).header("X-Message-Id", "sg-1").body(""),
+            )
+            .prevent_stray_requests();
+        assert_eq!(send_whole().await?.id(), Some("sg-1"));
+
+        let asked = &http.sent()[0];
+        assert!(asked.has_header("Authorization", &format!("Bearer {KEY}")));
+        assert_eq!(
+            asked.json::<Value>()?,
+            json!({
+                "personalizations": [{
+                    "to": [{ "email": "ada@example.test", "name": "Ada" }],
+                    "cc": [{ "email": "bo@example.test" }],
+                    "bcc": [{ "email": "cy@example.test" }],
+                }],
+                "from": { "email": "shop@example.test", "name": "The shop, \"open\"" },
+                "reply_to_list": [{ "email": "answers@example.test" }],
+                "subject": "Grüße",
+                "content": [
+                    { "type": "text/plain", "value": "words" },
+                    { "type": "text/html", "value": "<p>words</p><img src=\"cid:logo\">" },
+                ],
+                "headers": { "X-Shop": "yes" },
+                "attachments": [
+                    {
+                        "filename": "file.txt",
+                        "type": "text/plain",
+                        "content": STANDARD.encode("a file"),
+                        "disposition": "attachment"
+                    },
+                    {
+                        "filename": "logo.png",
+                        "type": "image/png",
+                        "content": STANDARD.encode("a picture"),
+                        "disposition": "inline",
+                        "content_id": "logo"
+                    },
+                ],
+            })
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn brevo_is_asked_as_it_asks_to_be() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        chosen("brevo", json!({}), "key").await?;
+        let http = client::fake()
+            .with(
+                "https://api.brevo.com/v3/smtp/email",
+                response().status(201).json(json!({ "messageId": "<br-1>" })),
+            )
+            .prevent_stray_requests();
+        assert_eq!(send_whole().await?.id(), Some("<br-1>"));
+
+        let asked = &http.sent()[0];
+        assert!(asked.has_header("api-key", KEY));
+        assert_eq!(
+            asked.json::<Value>()?,
+            json!({
+                "sender": { "email": "shop@example.test", "name": "The shop, \"open\"" },
+                "to": [{ "email": "ada@example.test", "name": "Ada" }],
+                "cc": [{ "email": "bo@example.test" }],
+                "bcc": [{ "email": "cy@example.test" }],
+                "replyTo": { "email": "answers@example.test" },
+                "subject": "Grüße",
+                "textContent": "words",
+                "htmlContent": "<p>words</p><img src=\"cid:logo\">",
+                "headers": { "X-Shop": "yes" },
+                "attachment": [
+                    { "name": "file.txt", "content": STANDARD.encode("a file") },
+                    { "name": "logo.png", "content": STANDARD.encode("a picture") },
+                ],
+            })
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn mailgun_is_asked_as_it_asks_to_be() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        chosen("mailgun", json!({ "domain": "mg.example.com", "region": "us" }), "key").await?;
+        let http = client::fake()
+            .with(
+                "https://api.mailgun.net/v3/mg.example.com/messages",
+                response().json(json!({ "id": "<mg-1>", "message": "Queued. Thank you." })),
+            )
+            .prevent_stray_requests();
+        assert_eq!(send_whole().await?.id(), Some("<mg-1>"));
+
+        let asked = &http.sent()[0];
+        let basic = STANDARD.encode(format!("api:{KEY}"));
+        assert!(asked.has_header("Authorization", &format!("Basic {basic}")));
+        assert!(asked.has_file("attachment", "file.txt") && asked.has_file("inline", "logo"));
+        let fields = asked.data();
+        for (name, value) in [
+            ("from", FROM),
+            ("to", "Ada <ada@example.test>"),
+            ("cc", "bo@example.test"),
+            ("bcc", "cy@example.test"),
+            ("subject", "Grüße"),
+            ("text", "words"),
+            ("html", "<p>words</p><img src=\"cid:logo\">"),
+            ("h:Reply-To", "answers@example.test"),
+            ("h:X-Shop", "yes"),
+        ] {
+            assert_eq!(fields[name], value, "{name}: {fields}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn amazon_ses_is_asked_as_it_asks_to_be() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        let settings = json!({ "key": "AKIDEXAMPLE", "region": "eu-west-1", "set": "news" });
+        let id = connection(
+            "SES",
+            "ses",
+            json!({ "key": "AKIDEXAMPLE", "region": "eu-west-1" }),
+            json!({ "secret": KEY }),
+        )
+        .await?;
+        // The set is free to change: the secret stays readable.
+        laravel::db::table("mailer_connections")
+            .update(laravel::db::values! { settings: settings.to_string() })
+            .await?;
+        choose(Some(id), None).await?;
+        let http = client::fake()
+            .with(
+                "https://email.eu-west-1.amazonaws.com/v2/email/outbound-emails",
+                response().json(json!({ "MessageId": "ses-1" })),
+            )
+            .prevent_stray_requests();
+        assert_eq!(send_whole().await?.id(), Some("ses-1"));
+
+        let asked = &http.sent()[0];
+        let signed = asked.header("Authorization").unwrap();
+        assert!(
+            signed.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"),
+            "{signed}"
+        );
+        assert!(
+            signed.contains("/eu-west-1/ses/aws4_request, SignedHeaders=content-type;host;"),
+            "{signed}"
+        );
+        assert!(!signed.contains(KEY));
+        assert_eq!(asked.header("Content-Type"), Some("application/json"));
+        let body: Value = asked.json()?;
+        assert_eq!(body["FromEmailAddress"], FROM);
+        assert_eq!(
+            body["Destination"],
+            json!({
+                "ToAddresses": ["ada@example.test"],
+                "CcAddresses": ["bo@example.test"],
+                "BccAddresses": ["cy@example.test"],
+            })
+        );
+        assert_eq!(body["ConfigurationSetName"], "news");
+        assert_eq!(body["EmailTags"], json!([{ "Name": "kind", "Value": "order" }]));
+        let mime = STANDARD
+            .decode(body["Content"]["Raw"]["Data"].as_str().unwrap())
+            .unwrap();
+        let mime = String::from_utf8(mime).unwrap();
+        assert!(
+            mime.contains("shop@example.test") && mime.contains("X-Shop: yes"),
+            "{mime}"
+        );
+        assert!(!mime.contains("cy@example.test"), "{mime}");
+
+        // Too much at once is said with the same number as a bad mail.
+        for (kind, is_final) in [("ThrottlingException", false), ("MessageRejected:http://x/", true)] {
+            let _http = client::fake().with(
+                "https://email.eu-west-1.amazonaws.com/*",
+                response()
+                    .status(400)
+                    .header("x-amzn-ErrorType", kind)
+                    .json(json!({ "message": "no" })),
+            );
+            let error = send("Hello").await.unwrap_err();
+            assert_eq!(
+                laravel_queue::queue::delivery::refused(&error),
+                is_final,
+                "{kind}: {error}"
+            );
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_services_no_is_told_by_its_number_and_its_words_stay_out() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        chosen("resend", json!({}), "key").await?;
+        for (status, is_final) in [
+            (401, false),
+            (403, false),
+            (422, true),
+            (429, false),
+            (500, false),
+            (302, false),
+        ] {
+            let http = client::fake().with(
+                "https://api.resend.com/emails",
+                response()
+                    .status(status)
+                    .header("Location", "https://evil.example/")
+                    .json(json!({ "message": format!("not with {KEY}, not The text of Hello") })),
+            );
+            let error = send("Hello").await.unwrap_err();
+            let said = format!("{error:#} {error:?}");
+            assert!(said.contains(&format!("HTTP {status}")), "{said}");
+            assert!(!said.contains(KEY) && !said.contains("The text of"), "{said}");
+            assert_eq!(laravel_queue::queue::delivery::refused(&error), is_final, "{status}");
+            http.assert_sent_count(1);
+        }
+        let _http = client::fake().with("*", client::failed_connection());
+        let why = send("Hello").await.unwrap_err().to_string();
+        assert!(why.contains("Resend"), "{why}");
+        assert!(world.arrived().is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn an_application_that_sent_with_resend_goes_on_doing_so() -> laravel::Result<()> {
+    let app = with(&World::default())
+        .with_env("MAIL_MAILER", "failover")
+        .with_env("RESEND_API_KEY", KEY)
+        .create();
+    app.scope(async || {
+        let http = client::fake()
+            .with(
+                "https://api.resend.com/emails",
+                response().json(json!({ "id": "re-1" })),
+            )
+            .prevent_stray_requests();
+        assert_eq!(send("Hello").await?.id(), Some("re-1"));
+        assert!(http.sent()[0].has_header("Authorization", &format!("Bearer {KEY}")));
+
+        Ok(())
+    })
+    .await
+}

@@ -1,0 +1,98 @@
+//! Email for the WordPress-style admin panel for Laravel Rust: the application's mail through an
+//! SMTP server or an email service that is set up in the admin, a backup for when it fails, a log
+//! of what was sent, and a test email.
+//!
+//! Add the provider after the admin's own in `src/app.rs`, naming the application's user type:
+//!
+//! ```ignore
+//! .with_providers(|providers| {
+//!     providers.add(otwdesign_admin::service_provider::<User>());
+//!     providers.add(otwdesign_mailer::service_provider::<User>());
+//! })
+//! ```
+//!
+//! Nothing changes until somebody chooses a connection under Settings → Email. From then on every
+//! mail the application sends with `laravel::mail` goes through it, in every copy of the
+//! application and in every worker, and no code of the application says so.
+//!
+//! Another email service is a [`Service`] that an application or another package adds with
+//! [`Mailer::service`].
+
+mod check;
+mod config;
+mod engine;
+mod host;
+pub mod http;
+mod letter;
+mod log;
+mod names;
+mod own;
+mod secret;
+mod service;
+mod services;
+mod store;
+
+use std::fmt;
+use std::marker::PhantomData;
+
+use laravel::config::{Config, Env};
+use laravel::container::{Container, Registrar};
+use laravel::foundation::ServiceProvider;
+use otwdesign_admin::{AdminUser, RegistersAdmin};
+
+pub use config::{MailerConfig, take_over};
+pub use letter::{File, Letter};
+pub use names::{MAILER, MANAGE_MAIL, READ_MAIL_LOG};
+pub use service::{End, Failure, Mailer, RegistersMailer, Service, Settings};
+
+laravel::db::migrations!(fn migrations = "database/migrations");
+
+/// The package's service provider, for an application whose users are `U`.
+pub struct MailerServiceProvider<U> {
+    user: PhantomData<fn() -> U>,
+}
+
+impl<U> fmt::Debug for MailerServiceProvider<U> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MailerServiceProvider")
+    }
+}
+
+/// The package's service provider, for an application whose users are `U`: the same type the
+/// admin's provider is given.
+#[must_use]
+pub fn service_provider<U: AdminUser>() -> MailerServiceProvider<U> {
+    MailerServiceProvider { user: PhantomData }
+}
+
+impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
+    fn config(&self, config: &mut Config, env: &Env) {
+        config.discover(env!("CARGO_CRATE_NAME"), env);
+        take_over(config);
+    }
+
+    fn register(&self, app: &mut Registrar) {
+        app.migrations().add(migrations());
+        services::add_to(app.mailer());
+        app.mail().extend(MAILER, async |_, _| Ok(engine::Connections));
+        app.admin().mail_driver(MAILER, check::Reaches);
+    }
+
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        if let Some(problem) = config::problem(&app.config()) {
+            return Err(laravel::Error::msg(format!("email: {problem}")));
+        }
+        if let Some(problem) = app.resolve::<Mailer>().await?.problem() {
+            return Err(laravel::Error::msg(format!("email: {problem}")));
+        }
+        if config::is_left_out(&app.config()) {
+            tracing::warn!(
+                "Email: this application writes its own mail configuration, so the connections set up in the admin \
+                 aren't used. Call `otwdesign_mailer::take_over(config)` in `with_config`, or set \
+                 MAILER_TAKE_OVER=false if that is meant"
+            );
+        }
+
+        Ok(())
+    }
+}
