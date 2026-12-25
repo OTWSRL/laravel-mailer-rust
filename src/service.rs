@@ -11,12 +11,13 @@ use std::time::Duration;
 use laravel::container::Registrar;
 use laravel::mail::SentMessage;
 use otwdesign_admin::Field;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::gate::Gates;
 use crate::letter::Letter;
 use crate::notice::Notices;
 use crate::options::Options;
+use crate::quiet::{Quietly, quietly};
 use crate::readers::Readers;
 use crate::secret;
 use crate::sweep::Turns;
@@ -42,6 +43,10 @@ const JUDGING: Duration = Duration::from_secs(5);
 /// How many mails with files on the web are under way at once, in each copy of the application. Each keeps up
 /// to 25 megabytes in memory until it is sent.
 const FETCHING: usize = 4;
+
+/// How much memory the log's entries that aren't written yet may take, in thousands of bytes: somebody may hold
+/// the log's table while mails go. That is some ten thousand entries, or some hundred with large contents.
+const WAITING: usize = 16_000;
 
 /// How many judgements of one service are under way at once, with those that nobody waits for any more. One
 /// that blocks its thread can't be ended, and the threads are those that passwords are hashed on.
@@ -212,6 +217,7 @@ pub enum End {
 pub struct Failure {
     end: End,
     is_busy: bool,
+    is_repeatable: bool,
     why: String,
     said: Option<String>,
 }
@@ -273,6 +279,7 @@ impl Failure {
         Self {
             end,
             is_busy: false,
+            is_repeatable: false,
             why: cleaned(why),
             said: None,
         }
@@ -290,6 +297,18 @@ impl Failure {
         self.why = not_repeating(self.why, secrets.into_iter());
 
         self
+    }
+
+    /// The same, and whether the service would know the mail again.
+    pub(crate) fn repeatable(mut self, is_repeatable: bool) -> Self {
+        self.is_repeatable = is_repeatable;
+
+        self
+    }
+
+    /// Whether another try brings the mail no second time.
+    pub(crate) const fn is_repeatable(&self) -> bool {
+        self.is_repeatable
     }
 
     /// How it ended.
@@ -519,7 +538,7 @@ impl Offered {
         // On a thread of its own: one that blocks it keeps nobody else waiting, and is not waited for.
         let judging = laravel::task::spawn_blocking(move || {
             let _place = place;
-            let judging = async { tokio::time::timeout(JUDGING, service.works.check(&typed)).await };
+            let judging = async { tokio::time::timeout(JUDGING, Quietly(service.works.check(&typed))).await };
 
             tokio::runtime::Handle::current().block_on(judging)
         });
@@ -552,12 +571,12 @@ impl Offered {
 
     /// How many mails it takes at once. It is another's code, too, and may panic: the mail hasn't left then.
     pub(crate) fn at_once(&self, settings: &Settings) -> Result<usize, Failure> {
-        std::panic::catch_unwind(AssertUnwindSafe(|| self.works.at_once(settings)))
+        std::panic::catch_unwind(AssertUnwindSafe(|| quietly(|| self.works.at_once(settings))))
             .map_err(|_| Failure::not_now(format!("{} broke down before the mail was handed to it.", self.label)))
     }
 
     pub(crate) async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
-        self.works.send(settings, letter).await
+        Quietly(self.works.send(settings, letter)).await
     }
 
     /// The name of its field `key` on a form that has the other services' fields too. No two are the
@@ -613,6 +632,17 @@ pub(crate) struct Lanes {
     pub(crate) entries: Lane,
     /// Not of the database: the mails whose files are fetched from the web.
     pub(crate) files: Arc<Semaphore>,
+    /// The memory of entries that aren't written yet, in thousands of bytes.
+    waiting: Arc<Semaphore>,
+}
+
+impl Lanes {
+    /// Room for `weight` bytes of an entry, or `None` when those that aren't written yet have it all.
+    pub(crate) fn room(&self, weight: usize) -> Option<OwnedSemaphorePermit> {
+        let thousands = u32::try_from(weight.div_ceil(1_000)).ok()?;
+
+        Arc::clone(&self.waiting).try_acquire_many_owned(thousands).ok()
+    }
 }
 
 impl Default for Lanes {
@@ -621,6 +651,7 @@ impl Default for Lanes {
             settings: Lane::new(LANE),
             entries: Lane::new(LANE),
             files: Arc::new(Semaphore::new(FETCHING)),
+            waiting: Arc::new(Semaphore::new(WAITING)),
         }
     }
 }

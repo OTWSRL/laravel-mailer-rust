@@ -9,6 +9,8 @@ use base64::engine::general_purpose::STANDARD;
 use common::*;
 use laravel::http::client::{self, response};
 use laravel::mail::{self, Attachment, Message, resend};
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use otwdesign_admin::mail::{Reach, reaches_people};
 use otwdesign_mailer::{End, Failure, http};
 use serde_json::{Value, json};
@@ -445,6 +447,158 @@ async fn a_no_that_is_about_the_account_is_not_the_mails_end() -> laravel::Resul
                 );
             }
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The number says whether it is about this mail. An address that isn't there, or a way of asking that a service
+/// takes no more, is about the connection, and the mails that wait in the queue meanwhile aren't lost.
+#[laravel::test]
+async fn only_a_no_to_the_mail_itself_gives_the_mail_up() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        let services = [
+            ("resend", json!({}), "https://api.resend.com/emails"),
+            ("postmark", json!({ "stream": "" }), "https://api.postmarkapp.com/email"),
+            (
+                "sendgrid",
+                json!({ "region": "" }),
+                "https://api.sendgrid.com/v3/mail/send",
+            ),
+            ("brevo", json!({}), "https://api.brevo.com/v3/smtp/email"),
+            (
+                "mailgun",
+                json!({ "domain": "mg.example.com", "region": "us" }),
+                "https://api.mailgun.net/v3/mg.example.com/messages",
+            ),
+            (
+                "ses",
+                json!({ "key": "AK", "region": "eu-west-1", "set": "" }),
+                "https://email.eu-west-1.amazonaws.com/v2/email/outbound-emails",
+            ),
+        ];
+        for (service, settings, url) in services {
+            chosen(service, settings, secret_of(service)).await?;
+            for status in [
+                400, 401, 402, 403, 404, 405, 406, 409, 410, 413, 415, 422, 429, 451, 500, 503,
+            ] {
+                let _http = client::fake().with(url, response().status(status).json(json!({})));
+                let error = send("Hello").await.unwrap_err();
+                assert!(
+                    error.to_string().contains(&format!("HTTP {status}")),
+                    "{service}: {error}"
+                );
+                assert_eq!(
+                    laravel_queue::queue::delivery::refused(&error),
+                    [400, 413, 422].contains(&status),
+                    "{service} {status}: {error}"
+                );
+            }
+        }
+        for (status, kind, words, is_final) in [
+            (400, "MailFromDomainNotVerifiedException", "", false),
+            (404, "NotFoundException", "Configuration set <x> does not exist.", false),
+            (
+                400,
+                "MessageRejected",
+                "Email address is not verified. The following identities failed the check",
+                false,
+            ),
+            (
+                400,
+                "MessageRejected:http://internal.amazon.com/",
+                "The body holds what it must not.",
+                true,
+            ),
+        ] {
+            let _http = client::fake().with(
+                "https://email.eu-west-1.amazonaws.com/v2/email/outbound-emails",
+                response()
+                    .status(status)
+                    .header("x-amzn-ErrorType", kind)
+                    .json(json!({ "message": words })),
+            );
+            let error = send("Hello").await.unwrap_err();
+            assert_eq!(
+                laravel_queue::queue::delivery::refused(&error),
+                is_final,
+                "{kind} {words}: {error}"
+            );
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The key a service's connection has as its secret.
+fn secret_of(service: &str) -> &'static str {
+    match service {
+        "postmark" => "token",
+        "ses" => "secret",
+        _ => "key",
+    }
+}
+
+/// Resend is told the mail's id with each try, and brings a mail it knows no second time. So a mail that may have
+/// gone is tried as often as any other.
+#[laravel::test]
+async fn resend_is_asked_again_when_nobody_knows_whether_it_took_a_mail() -> laravel::Result<()> {
+    let app = with(&World::default())
+        .with_env("QUEUE_CONNECTION", "database")
+        .create();
+    app.scope(async || {
+        chosen("resend", json!({}), "key").await?;
+        laravel::mail::to("ada@example.test").queue(note("Invoice")).await
+    })
+    .await?;
+    let mut keys = Vec::new();
+    for status in [502, 502, 200] {
+        app.scope(async || {
+            let http = client::fake().with("*", response().status(status).json(json!({ "id": "r-1" })));
+            app.command("queue:work --stop-when-empty").await;
+            let asked = http.sent();
+            keys.extend(
+                asked
+                    .iter()
+                    .map(|one| one.header("Idempotency-Key").unwrap_or_default().to_owned()),
+            );
+        })
+        .await;
+        app.travel(120.seconds());
+    }
+    assert_eq!(keys.len(), 3, "three tries");
+    assert!(keys.iter().all(|key| *key == keys[0] && !key.is_empty()), "{keys:?}");
+    let entry = app.scope(async || entries().await).await?.remove(0);
+    assert_eq!((entry.status.as_str(), entry.tries), ("sent", 3));
+
+    Ok(())
+}
+
+/// Postmark takes a mail for those it delivers to, and names the others beside its yes.
+#[laravel::test]
+async fn whom_postmark_leaves_out_is_in_the_log() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        chosen("postmark", json!({ "stream": "" }), "token").await?;
+        let _http = client::fake().with(
+            "https://api.postmarkapp.com/email",
+            response().json(json!({
+                "ErrorCode": 0,
+                "Message": "Message OK, but will not deliver to these inactive addresses: Bo@example.test, x@y.test.",
+                "MessageID": "p-1",
+            })),
+        );
+        laravel::mail::to(["ada@example.test", "bo@example.test", "o@example.test"])
+            .send(note("Hello"))
+            .await?;
+        let entry = entries().await?.remove(0);
+        assert_eq!(entry.status, "sent");
+        let problem = entry.problem.unwrap_or_default();
+        assert!(problem.contains("Not to bo@example.test: Postmark"), "{problem}");
+        assert!(!problem.contains("ada@") && !problem.contains(" o@"), "{problem}");
 
         Ok(())
     })

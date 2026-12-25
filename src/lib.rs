@@ -32,6 +32,7 @@ mod notice;
 mod options;
 mod own;
 mod presses;
+mod quiet;
 mod readers;
 mod screens;
 mod secret;
@@ -84,6 +85,7 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
     }
 
     fn register(&self, app: &mut Registrar) {
+        quiet::listen();
         app.migrations().add(migrations());
         services::add_to(app.mailer());
         app.mailer().look_with(|| Box::pin(notice::look::<U>()));

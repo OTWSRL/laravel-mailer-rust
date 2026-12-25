@@ -171,6 +171,34 @@ async fn a_queued_mail_that_may_have_gone_is_tried_once_more_and_not_again() -> 
     Ok(())
 }
 
+/// What an earlier try came to stands in the mail's entry. Without one nobody can tell, so there is no other try.
+#[laravel::test]
+async fn a_mail_that_may_have_gone_is_not_tried_again_where_nothing_remembers_it() -> laravel::Result<()> {
+    for how in ["switched off", "no table"] {
+        let world = World::default();
+        let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+        app.scope(async || {
+            choose(Some(loft("Main").await?), Some(loft("Backup").await?)).await?;
+            if how == "no table" {
+                db::default_connection()?.schema().drop("mailer_log").await?;
+            } else {
+                settings(values! { keeps_log: false }).await?;
+            }
+            world.loft("Main", Mood::Unsure);
+            world.loft("Backup", Mood::Unsure);
+            mail::to("ada@example.test").queue(note("Invoice")).await
+        })
+        .await?;
+        for _ in 0..3 {
+            app.command("queue:work --stop-when-empty").await;
+            app.travel(120.seconds());
+        }
+        assert_eq!(world.asked(), 2, "{how}: once by each connection");
+    }
+
+    Ok(())
+}
+
 /// An application may have put its own mailer in the place of one of the framework's: the driver's name
 /// says nothing of what it does.
 #[laravel::test]
@@ -551,6 +579,54 @@ async fn a_log_that_is_locked_holds_a_mail_for_two_seconds() -> laravel::Result<
     .await
 }
 
+/// Somebody writes for longer than a mail waits. The entries go on by themselves, and each is there in the end.
+#[laravel::test]
+async fn entries_that_have_to_wait_are_written_when_there_is_room() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "waiting_entries", |builder| builder).await;
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        let (locked, is_locked) = oneshot::channel();
+        let (free, is_free) = oneshot::channel::<()>();
+        laravel::task::background(async move {
+            match database().0.as_str() {
+                "postgres" => hold("lock table mailer_log in access exclusive mode", locked, is_free).await,
+                "sqlite" => {
+                    db::transaction(async move |_| {
+                        // There a single writer keeps all the others out.
+                        db::table("mailer_presses")
+                            .insert(values! { user_id: 1, what: "x", created_at: laravel::now().timestamp() })
+                            .await?;
+                        let _ = locked.send(());
+                        let _ = is_free.await;
+                        Ok(())
+                    })
+                    .await
+                }
+                _ => hold("lock tables mailer_log write", locked, is_free).await,
+            }
+        })?;
+        is_locked.await.expect("it is locked");
+        let began = Instant::now();
+        let sent = join_all((0..20).map(|_| async { send("Order").await.is_ok() })).await;
+        assert_eq!(sent.iter().filter(|went| **went).count(), 20);
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        sleep(Duration::from_millis(500)).await;
+        drop(free);
+        for _ in 0..50 {
+            if rows("mailer_log").await? == 20 {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(rows("mailer_log").await?, 20);
+        assert_eq!(world.arrived().len(), 20);
+
+        Ok(())
+    })
+    .await
+}
+
 /// The clean-up takes the rows of the log and of what emails say in the order a mail writes them. MySQL and
 /// MariaDB hold the room behind the last row too: the other way round a mail that has written its entry and
 /// not yet what it says would wait for the clean-up, and the clean-up for the mail, until one is ended.
@@ -592,7 +668,11 @@ async fn a_mail_and_the_clean_up_never_wait_for_each_other() -> laravel::Result<
     };
     let (sent, ()) = tokio::join!(sending, cleaning);
     sent?;
-    assert_eq!(logged("written into the email log"), Vec::<String>::new());
+    // Other tests write lines of their own.
+    let mine: Vec<String> = world.arrived().into_iter().map(|one| one.id).collect();
+    let mut lines = logged("written into the email log");
+    lines.retain(|line| mine.iter().any(|id| line.contains(id)));
+    assert_eq!((mine.len(), lines), (3, Vec::new()));
     app.scope(async || {
         assert_eq!(rows("mailer_log").await?, 1);
         assert_eq!(rows("mailer_contents").await?, 1);
@@ -723,6 +803,58 @@ async fn settings_that_are_locked_are_waited_for_three_seconds_and_hold_no_conne
         assert_eq!(world.asked(), 0);
         sleep(Duration::from_millis(500)).await;
         code().await?;
+        assert_eq!(world.brought_by(), ["Coop"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The settings can be read by nobody, and each connection to the database is in a transaction that sends a mail.
+/// The transactions end in a moment all the same, and give their connections back.
+#[laravel::test]
+async fn settings_that_are_locked_hold_no_transaction_that_sends_a_mail() -> laravel::Result<()> {
+    let lock = match database().0.as_str() {
+        "postgres" => "lock table mailer_settings in access exclusive mode",
+        "mysql" | "mariadb" => "lock tables mailer_settings write",
+        _ => return Ok(()),
+    };
+    let world = World::default();
+    let app = apart(&world, "locked_inside", |builder| builder).await;
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        let (locked, is_locked) = oneshot::channel();
+        let (free, is_free) = oneshot::channel::<()>();
+        laravel::task::background(hold(lock, locked, is_free))?;
+        is_locked.await.expect("it is locked");
+        let began = Instant::now();
+        let mails = join_all((0..10).map(|_| {
+            laravel::task::spawn(async {
+                db::transaction(async |_| {
+                    rows("accounts").await?;
+                    let why = format!("{:#}", send("Order").await.unwrap_err());
+                    // What the transaction did before the mail is whole.
+                    rows("accounts").await?;
+                    Ok(why)
+                })
+                .await
+            })
+        }));
+        let page = async {
+            sleep(Duration::from_millis(500)).await;
+            let began = Instant::now();
+            rows("accounts").await.map(|_| began.elapsed())
+        };
+        let (mails, page) = tokio::join!(mails, page);
+        assert!(began.elapsed() < Duration::from_secs(6), "{:?}", began.elapsed());
+        assert!(page? < Duration::from_secs(5), "somebody else's page waits");
+        for one in mails {
+            let why = one??;
+            assert!(why.contains("the mail settings can't be read"), "{why}");
+        }
+        drop(free);
+        sleep(Duration::from_millis(500)).await;
+        db::transaction(async |_| send("Order").await).await?;
         assert_eq!(world.brought_by(), ["Coop"]);
 
         Ok(())

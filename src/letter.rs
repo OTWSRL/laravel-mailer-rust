@@ -30,6 +30,7 @@ pub struct Letter<'a> {
     mime: OnceCell<Vec<u8>>,
     is_out: AtomicBool,
     says_when: AtomicBool,
+    goes_once: AtomicBool,
     left_out: Mutex<Vec<(String, String)>>,
     /// Whom the mail isn't with yet, once it is with others.
     others: Mutex<Option<Vec<String>>>,
@@ -107,6 +108,7 @@ impl<'a> Letter<'a> {
             mime: OnceCell::new(),
             is_out: AtomicBool::new(false),
             says_when: AtomicBool::new(false),
+            goes_once: AtomicBool::new(false),
             left_out: Mutex::default(),
             others: Mutex::default(),
             fetching: OnceCell::new(),
@@ -125,6 +127,17 @@ impl<'a> Letter<'a> {
     /// the mail again as often as it does. Without the promise it counts as a mail that may have gone.
     pub fn says_when(&self) {
         self.says_when.store(true, Ordering::Release);
+    }
+
+    /// Promises that the service is given the mail's [id](Self::id) as its key against sending twice, so that it
+    /// knows a mail it has and brings it once, however often it is handed over. Then the queue tries a mail that
+    /// may have gone as often as any other. Without the promise it does so one time only.
+    pub fn goes_once(&self) {
+        self.goes_once.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn goes_only_once(&self) -> bool {
+        self.goes_once.load(Ordering::Acquire)
     }
 
     /// Says that the service has the mail for everybody but `others`, when it takes it for a few at a time.
@@ -165,6 +178,7 @@ impl<'a> Letter<'a> {
     pub(crate) fn is_back(&self) {
         self.is_out.store(false, Ordering::Release);
         self.says_when.store(false, Ordering::Release);
+        self.goes_once.store(false, Ordering::Release);
         self.whom_left_out();
         self.others();
     }

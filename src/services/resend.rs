@@ -43,10 +43,11 @@ impl Service for Resend {
 /// front of, goes this way too, to the address its configuration names.
 pub(crate) async fn send(endpoint: &str, key: &str, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
     letter.says_when();
+    // The same mail tried again within a day is sent once.
+    letter.goes_once();
     let request = http::client()
         .post(format!("{}/emails", endpoint.trim_end_matches('/')))
         .token(key)
-        // The same mail tried again within a day is sent once.
         .header("Idempotency-Key", letter.id())
         .json(body(letter).await?);
     letter.handing_over();

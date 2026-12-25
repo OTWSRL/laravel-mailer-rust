@@ -203,9 +203,10 @@ impl Answer {
     ///
     /// # Errors
     ///
-    /// Fails when the service didn't take the mail, and says how that ended by the status: a
-    /// key it doesn't accept, an account that isn't paid for, a wish to wait and a redirect are for now; a service that failed
-    /// (500, 502, 504) may have taken it; anything else is a refusal of this mail.
+    /// Fails when the service didn't take the mail, and says how that ended by the status. Only 400, 413 and 422
+    /// are about the mail itself, and refuse it for good. A service that failed (500, 502, 504) may have taken it.
+    /// Everything else is for now: a key it doesn't accept, an account that isn't paid for, an address that isn't
+    /// there, a wish to wait. The queue tries the mail again, and somebody may have mended it by then.
     pub fn accepted(self, words: impl FnOnce(&Value) -> Option<String>) -> Result<Value, Failure> {
         let said: Value = serde_json::from_slice(&self.body).unwrap_or_default();
         if (200..300).contains(&self.status) {
@@ -226,13 +227,12 @@ impl Answer {
             429 => Failure::busy(format!(
                 "{service} was asked too often and can't take the mail right now (HTTP {status})."
             )),
-            408 | 409 | 425 | 503 => {
-                Failure::not_now(format!("{service} can't take the mail right now (HTTP {status})."))
-            }
+            400 | 413 | 422 => Failure::refused(format!("{service} refused the mail (HTTP {status}).")),
+            503 => Failure::not_now(format!("{service} can't take the mail right now (HTTP {status}).")),
             500.. => Failure::not_known(format!(
                 "{service} failed, and the mail may have gone all the same (HTTP {status})."
             )),
-            _ => Failure::refused(format!("{service} refused the mail (HTTP {status}).")),
+            _ => Failure::not_now(format!("{service} can't take the mail right now (HTTP {status}).")),
         };
 
         Err(match words(&said) {
@@ -306,7 +306,23 @@ mod tests {
 
     #[laravel::test]
     async fn a_file_is_read_no_further_than_it_may_weigh() -> laravel::Result<()> {
-        let app = laravel::Application::configure()
+        application()
+            .scope(async || {
+                let url = "https://files.example.com/file.txt";
+                let _http = laravel::http::client::fake()
+                    .with(url, laravel::http::client::response().body("eleven byte"))
+                    .prevent_stray_requests();
+                let weighs = async |most| file(url, most).await.map(|data| data.map(|data| data.len()));
+                assert_eq!(weighs(11).await.unwrap(), Some(11));
+                assert_eq!(weighs(10).await.unwrap(), None);
+
+                Ok(())
+            })
+            .await
+    }
+
+    fn application() -> laravel::Application {
+        laravel::Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_config(|config, _| {
                 config.set(config::MailerConfig {
@@ -318,19 +334,50 @@ mod tests {
                     contents_mb: 500,
                 });
             })
-            .create();
-        app.scope(async || {
-            let url = "https://files.example.com/file.txt";
-            let _http = laravel::http::client::fake()
-                .with(url, laravel::http::client::response().body("eleven byte"))
-                .prevent_stray_requests();
-            let weighs = async |most| file(url, most).await.map(|data| data.map(|data| data.len()));
-            assert_eq!(weighs(11).await.unwrap(), Some(11));
-            assert_eq!(weighs(10).await.unwrap(), None);
+            .create()
+    }
 
-            Ok(())
-        })
-        .await
+    /// Whoever wrote the mail named the first address, and the first server names the next one.
+    #[laravel::test]
+    async fn a_file_is_followed_to_encrypted_addresses_only() -> laravel::Result<()> {
+        use laravel::http::client::{self, response};
+
+        application()
+            .scope(async || {
+                let begin = "https://files.example.com/file.txt";
+                for (next, is_followed) in [
+                    ("https://cdn.example.com/file.txt", true),
+                    ("http://cdn.example.com/file.txt", false),
+                    ("ftp://cdn.example.com/file.txt", false),
+                    ("https://10.0.0.7/file.txt", false),
+                ] {
+                    let http = client::fake()
+                        .with(begin, response().status(302).header("Location", next))
+                        .with("*", response().body("its bytes"));
+                    let read = file(begin, 100).await;
+                    assert_eq!(read.is_ok_and(|read| read.is_some()), is_followed, "{next}");
+                    http.assert_sent_count(if is_followed { 2 } else { 1 });
+                }
+
+                Ok(())
+            })
+            .await
+    }
+
+    #[laravel::test]
+    async fn no_more_of_an_answer_is_kept_than_a_sentence_needs() -> laravel::Result<()> {
+        application()
+            .scope(async || {
+                let _http = laravel::http::client::fake()
+                    .with("*", laravel::http::client::response().body("coo ".repeat(100_000)));
+                let answer = ask("Pigeon post", client().post("https://api.pigeons.example/fly"))
+                    .await
+                    .unwrap();
+                assert_eq!(answer.body.len(), MOST);
+
+                Ok(())
+            })
+            .await
     }
 
     #[test]
@@ -340,7 +387,7 @@ mod tests {
             (400, End::Refused),
             (401, End::NotNow),
             (403, End::NotNow),
-            (404, End::Refused),
+            (404, End::NotNow),
             (408, End::NotNow),
             (413, End::Refused),
             (422, End::Refused),

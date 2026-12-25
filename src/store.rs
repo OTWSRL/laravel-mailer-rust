@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use laravel::db::{self, Builder, col, values};
+use laravel::db::{self, Builder, Driver, col, values};
 use laravel::time::Timestamp;
 use otwdesign_admin::Field;
 use serde::{Deserialize, Serialize};
@@ -471,6 +471,41 @@ pub(crate) async fn settled(also: Option<i64>) -> laravel::Result<Option<State>>
     };
 
     match looked {
+        Ok(false) => Ok(None),
+        Ok(true) | Err(_) => Err(failed),
+    }
+}
+
+/// The same inside the transaction of whoever sends, on their connection. Whoever holds one of the tables, a
+/// migration, say, would hold that transaction too, with all it holds itself. So the tables are asked for with a
+/// limit that the server keeps: a statement that is only waited for no longer goes on there.
+pub(crate) async fn settled_here(also: Option<i64>) -> laravel::Result<Option<State>> {
+    let failed = match db::transaction(async |tx| {
+        // Once they were read in this transaction, nobody can take them for themselves before it ends.
+        let asks: &[&'static str] = match tx.driver() {
+            Driver::Sqlite => &[],
+            Driver::Postgres => &["lock table mailer_settings, mailer_connections in access share mode nowait"],
+            Driver::MySql => &[
+                "select /*+ MAX_EXECUTION_TIME(1000) */ id from mailer_settings limit 1",
+                "select /*+ MAX_EXECUTION_TIME(1000) */ id from mailer_connections limit 1",
+            ],
+            Driver::MariaDb => &[
+                "set statement max_statement_time=1 for select id from mailer_settings limit 1",
+                "set statement max_statement_time=1 for select id from mailer_connections limit 1",
+            ],
+        };
+        for ask in asks {
+            tx.query(*ask).unprepared().await?;
+        }
+        state(also).await
+    })
+    .await
+    {
+        Ok(state) => return Ok(Some(state)),
+        Err(error) => error,
+    };
+
+    match db::transaction(async |_| is_installed().await).await {
         Ok(false) => Ok(None),
         Ok(true) | Err(_) => Err(failed),
     }

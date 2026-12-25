@@ -35,8 +35,8 @@ const MOST_KEPT: usize = 200_000;
 /// too, on top of the time the connections have.
 const WRITING: Duration = Duration::from_secs(2);
 
-/// How long an entry may take that nobody waits for.
-const WRITING_BEHIND: Duration = Duration::from_secs(15);
+/// How long an entry may take that nobody waits for: somebody may hold the log's table for a while.
+const WRITING_BEHIND: Duration = Duration::from_secs(60);
 
 /// How much of a subject is read, in characters. More than the four hundred or so a column and a
 /// code across its end need, and little enough to be read in no time, whoever wrote it.
@@ -232,6 +232,8 @@ struct Entry {
     content: Content,
     kept: Option<Kept>,
     repeats: Option<i64>,
+    /// There when this try wrote the row already.
+    ahead: Option<Before>,
 }
 
 /// Where a mail is sent from, as far as the database goes.
@@ -277,20 +279,39 @@ impl Place {
     }
 }
 
-/// Writes down what came of a mail, and says whether it is a mail that may have gone before, by an
-/// earlier try of the queue's, and has one entry for both.
+/// What is known of a mail's earlier tries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Before {
+    /// There was none, or none after which the mail may have gone.
+    Here,
+    /// After one of them nobody knew whether it went.
+    MayHaveGone,
+    /// There is no entry to ask, or it couldn't be asked in time.
+    CantTell,
+}
+
+/// Writes down what came of a mail, and says what is known of the tries before. `ahead` is what was said
+/// when this try had its entry [ahead](ahead_of) of the mail already.
 ///
 /// It never fails a mail: one that went out went out. Inside a transaction of the caller's the
 /// entry is written beside it, on a connection of its own: the mail is out whether or not the
 /// caller's work is kept, and a statement that fails must not take that work with it.
-pub(crate) async fn write(email: &Email, choices: &Choices, outcome: Outcome, place: Place) -> bool {
+pub(crate) async fn write(
+    email: &Email,
+    choices: &Choices,
+    outcome: Outcome,
+    place: Place,
+    ahead: Option<Before>,
+) -> Before {
     if !choices.keeps_log {
-        return false;
+        return Before::CantTell;
     }
-    let entry = Entry::of(email, choices, outcome);
+    let mut entry = Entry::of(email, choices, outcome);
+    entry.ahead = ahead;
     if !place.in_transaction {
         return store(entry, WRITING).await;
     }
+    let mail = entry.mail.clone();
     let begun = laravel::task::background(async move {
         if let Some(ended) = place.ended {
             let _ = ended.await;
@@ -299,45 +320,95 @@ pub(crate) async fn write(email: &Email, choices: &Choices, outcome: Outcome, pl
         Ok(())
     });
     if let Err(error) = begun {
-        unwritten(&error);
+        unwritten(&mail, &error);
     }
 
-    false
+    Before::CantTell
+}
+
+/// Writes a mail's entry before anything of the mail leaves, as one that may have gone: for one whose sender
+/// can end this work at any moment.
+pub(crate) async fn ahead_of(email: &Email, choices: &Choices, connection: Option<i64>) -> Option<Before> {
+    if !choices.keeps_log {
+        return None;
+    }
+    let outcome = Outcome {
+        connection,
+        problem: Some("This site was being stopped while the mail was sent, so it may have gone.".to_owned()),
+        ..Outcome::of(Status::Unsure)
+    };
+
+    Some(store(Entry::of(email, choices, outcome), WRITING).await)
 }
 
 /// The error is the database's own and may quote the row, so its kind is said and no more.
-fn unwritten(error: &laravel::Error) {
+fn unwritten(mail: &str, error: &laravel::Error) {
     tracing::error!(
+        mail,
         status = error.status().as_u16(),
         "Email: a mail couldn't be written into the email log. The mail itself is not touched by it"
     );
 }
 
-async fn store(entry: Entry, within: Duration) -> bool {
-    let written = match laravel::resolve::<Mailer>().await {
-        Ok(mailer) => mailer.lanes().entries.ask(within, entry.store()).await,
-        Err(error) => Some(Err(error)),
+/// Stores the entry, and waits for it as long as `within`. One that takes longer goes on by itself, as long
+/// as those that do so don't fill the memory they may have.
+async fn store(entry: Entry, within: Duration) -> Before {
+    let mail = entry.mail.clone();
+    let mailer = match laravel::resolve::<Mailer>().await {
+        Ok(mailer) => mailer,
+        Err(error) => {
+            unwritten(&mail, &error);
+            return Before::CantTell;
+        }
     };
-    match written {
-        Some(Ok(Written::New)) if by_chance(SWEEPS_ONE_IN) => sweep::in_the_background(),
-        Some(Ok(Written::New)) => {}
-        Some(Ok(Written::Again { was_unsure })) => return was_unsure,
-        Some(Err(error)) => unwritten(&error),
-        None => tracing::error!(
-            "Email: a mail wasn't written into the email log in {} seconds. The mail itself is not touched by it",
-            within.as_secs()
-        ),
+    let room = mailer.lanes().room(entry.weight());
+    let most = if room.is_some() { WRITING_BEHIND } else { within };
+    let writing = async move {
+        let written = mailer.lanes().entries.ask(most, entry.store()).await;
+        drop(room);
+        match written {
+            Some(Ok(Written::New)) => {
+                if by_chance(SWEEPS_ONE_IN) {
+                    sweep::in_the_background();
+                }
+                return Before::Here;
+            }
+            Some(Ok(Written::Again { before })) => return before,
+            Some(Err(error)) => unwritten(&mail, &error),
+            None => tracing::error!(
+                mail,
+                "Email: a mail wasn't written into the email log in {} seconds. The mail itself is not touched by it",
+                most.as_secs()
+            ),
+        }
+
+        Before::CantTell
+    };
+    let mut writing = Box::pin(writing);
+    if let Ok(before) = tokio::time::timeout(within, &mut writing).await {
+        return before;
+    }
+    // Refused while the application stops: then the line in the log is all there is.
+    let behind = laravel::task::background(async move {
+        writing.await;
+        Ok(())
+    });
+    if let Err(error) = behind {
+        tracing::error!(
+            status = error.status().as_u16(),
+            "Email: the application stops before the log had room for a mail's entry"
+        );
     }
 
-    false
+    Before::CantTell
 }
 
 /// What became of an entry.
 enum Written {
     New,
-    /// It is there since an earlier try, which may have ended with nobody knowing whether it went.
+    /// It is there since an earlier try.
     Again {
-        was_unsure: bool,
+        before: Before,
     },
 }
 
@@ -390,7 +461,19 @@ impl Entry {
             kept,
             repeats: email.option::<Repeats>().ok().flatten().map(|one| one.entry),
             outcome,
+            ahead: None,
         }
+    }
+
+    /// About how much memory it takes, in bytes.
+    fn weight(&self) -> usize {
+        let text = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+
+        1_000
+            + text(&self.others)
+            + text(&self.subject)
+            + text(&self.outcome.problem)
+            + self.kept.as_ref().map_or(0, Kept::weight)
     }
 
     /// Writes the entry, or what came of this try into the one that is there.
@@ -449,18 +532,29 @@ impl Entry {
             return Err(error);
         }
 
-        // The queue tried it again. What went out before stays so, whatever this try says.
+        // The queue tried it again, or this try had its entry ahead of the mail.
         let entry = db::table(LOG).filter(col("mail").eq(self.mail));
-        let was_unsure = self.outcome.status == Status::Unsure
-            && entry
-                .clone()
-                .filter(col("status").eq(Status::Unsure.key()))
-                .use_write_connection()
-                .exists()
-                .await?;
-        entry.clone().increment("tries", 1).await?;
+        let before = match self.ahead {
+            Some(before) => before,
+            None => {
+                let was_unsure = entry
+                    .clone()
+                    .filter(col("status").eq(Status::Unsure.key()))
+                    .use_write_connection()
+                    .exists()
+                    .await?;
+                entry.clone().increment("tries", 1).await?;
+                if was_unsure { Before::MayHaveGone } else { Before::Here }
+            }
+        };
+        // What went out before stays so, whatever this try says, and what may have gone isn't said to have
+        // stayed here: whoever reads that sends it again.
+        let mut lesser = vec![Status::Failed.key(), Status::Stopped.key()];
+        if matches!(self.outcome.status, Status::Sent | Status::Unsure) || self.ahead == Some(Before::Here) {
+            lesser.push(Status::Unsure.key());
+        }
         entry
-            .filter(col("status").ne(Status::Sent.key()))
+            .filter(col("status").is_in(lesser))
             .update(values! {
                 status: self.outcome.status.key(),
                 connection_id: self.outcome.connection,
@@ -470,7 +564,7 @@ impl Entry {
             })
             .await?;
 
-        Ok(Written::Again { was_unsure })
+        Ok(Written::Again { before })
     }
 }
 

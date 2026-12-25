@@ -19,15 +19,25 @@ where
     W: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    to_its_end_if_it_can(|_| work).await
+}
+
+/// The same for work that has to know whether it is an [`Asker`]'s to end.
+pub(crate) async fn to_its_end_if_it_can<T, W, M>(work: M) -> laravel::Result<T>
+where
+    M: FnOnce(Asker) -> W + Send + 'static,
+    W: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
     let (tell, told) = oneshot::channel();
     let work = Arc::new(Mutex::new(Some(work)));
-    let take = |work: &Mutex<Option<W>>| work.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let take = |work: &Mutex<Option<M>>| work.lock().unwrap_or_else(PoisonError::into_inner).take();
     let mine = Arc::clone(&work);
     let begun = laravel::task::background(async move {
         let work = take(&mine);
         if let Some(work) = work {
             // Whoever asked may have left. The work is done all the same.
-            let _ = tell.send(work.await);
+            let _ = tell.send(work(Asker::MayLeave).await);
         }
         Ok(())
     });
@@ -36,12 +46,21 @@ where
         // request, and waits for that.
         let work = take(&work);
         if let Some(work) = work {
-            return Ok(work.await);
+            return Ok(work(Asker::EndsIt).await);
         }
     }
 
     told.await
         .map_err(|_| laravel::Error::msg("the work stopped before its end: it broke down, or the application did"))
+}
+
+/// What becomes of the work when whoever asked for it leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asker {
+    /// It goes on.
+    MayLeave,
+    /// It ends in the middle.
+    EndsIt,
 }
 
 /// A few places for questions to the database that somebody waits for no longer than they say.
@@ -87,6 +106,26 @@ impl Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// To stop waiting for a statement doesn't stop it, so whoever comes next has no place beside it.
+    #[laravel::test]
+    async fn a_question_that_is_out_of_time_keeps_its_place_until_it_ends() -> laravel::Result<()> {
+        let app = laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create();
+        app.scope(async || {
+            let lane = Lane::new(1);
+            let (end, ended) = oneshot::channel::<()>();
+            let soon = Duration::from_millis(20);
+            assert_eq!(lane.ask(soon, ended).await, None, "it takes longer");
+            assert_eq!(lane.ask(soon, async { 7 }).await, None, "the first still has the place");
+            end.send(()).unwrap();
+            assert_eq!(lane.ask(Duration::from_secs(2), async { 7 }).await, Some(7));
+
+            Ok(())
+        })
+        .await
+    }
 
     #[tokio::test]
     async fn who_finds_no_place_is_told_so_in_time_and_asks_nothing() {

@@ -30,6 +30,19 @@ fn words(world: &World) -> Vec<(String, String)> {
     words
 }
 
+/// Waits until something was asked to send since the last look and nobody asks any more, and says how often it was.
+async fn at_rest(world: &World) -> usize {
+    let mut asked = 0;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let more = world.asked();
+        if more == 0 && asked > 0 {
+            return asked;
+        }
+        asked += more;
+    }
+}
+
 /// How many are still owed a word.
 async fn owed() -> laravel::Result<u64> {
     let newest: Option<Option<i64>> = db::table("mailer_settings").value("owed").await?;
@@ -130,8 +143,7 @@ async fn a_word_that_does_not_go_is_brought_later_by_the_way_before() -> laravel
         let mut browser = Browser::of(&app, &ada).await;
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
         assert_eq!(said(browser.last()), "");
-        until(async || world.asked() + usize::from(owed().await.unwrap() < 2) >= 1).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(at_rest(&world).await >= 2, "one for each of them");
         assert_eq!(owed().await?, 2);
         clean(&app).await;
         assert_eq!(world.asked(), 0, "not again at once");
@@ -170,8 +182,7 @@ async fn a_word_goes_todays_way_too_and_is_given_up_after_three_days() -> larave
         world.loft("Coop", Mood::Refuses);
         let mut browser = Browser::of(&app, &ada).await;
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
-        until(async || world.asked() == 1).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(at_rest(&world).await, 1);
         let mut brought = Vec::new();
         for minutes in [2, 6, 16, 61] {
             app.travel(minutes.minutes());
@@ -213,8 +224,7 @@ async fn a_word_outlives_the_copy_that_owed_it() -> laravel::Result<()> {
             let mut browser = Browser::of(&app, &ada).await;
             browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
             assert_eq!(said(browser.last()), "");
-            until(async || world.asked() == 1).await;
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(at_rest(&world).await, 1);
 
             Ok::<_, laravel::Error>(barn)
         })
@@ -253,10 +263,10 @@ async fn a_word_waits_for_no_place() -> laravel::Result<()> {
         world.loft("Coop", Mood::Hangs);
         let held: Vec<_> = ["one", "two"]
             .into_iter()
-            .map(|_| {
-                laravel::task::spawn(async {
+            .map(|who| {
+                laravel::task::spawn(async move {
                     let mail = note("Your code").with(otwdesign_admin::mail::Private);
-                    laravel::mail::to("ada@example.test").send(mail).await
+                    laravel::mail::to(format!("{who}@example.test")).send(mail).await
                 })
             })
             .collect();
@@ -381,12 +391,12 @@ async fn a_sender_nobody_takes_mail_from_keeps_no_word_back() -> laravel::Result
             .await;
         until(async || !world.state().arrived.is_empty()).await;
         assert_eq!(world.arrived()[0].from, "The site <known@example.test>");
+        assert_eq!(at_rest(&world).await, 1);
         app.travel(10.minutes());
 
         world.state().unwanted = Some("stranger@example.test".to_owned());
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
-        until(async || world.asked() >= 1).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(at_rest(&world).await >= 1);
         assert_eq!(words(&world), []);
         app.travel(2.minutes());
         clean(&app).await;

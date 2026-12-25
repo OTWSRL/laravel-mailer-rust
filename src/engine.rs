@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::gate::Asks;
 use crate::letter::Letter;
-use crate::log::{self, Outcome, Status};
+use crate::log::{self, Before, Outcome, Status};
 use crate::notice;
 use crate::own;
 use crate::secret;
 use crate::service::{End, Failure, Mailer, Offered, Settings, not_repeating, without_subject};
 use crate::store::{self, Choices, Connection, State};
-use crate::work;
+use crate::work::{self, Asker};
 
 /// How long there is for a small mail, for the main connection and its backup together. Whoever
 /// waits for a sign-in code is given fifteen seconds for the whole of it, and the entry in the
@@ -131,13 +131,14 @@ async fn send(email: &Email) -> laravel::Result<SentMessage> {
             },
             begun,
         };
-        match work::to_its_end(delivery.run(place.take())).await? {
+        let place_of_it = place.take();
+        match work::to_its_end_if_it_can(move |asker| delivery.run(place_of_it, asker)).await? {
             Next::Ended(ended) => return ended,
             // In this task, where the application's own code is asked as it was before.
             Next::Own => return own::send(email).await,
             Next::AskHere(back) => {
                 place = back;
-                known = Some(store::settled(also).await);
+                known = Some(store::settled_here(also).await);
             }
         }
     }
@@ -176,7 +177,7 @@ enum Next {
 }
 
 impl Delivery {
-    async fn run(self, place: Option<log::Place>) -> Next {
+    async fn run(self, place: Option<log::Place>, asker: Asker) -> Next {
         let mailer = match laravel::resolve::<Mailer>().await {
             Ok(mailer) => mailer,
             Err(error) => return Next::Ended(Err(error)),
@@ -221,7 +222,7 @@ impl Delivery {
         if let Some(test) = self.test {
             named.push(Named::of(&state, Some(test.connection)));
         } else if choices.stopped {
-            log::write(email, choices, Outcome::of(Status::Stopped), place).await;
+            log::write(email, choices, Outcome::of(Status::Stopped), place, None).await;
             return Next::Ended(Ok(SentMessage::default()));
         } else if choices.main.is_none() {
             return Next::Own;
@@ -232,7 +233,23 @@ impl Delivery {
             }
         }
 
-        Next::Ended(through(&mailer, email, choices, &named, place, self.rank, self.begun).await)
+        // Whoever leaves while the application stops takes the rest of this work with them: the mail may be
+        // out by then, so its entry is there before it.
+        let ahead = match asker {
+            Asker::MayLeave => None,
+            Asker::EndsIt if place.is_in_transaction() => {
+                tracing::error!(
+                    mail = email.id(),
+                    "Email: a mail goes while the application stops and inside a transaction, so the email log can't \
+                     name it"
+                );
+                None
+            }
+            Asker::EndsIt => log::ahead_of(email, choices, named.first().and_then(|one| one.id)).await,
+        };
+        let entry = EntryOf { place, ahead };
+
+        Next::Ended(through(&mailer, email, choices, &named, entry, self.rank, self.begun).await)
     }
 }
 
@@ -259,6 +276,13 @@ impl<'a> Named<'a> {
     }
 }
 
+/// Where a mail's entry in the log is written.
+struct EntryOf {
+    place: log::Place,
+    /// There when it was written already, before the mail.
+    ahead: Option<Before>,
+}
+
 /// Gives the mail to one connection after the other until one takes it, and writes down what
 /// came of it.
 async fn through(
@@ -266,10 +290,11 @@ async fn through(
     email: &Email,
     choices: &Choices,
     named: &[Named<'_>],
-    place: log::Place,
+    entry: EntryOf,
     rank: Rank,
     begun: Instant,
 ) -> laravel::Result<SentMessage> {
+    let EntryOf { place, ahead } = entry;
     let letter = Letter::new(email, sender(choices, email.from(), &laravel::config().mail.from));
     let gone = begun.elapsed();
     let mut turn = Turn {
@@ -304,7 +329,7 @@ async fn through(
                     problem: (!problem.is_empty()).then_some(problem),
                     ..Outcome::of(Status::Sent)
                 };
-                log::write(email, choices, outcome, place).await;
+                log::write(email, choices, outcome, place, ahead).await;
                 return Ok(sent);
             }
             Err(failure) => {
@@ -321,14 +346,19 @@ async fn through(
     }
 
     let unsure = tried.iter().any(|(_, failure)| failure.end() == End::NotKnown);
+    // A service that knows the mail again sends it once, however often it is handed it.
+    let may_come_twice = tried
+        .iter()
+        .any(|(_, failure)| failure.end() == End::NotKnown && !failure.is_repeatable());
     let outcome = Outcome {
         connection: named.first().and_then(|one| one.id),
         problem: Some(told(&tried)),
         ..Outcome::of(if unsure { Status::Unsure } else { Status::Failed })
     };
-    let was_unsure = log::write(email, choices, outcome, place).await;
+    let before = log::write(email, choices, outcome, place, ahead).await;
 
-    Err(Unsent::of(tried, unsure && was_unsure))
+    // Where nobody can tell what an earlier try came to, there is no other one.
+    Err(Unsent::of(tried, may_come_twice && before != Before::Here))
 }
 
 /// How a mail has its turn at a connection.
@@ -431,6 +461,7 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
         }
         if !(failure.is_busy() && turn.rank != Rank::Ordinary) || now() + PAUSE * 2 > end {
             return Err(failure
+                .repeatable(letter.goes_only_once())
                 .without(letter.subject())
                 .without_secrets(service.secrets_in(&settings)));
         }
@@ -562,7 +593,8 @@ pub(crate) struct Unsent {
 }
 
 impl Unsent {
-    /// `is_enough` is for a mail that may have gone twice already: the queue asks no third time.
+    /// `is_enough` is for a mail that may have gone twice already, or once where nobody could tell the next
+    /// time: the queue doesn't ask again.
     fn of(tried: Vec<(String, Failure)>, is_enough: bool) -> laravel::Error {
         let refused = !tried.is_empty() && tried.iter().all(|(_, failure)| failure.end() == End::Refused);
 
@@ -573,7 +605,9 @@ impl Unsent {
                 refused: if refused {
                     Some(Refused("no connection takes this mail".to_owned()))
                 } else if is_enough {
-                    Some(Refused("the mail may have gone, twice already".to_owned()))
+                    Some(Refused(
+                        "the mail may have gone, and another try could bring it once more".to_owned(),
+                    ))
                 } else {
                     None
                 },

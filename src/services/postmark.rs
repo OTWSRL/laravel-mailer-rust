@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use laravel::mail::SentMessage;
+use laravel::mail::{Address, SentMessage};
 use otwdesign_admin::Field;
 use serde_json::{Map, Value, json};
 
@@ -74,6 +74,20 @@ impl Service for Postmark {
             }
             said => said?,
         };
+        // It takes a mail for those it delivers to, and names the others in a sentence.
+        let words = text_of(&answer, "Message").unwrap_or_default().to_lowercase();
+        let named: Vec<&str> = words
+            .split([' ', ',', ':'])
+            .map(|word| word.trim_end_matches('.'))
+            .collect();
+        for address in letter.recipients().map(Address::email) {
+            if named.contains(&address.to_lowercase().as_str()) {
+                letter.left_out(
+                    address,
+                    "Postmark delivers nothing to this address, which it has marked as inactive.",
+                );
+            }
+        }
 
         Ok(text_of(&answer, "MessageID").map_or_else(SentMessage::default, SentMessage::new))
     }

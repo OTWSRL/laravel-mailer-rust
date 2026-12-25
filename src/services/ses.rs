@@ -21,13 +21,21 @@ const REGION: &str = "us-east-1";
 
 /// The kinds of a "no" that has nothing to do with the mail, which SES gives the same number as
 /// one that has: too many mails at once, or an account that may send none for now.
-const NOT_THIS_MAIL: [&str; 5] = [
+const NOT_THIS_MAIL: [&str; 7] = [
     "ThrottlingException",
     "TooManyRequestsException",
     "LimitExceededException",
     "SendingPausedException",
     "AccountSuspendedException",
+    "MailFromDomainNotVerifiedException",
+    // The configuration set isn't there, say.
+    "NotFoundException",
 ];
+
+/// The kind with which SES refuses a mail for what is in it, and one whose sender it doesn't know yet, or whose
+/// recipient while the account is on trial. Only its words tell which.
+const REJECTED: &str = "MessageRejected";
+const NOT_VERIFIED: &str = "not verified";
 
 pub(super) struct Ses;
 
@@ -119,13 +127,11 @@ impl Service for Ses {
             .body(body, "application/json");
         letter.handing_over();
         let answer = http::ask(LABEL, request).await?;
-        let not_this_mail = answer
-            .header("x-amzn-errortype")
-            .is_some_and(|kind| NOT_THIS_MAIL.iter().any(|known| kind.starts_with(known)));
+        let kind = answer.header("x-amzn-errortype").unwrap_or_default().to_owned();
         let status = answer.status();
         let said = answer.accepted(|said| text_of(said, "message").or_else(|| text_of(said, "Message")));
         let answer = match said {
-            Err(failure) if not_this_mail => {
+            Err(failure) if is_about_the_account(&kind, failure.words().unwrap_or_default()) => {
                 let words = failure.words().unwrap_or_default().to_owned();
                 return Err(Failure::not_now(format!(
                     "{LABEL} takes no mail from this account right now (HTTP {status})."
@@ -137,6 +143,11 @@ impl Service for Ses {
 
         Ok(text_of(&answer, "MessageId").map_or_else(SentMessage::default, SentMessage::new))
     }
+}
+
+fn is_about_the_account(kind: &str, words: &str) -> bool {
+    NOT_THIS_MAIL.iter().any(|known| kind.starts_with(known))
+        || kind.starts_with(REJECTED) && words.to_lowercase().contains(NOT_VERIFIED)
 }
 
 /// `eu-west-1`, `us-gov-east-1`: letters, digits and hyphens, and so one part of a host's name.

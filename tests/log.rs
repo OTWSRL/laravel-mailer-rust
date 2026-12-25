@@ -360,6 +360,35 @@ async fn what_went_out_stays_sent_whatever_a_later_try_says() -> laravel::Result
     Ok(())
 }
 
+/// Whoever reads "Failed" sends it again, and the person may have it already.
+#[laravel::test]
+async fn a_mail_that_may_have_gone_is_called_so_whatever_a_later_try_says() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    app.scope(async || {
+        coop().await?;
+        world.loft("Coop", Mood::Unsure);
+        mail::to("ada@example.test").queue(note("Twice")).await
+    })
+    .await?;
+    app.command("queue:work --stop-when-empty").await;
+    let first = app.scope(async || entries().await).await?.remove(0);
+    assert_eq!((first.status.as_str(), first.tries), ("unsure", 1));
+    for (mood, status, tries) in [(Mood::Later, "unsure", 2), (Mood::Well, "sent", 3)] {
+        app.travel(120.seconds());
+        world.loft("Coop", mood);
+        app.command("queue:work --stop-when-empty").await;
+        let then = app.scope(async || entries().await).await?.remove(0);
+        assert_eq!((then.status.as_str(), then.tries), (status, tries));
+        assert_eq!(then.problem.is_some(), status == "unsure");
+        if status == "unsure" {
+            assert_eq!(then.problem, first.problem, "the reason is the one of that try");
+        }
+    }
+
+    Ok(())
+}
+
 #[laravel::test]
 async fn a_log_that_cannot_be_written_fails_no_mail() -> laravel::Result<()> {
     keep_the_log();

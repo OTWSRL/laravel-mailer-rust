@@ -144,7 +144,7 @@ trap drop_copies EXIT
 trap 'exit 130' INT TERM
 drop_copies
 # The tests' `apart` (tests/common/mod.rs) names them.
-apart="mailer_behind mailer_behind_copy mailer_beside mailer_held mailer_locked mailer_locked_log mailer_readers mailer_snapshot mailer_transaction mailer_version mailer_word"
+apart="mailer_second_look mailer_waiting_entries mailer_locked_inside mailer_behind mailer_behind_copy mailer_beside mailer_held mailer_locked mailer_locked_log mailer_readers mailer_snapshot mailer_transaction mailer_version mailer_word"
 for database in mailer_tests mailer_e2e $apart; do
     postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database"
     mysql -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
