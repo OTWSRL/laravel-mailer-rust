@@ -277,8 +277,9 @@ async fn each_answer_of_a_server_means_what_it_means() -> laravel::Result<()> {
         office.state().answers = [("MAIL", "...")].into();
         let began = Instant::now();
         let why = send("Hello").await.unwrap_err().to_string();
-        assert!(why.contains("didn't answer in 12 seconds"), "{why}");
-        assert!(began.elapsed().as_secs() < 14);
+        // Twelve, less what the mail took to get there.
+        assert!(why.contains("didn't answer in 1"), "{why}");
+        assert!((11..14).contains(&began.elapsed().as_secs()));
 
         Ok(())
     })
