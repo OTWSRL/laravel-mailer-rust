@@ -33,7 +33,7 @@ fn words(world: &World) -> Vec<(String, String)> {
 /// Waits until something was asked to send since the last look and nobody asks any more, and says how often it was.
 async fn at_rest(world: &World) -> usize {
     let mut asked = 0;
-    loop {
+    for _ in 0..50 {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let more = world.asked();
         if more == 0 && asked > 0 {
@@ -41,6 +41,7 @@ async fn at_rest(world: &World) -> usize {
         }
         asked += more;
     }
+    panic!("nobody was asked, or without an end");
 }
 
 /// How many are still owed a word.
