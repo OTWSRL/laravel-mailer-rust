@@ -190,7 +190,7 @@ async fn attempt(
 
     let sending = AssertUnwindSafe(async { service.send(&settings, letter).await }).catch_unwind();
     match tokio::time::timeout(patience, sending).await {
-        Ok(Ok(ended)) => ended,
+        Ok(Ok(ended)) => ended.map_err(|failure| failure.without(letter.subject())),
         Ok(Err(_)) => Err(Failure::not_known(format!(
             "{} broke down while it was sending, so the mail may have gone.",
             service.label

@@ -19,6 +19,9 @@ use crate::sweep::Turns;
 /// The longest text of a failure that is kept or shown, in characters.
 const LONGEST: usize = 250;
 
+/// The shortest subject that is taken out of a failure's reason, in characters: a code has four.
+const SHORTEST_SUBJECT: usize = 4;
+
 /// How long a service has to judge what was typed. Somebody waits for the form.
 const JUDGING: Duration = Duration::from_secs(5);
 
@@ -197,6 +200,18 @@ impl Failure {
     pub fn said(mut self, words: impl AsRef<str>) -> Self {
         let words = cleaned(words.as_ref());
         self.said = (!words.is_empty()).then_some(words);
+        self
+    }
+
+    /// The same without the mail's own `subject`, which a service may have repeated in its reason:
+    /// that is read by people who aren't shown a subject.
+    pub(crate) fn without(mut self, subject: &str) -> Self {
+        let subject = in_a_line(subject);
+        // Shorter ones stand in half the words there are, and hold nothing.
+        if subject.chars().count() >= SHORTEST_SUBJECT && self.why.contains(&subject) {
+            self.why = self.why.replace(&subject, "…");
+        }
+
         self
     }
 
