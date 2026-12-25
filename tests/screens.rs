@@ -1296,6 +1296,20 @@ async fn an_entry_has_a_page_that_says_what_is_kept_and_why_not() -> laravel::Re
         assert!(!private.contains("123456") && !private.contains("again"), "{private}");
 
         browser.get(&format!("{LOG}/999999/card")).await.assert_status(404);
+
+        // Written by another version, say.
+        let kept = entries[0].id;
+        db::table("mailer_contents")
+            .filter(col("log_id").eq(kept))
+            .update(values! { envelope: "{}" })
+            .await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        let page = browser.page(&format!("{LOG}/{kept}/card")).await.to_string();
+        assert!(page.contains("bo@example.test"), "{page}");
+        assert!(!page.contains("The <b>invoice</b>"), "{page}");
+        let again = browser.press(&format!("{LOG}/{kept}/card"), "again", json!({})).await;
+        again.assert_status(422);
+
         choose(None, None).await?;
         db::table("mailer_connections")
             .filter(col("id").eq(coop))

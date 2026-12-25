@@ -139,7 +139,7 @@ impl Content {
     /// Why there is nothing to show, for the entry's page.
     pub(crate) const fn why(self) -> &'static str {
         match self {
-            Self::Kept => "What it said was kept, and has been deleted since.",
+            Self::Kept => "What it said was kept, and isn't there to be read any more.",
             Self::Off => "What it said wasn't kept: the mail settings didn't ask for it when it was sent.",
             Self::Private => "This is a private email, such as one with a sign-in code. What it said is never kept.",
             Self::Link => {
@@ -679,9 +679,17 @@ pub(crate) async fn kept(choices: &Choices, entry: &Logged) -> laravel::Result<O
     let Some(read) = read else {
         return Ok(None);
     };
+    let Ok(envelope) = serde_json::from_str(&read.envelope) else {
+        // Another version of this package wrote it, say. The rest of the entry is there to be read.
+        tracing::warn!(
+            entry = entry.id,
+            "Email: what is kept of an email in the log can't be read, so it counts as gone"
+        );
+        return Ok(None);
+    };
 
     Ok(Some(Kept {
-        envelope: serde_json::from_str(&read.envelope)?,
+        envelope,
         html: read.html,
         text: read.text,
     }))
