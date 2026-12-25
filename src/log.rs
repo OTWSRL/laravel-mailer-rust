@@ -264,7 +264,8 @@ impl Entry {
             content(email, choices, more > 0, &own)
         };
         let subject = email.subject();
-        let subject = (!is_private && !token::is_in(subject, &own)).then(|| cleaned(subject));
+        let subject =
+            (!is_private && !token::is_in(subject, &own)).then(|| cleaned(&token::without_codes(&in_a_line(subject))));
 
         Self {
             mail: email.id().chars().take(64).collect(),

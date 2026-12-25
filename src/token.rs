@@ -266,22 +266,91 @@ fn is_telling(name: &str) -> bool {
     TELLING.contains(&name.to_ascii_lowercase().as_str()) || words.split(' ').any(|word| TELLING.contains(&word))
 }
 
-/// Whether `part` is a number written in groups, such as `1234-5678`, and no date.
-fn is_code(part: &str) -> bool {
-    let groups: Vec<&str> = part.split(['-', '_', '.', ' ']).collect();
-    let digits: usize = groups.iter().map(|group| group.len()).sum();
-    if groups.len() < 2
-        || digits < 6
-        || !part
-            .chars()
-            .all(|letter| letter.is_ascii_digit() || matches!(letter, '-' | '_' | '.' | ' '))
-    {
-        return false;
+/// `subject` with `…` in the place of what may be a code: a number of six digits or more, also in
+/// groups, and a word of six letters and digits or more that is none. A code mostly stands in the
+/// subject, and one in a mail that nobody marked as private would be in the log.
+pub(crate) fn without_codes(subject: &str) -> String {
+    let mut read = String::with_capacity(subject.len());
+    let mut rest = subject;
+    while let Some(first) = rest.chars().next() {
+        let (whole, after) = rest.split_at(run_of_groups(rest).max(first.len_utf8()));
+        let core = whole.trim_matches(SEPARATORS);
+        if is_a_code(core) {
+            read.push_str(&whole.replacen(core, "…", 1));
+        } else {
+            read.push_str(whole);
+        }
+        rest = after;
     }
 
-    // An address of four numbers is the network's own; a date has a year, a month and a day.
-    let lengths: Vec<usize> = groups.iter().map(|group| group.len()).collect();
-    !matches!(lengths[..], [4, 1..=2, 1..=2] | [1..=2, 1..=2, 4] | [4, 1..=2])
+    read
+}
+
+/// What stands between the groups of one number.
+const SEPARATORS: [char; 3] = ['-', '_', '.'];
+
+/// How long the run of letters, digits and what joins them is that `text` begins with. Groups of
+/// digits with a space between them, `123 456`, are one run.
+fn run_of_groups(text: &str) -> usize {
+    let run_at = |text: &str| {
+        text.find(|letter: char| {
+            !(letter.is_ascii_alphanumeric() || letter.is_numeric() || SEPARATORS.contains(&letter))
+        })
+        .unwrap_or(text.len())
+    };
+    let is_group = |run: &str| {
+        let digits = run.trim_matches(SEPARATORS);
+        digits.chars().count() >= 3 && digits.chars().all(char::is_numeric)
+    };
+
+    let mut end = run_at(text);
+    let mut last = &text[..end];
+    while is_group(last) {
+        let Some(space) = text[end..].chars().next().filter(|letter| letter.is_whitespace()) else {
+            break;
+        };
+        let from = end + space.len_utf8();
+        let next = &text[from..from + run_at(&text[from..])];
+        if !is_group(next) {
+            break;
+        }
+        end = from + next.len();
+        last = next;
+    }
+
+    end
+}
+
+fn is_a_code(run: &str) -> bool {
+    if run.chars().all(|letter| letter.is_numeric() || is_between(letter)) {
+        return is_long_number(run);
+    }
+    let odd: usize = run
+        .split(SEPARATORS)
+        .filter(|word| !is_plain(word) && !is_plain_label(word))
+        .map(|word| word.chars().count())
+        .sum();
+
+    odd >= 6 && run.chars().any(char::is_numeric)
+}
+
+fn is_between(letter: char) -> bool {
+    letter.is_whitespace() || SEPARATORS.contains(&letter)
+}
+
+/// Whether `part` is a number written in groups, such as `1234-5678`, and no date.
+fn is_code(part: &str) -> bool {
+    part.contains(is_between)
+        && part.chars().all(|letter| letter.is_numeric() || is_between(letter))
+        && is_long_number(part)
+}
+
+/// Whether `number`, digits and what stands between them, has six digits or more and is no date.
+fn is_long_number(number: &str) -> bool {
+    let groups: Vec<usize> = number.split(is_between).map(|group| group.chars().count()).collect();
+
+    // A date has a year, a month and a day.
+    groups.iter().sum::<usize>() >= 6 && !matches!(groups[..], [4, 1..=2, 1..=2] | [1..=2, 1..=2, 4] | [4, 1..=2])
 }
 
 /// Whether `word`, letters and digits with nothing between them, says nothing: a word in small or
@@ -400,6 +469,38 @@ mod tests {
             assert!(!is_in(mail, "127.0.0.1"), "{mail}");
         }
         assert!(!is_in("https://b2b4you99999.example/shop", "b2b4you99999.example"));
+    }
+
+    #[test]
+    fn a_code_in_a_subject_is_left_out_of_it() {
+        for (subject, left) in [
+            ("Your code is 123456", "Your code is …"),
+            ("123456 is your code", "… is your code"),
+            ("[Acme] 123 456: your code", "[Acme] …: your code"),
+            ("Code 123\u{a0}456\u{a0}789.", "Code …."),
+            ("Your code: 123-456!", "Your code: …!"),
+            ("G-123456 is your verification code", "… is your verification code"),
+            ("Use A1B2C3 to sign in", "Use … to sign in"),
+            ("Your code is k3j9-x2q7", "Your code is …"),
+            ("您的验证码是123456，请勿告诉他人", "您的验证码是…，请勿告诉他人"),
+            ("رمزك هو ١٢٣٤٥٦", "رمزك هو …"),
+            ("Two codes, 123456 and 654321", "Two codes, … and …"),
+        ] {
+            assert_eq!(without_codes(subject), left, "{subject}");
+        }
+        for subject in [
+            "",
+            "Your order 10245 is on its way",
+            "Invoice INV-2026-0042",
+            "What is new in December 2026",
+            "On 2026-12-25, 25.12.2026 and 25/12/2026",
+            "Version 1.2.3-beta4 of the B2B-shop",
+            "The 4th-quarter report",
+            "Dec 24 2026, 10:30 to 12:45",
+            "Ada, Bo und 3 weitere – 50% off…",
+        ] {
+            assert_eq!(without_codes(subject), subject);
+        }
     }
 
     #[test]

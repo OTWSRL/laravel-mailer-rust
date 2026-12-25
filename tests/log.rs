@@ -119,6 +119,24 @@ async fn a_private_mail_leaves_who_and_when_and_no_word_of_it() -> laravel::Resu
 /// The framework's own layout is what most mails of a site are written in. It has to count as plain,
 /// or keeping what mails say would keep next to nothing.
 #[laravel::test]
+async fn a_code_that_nobody_marked_is_left_out_of_the_subject() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        send("123456 is your code, and your order is 10245").await?;
+
+        assert_eq!(
+            entries().await?[0].subject.as_deref(),
+            Some("… is your code, and your order is 10245")
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn an_ordinary_mail_in_the_frameworks_own_layout_is_kept() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
