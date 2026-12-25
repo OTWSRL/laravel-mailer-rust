@@ -874,6 +874,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_entries_that_wait_have_so_much_room_and_no_more() {
+        let lanes = Lanes::default();
+        let held: Vec<_> = (0..100).map_while(|_| lanes.room(400_000)).collect();
+        assert_eq!(held.len(), 40, "sixteen megabytes of them");
+        assert!(lanes.room(1).is_none());
+        drop(held);
+        assert!(lanes.room(1).is_some());
+    }
+
     fn problem(services: Vec<Named>) -> String {
         let mut mailer = Mailer::default();
         for service in services {

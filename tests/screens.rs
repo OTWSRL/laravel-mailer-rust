@@ -897,8 +897,10 @@ async fn the_settings_are_kept_as_they_are_typed() -> laravel::Result<()> {
             .save(SETTINGS, PASSWORD, &[("main", &backup), ("backup", "")])
             .await;
         assert_eq!(said(browser.last()), "");
-        until(async || !world.state().arrived.is_empty()).await;
-        assert_eq!(world.brought_by(), ["Coop"]);
+        until(async || world.state().arrived.len() == 2).await;
+        let mut by = world.brought_by();
+        by.sort();
+        assert_eq!(by, ["Coop", "own"], "and by the way of a day ago, the application's own mailer");
 
         // What was kept goes when it isn't to be kept any more, and nobody is told by email.
         browser.save(SETTINGS, PASSWORD, &[("keeps_content", "")]).await;
@@ -963,11 +965,13 @@ async fn whoever_changes_where_mail_goes_is_told_the_way_it_went() -> laravel::R
         // The next word waits until five minutes after the last.
         app.travel(5.minutes());
         browser.save(SETTINGS, PASSWORD, &[("stopped", "1")]).await;
-        until(async || !world.state().arrived.is_empty()).await;
+        until(async || world.state().arrived.len() == 2).await;
+        let mut by = world.brought_by();
+        by.sort();
         assert_eq!(
-            world.brought_by(),
-            ["Eves"],
-            "nothing is sent any more, and this said so"
+            by,
+            ["Coop", "Eves"],
+            "nothing is sent any more, and this said so, by the way of a day ago too"
         );
         send("Later").await?;
         assert!(world.arrived().is_empty());
@@ -990,13 +994,13 @@ async fn everybody_who_manages_users_is_told_and_switching_mail_off_first_hides_
         account("Dee", "subscriber").await?;
         let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
         choose(Some(coop), None).await?;
-        let mut browser = Browser::of(&app, &ada).await;
         let changes = [
             (("stopped", "1"), "whether any email is sent"),
             (("main", &*barn.to_string()), "the main connection"),
             (("stopped", ""), "whether any email is sent"),
         ];
         for (nth, (change, about)) in changes.into_iter().enumerate() {
+            let mut browser = Browser::of(&app, &ada).await;
             browser.save(SETTINGS, PASSWORD, &[change]).await;
             assert_eq!(said(browser.last()), "");
             until(async || world.state().arrived.len() >= 2).await;
@@ -1012,11 +1016,12 @@ async fn everybody_who_manages_users_is_told_and_switching_mail_off_first_hides_
                 assert!(one.text.contains(about) && one.text.contains(who), "{}", one.text);
                 assert!(one.text.contains("Acme Site"), "{}", one.text);
             }
-            app.travel(5.minutes());
+            app.travel(25.hours());
         }
 
         // One of them can't be reached: the others are told all the same.
         world.loft("Barn", Mood::Refuses);
+        let mut browser = Browser::of(&app, &ada).await;
         browser.save(SETTINGS, PASSWORD, &[("from_name", "Somebody")]).await;
         assert_eq!(said(browser.last()), "");
         until(async || world.asked() >= 2).await;

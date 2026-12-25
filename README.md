@@ -208,8 +208,9 @@ went before the change, also while "Do not send any email" is on. Whoever has on
 to themselves, but not without the others hearing of it:
 
 - **It is written down with the change** and brought by whichever copy of the application comes to it. When it doesn't go, it
-  is tried again for three days, and from the third time on it goes the new way as well. The application's log says when it
-  is given up.
+  goes the new way as well, and is tried again by the old one for three days. The application's log says when it is given up.
+- **The way "before" is the one of a day ago,** so nobody hides a change behind an earlier one of the same day. When the way
+  was changed more than once since then, the mail also goes the way it went before the latest news, and may come twice.
 - **Whoever managed users until lately is told too,** for a month, by the address they had then: somebody could change the
   others' addresses or roles first, or delete them. They read that something was changed, and not by whom or what.
   `mailer:forget` lets such an address go. The managers are written down every night and with each change, and every ten
@@ -436,7 +437,7 @@ Eight tables:
 | `mailer_contents` | What emails said, where that is kept |
 | `mailer_presses` | Who sent a test email, sent one again or deleted from the log, for the limits, until the first clean-up after two hours |
 | `mailer_managers` | The addresses of those who manage users, and for a month of those who did |
-| `mailer_changes` | Who changed where mail goes, and the connections before it, for three days at most, until everybody was told |
+| `mailer_changes` | Who changed where mail goes, and the connections before it, with their encrypted keys, for a day, or until everybody was told: four days at most |
 | `mailer_forget` | The addresses of deleted users until their entries are gone: about ten minutes, for the emails that were on their way |
 
 People are named by the user's key, and in the log and the last three by their email address.

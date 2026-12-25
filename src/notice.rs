@@ -10,6 +10,9 @@
 //!   the way mail went before it ([`CHANGES`]). A mail server that is out, a service whose day is used up
 //!   and an application that is stopped put it off. It is tried again for three days, by whichever copy
 //!   of the application comes to it.
+//! - **"The way before" is the one of a day ago.** Whoever turns the mail to themselves, back and to themselves
+//!   once more would have the last way before be theirs. And a way that is gone for good hides nothing: what is
+//!   changed after it was mended goes by the way that works since, too.
 //! - **It goes to who managed users before, too** ([`MANAGERS`]). Otherwise whoever changes the others'
 //!   addresses or takes their role away first would be the only one to hear.
 //! - **It stands in no line** with the site's other mail, which whoever changed something may fill.
@@ -61,9 +64,8 @@ const CLAIMED: i64 = 3;
 /// then on it is the last of them.
 const PUT_OFF: [i64; 6] = [1, 5, 15, 60, 240, 480];
 
-/// From which try on the word goes today's way as well. Whoever changed something may have done so because
-/// the way before was broken. But it doesn't count as told: today's way may be somebody else's.
-const BESIDES: i64 = 3;
+/// How long a way counts as the one before after it was changed, in hours, and so how long it is kept.
+const SETTLED: i64 = 24;
 
 /// How long a word is tried, in days.
 const TRIED_FOR: i64 = 3;
@@ -136,11 +138,28 @@ struct Unheard {
     about: Vec<String>,
 }
 
-/// Which way a word goes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Way {
-    Before,
-    Today,
+/// A way that mail goes: the mailer's name, and how the settings stood, when they aren't today's.
+struct Way {
+    mailer: String,
+    before: Option<State>,
+}
+
+impl Way {
+    fn of_today() -> Self {
+        Self {
+            mailer: laravel::config().mail.default.clone(),
+            before: None,
+        }
+    }
+
+    /// Whether both go through the same connections, whatever else was set up.
+    fn is(&self, other: &Self) -> bool {
+        self.mailer == other.mailer
+            && match (&self.before, &other.before) {
+                (Some(one), Some(other)) => one.goes_like(other),
+                _ => false,
+            }
+    }
 }
 
 /// Writes down that the managers have to hear of a change, inside the transaction that makes it, and tells
@@ -195,7 +214,16 @@ pub(crate) async fn owe<U: AdminUser>(by: Option<&Person>, mut before: State, ab
     // First this row, then the managers': whoever else writes several of those does it in this order.
     store::settings_row().update(values! { owed: id }).await?;
     // Everybody who is known is told of it, those of now and those from before.
-    remember(people, first - 1).await
+    remember(people, first - 1).await?;
+    // Whoever couldn't be told of an earlier one waits for hours by now.
+    let soon = now() + COLLECTED.minutes();
+    db::table(MANAGERS)
+        .filter(col("tries").gt(0))
+        .filter(col("next_at").gt(soon))
+        .update(values! { next_at: soon })
+        .await?;
+
+    Ok(())
 }
 
 /// Those who manage users now, by the hash of their address.
@@ -248,7 +276,15 @@ pub(crate) async fn look<U: AdminUser>() -> laravel::Result<()> {
         // Behind the same row as a change, so that neither waits for the other in a circle.
         let owed: Option<Option<i64>> = store::settings_row().lock_for_update().value("owed").await?;
         // Whoever is new has heard of nothing, and is owed nothing: they came after the change.
-        remember(people, owed.flatten().unwrap_or(0)).await
+        let newest: Option<i64> = match owed.flatten() {
+            Some(owed) => Some(owed),
+            None => {
+                let old = now() - SETTLED.hours();
+                db::table(CHANGES).filter(col("created_at").lt(old)).delete().await?;
+                db::table(CHANGES).use_write_connection().max("id").await?
+            }
+        };
+        remember(people, newest.unwrap_or(0)).await
     })
     .await?;
     db::table(MANAGERS)
@@ -384,7 +420,6 @@ pub(crate) async fn tell_all() -> laravel::Result<Option<Timestamp>> {
             .filter(col("owed").eq(newest))
             .update(values! { owed: None::<i64> })
             .await?;
-        db::table(CHANGES).filter(col("id").le(newest)).delete().await?;
 
         Ok(ended > 0)
     })
@@ -414,31 +449,44 @@ async fn tell(one: &Known, newest: i64) -> laravel::Result<()> {
             .update(values! { told: up_to, tries: 0, next_at: now() + COLLECTED.minutes() })
             .await
     };
-    let went_with = async |sender: &str| row().update(values! { sender: sender }).await;
-    let message = |way| message(one, &changes, way);
-    let today = || (laravel::config().mail.default.clone(), None);
+    let goes = async |way: Way| {
+        let message = message(one, &changes, way.before.is_some());
+        goes(way, &one.address, message).await
+    };
 
-    let went = match way_before(changes.first).await? {
-        Some((mailer, mut before)) => {
+    // First by the way of whoever hasn't been told since: the one below may take its time to say no.
+    let settled = settled_way(&changes).await?;
+    let mut besides = false;
+    if one.told_besides < newest {
+        let since = way_before(one.told_besides.max(one.told), newest).await?;
+        if let Some(since) = since.filter(|since| !settled.as_ref().is_some_and(|settled| settled.is(since))) {
+            besides = goes(since).await;
+        }
+    }
+    let is_settled = settled.is_some();
+    let mut went = false;
+    if let Some(mut way) = settled {
+        let sender = way.before.as_mut().map(|before| {
             let choices = &mut before.choices;
             if let Some(sender) = sender_of(one, &choices.from_address) {
                 (choices.from_address, choices.from_name) = (sender, String::new());
             }
-            let sender = choices.from_address.clone();
-            let went = goes((mailer, Some(before)), &one.address, message(Way::Before)).await;
-            if went && one.sender.as_ref() != Some(&sender) {
-                went_with(&sender).await?;
-            }
-            went
+            choices.from_address.clone()
+        });
+        went = goes(way).await;
+        if went && sender != one.sender {
+            row().update(values! { sender: sender }).await?;
         }
-        // Mail never reached anybody before, so there is no better way than today's.
-        None => goes(today(), &one.address, message(Way::Today)).await,
-    };
-    if went {
+    }
+    if !went && !besides && one.told_besides < newest {
+        besides = goes(Way::of_today()).await;
+    }
+    // Where mail reached nobody a day ago, there is no better way than the others.
+    if went || !is_settled && besides {
         is_told(newest).await?;
         return Ok(());
     }
-    if one.tries + 1 >= BESIDES && one.told_besides < newest && goes(today(), &one.address, message(Way::Today)).await {
+    if besides {
         row().update(values! { told_besides: newest }).await?;
     }
     let old = now() - (TRIED_FOR * 24).hours();
@@ -451,6 +499,7 @@ async fn tell(one: &Known, newest: i64) -> laravel::Result<()> {
         tracing::error!(
             manager = one.id,
             change = given_up,
+            by_another_way = besides || one.told_besides >= given_up,
             "Email: for {TRIED_FOR} days somebody who manages users couldn't be told, by the way email went before, that \
              where this site's email goes was changed. It isn't tried any more"
         );
@@ -462,8 +511,9 @@ async fn tell(one: &Known, newest: i64) -> laravel::Result<()> {
     row().update(values! { next_at: now() + wait.minutes() }).await?;
     tracing::warn!(
         manager = one.id,
-        "Email: somebody who manages users couldn't be told by email yet that where this site's email goes was \
-         changed. It is tried again in {wait} minutes"
+        by_another_way = besides || one.told_besides >= newest,
+        "Email: somebody who manages users couldn't be told yet, by the way email went before, that where this site's \
+         email goes was changed. It is tried again in {wait} minutes"
     );
 
     Ok(())
@@ -520,35 +570,67 @@ fn sender_of(one: &Known, of_then: &str) -> Option<String> {
     turn.checked_sub(1).map(|nth| others[nth].to_owned())
 }
 
-/// The mailer the site's mail went through before a change, and how it stood, or `None` when that brought
-/// mail to nobody, as on a new site.
-async fn way_before(change: i64) -> laravel::Result<Option<(String, State)>> {
-    let written: Option<String> = db::table(CHANGES)
-        .filter(col("id").le(change))
+/// The way the site's mail went a day before the first of `changes`, or the first way since that brought it to
+/// anybody. `None` when there is none, as on a new site.
+async fn settled_way(changes: &Unheard) -> laravel::Result<Option<Way>> {
+    let from = changes.from - SETTLED.hours();
+    let written = db::table(CHANGES)
+        .filter(col("id").le(changes.first))
+        .filter(col("created_at").ge(from));
+
+    first_that_reaches(written.order_by(col("id").asc())).await
+}
+
+/// The way it went before the first change after `told`, up to `newest`.
+async fn way_before(told: i64, newest: i64) -> laravel::Result<Option<Way>> {
+    let next: Option<i64> = db::table(CHANGES)
+        .filter(col("id").gt(told))
+        .filter(col("id").le(newest))
+        .use_write_connection()
+        .min("id")
+        .await?;
+    let Some(next) = next else {
+        return Ok(None);
+    };
+    let written = db::table(CHANGES).filter(col("id").le(next)).limit(1);
+
+    first_that_reaches(written.order_by(col("id").desc())).await
+}
+
+/// The first of the ways that `written` names that brings mail to people.
+async fn first_that_reaches(written: Builder) -> laravel::Result<Option<Way>> {
+    let ways: Vec<String> = written
         .filter(col("before").is_not_null())
         .use_write_connection()
-        .order_by(col("id").desc())
-        .limit(1)
-        .value("before")
+        .pluck("before")
         .await?;
-    let Some(before) = written.and_then(|written| serde_json::from_str::<State>(&written).ok()) else {
-        return Ok(None);
-    };
-    if before.choices.main.is_some() {
-        return Ok(Some((MAILER.to_owned(), before)));
+    for before in ways {
+        let Ok(before) = serde_json::from_str::<State>(&before) else {
+            continue;
+        };
+        if before.choices.main.is_some() {
+            return Ok(Some(Way {
+                mailer: MAILER.to_owned(),
+                before: Some(before),
+            }));
+        }
+        if let Some(own) = config::without_connections()
+            && mailer_reaches_people(&own.name).await != Reach::Nobody
+        {
+            return Ok(Some(Way {
+                mailer: own.name,
+                before: Some(before),
+            }));
+        }
     }
-    let Some(own) = config::without_connections() else {
-        return Ok(None);
-    };
-    let reaches = mailer_reaches_people(&own.name).await;
 
-    Ok((reaches != Reach::Nobody).then_some((own.name, before)))
+    Ok(None)
 }
 
 /// Whether the mail went that way.
-async fn goes((mailer, before): (String, Option<State>), address: &str, message: Message) -> bool {
-    let sending = async { mail::mailer(&mailer).to(address).send(message).await };
-    let sent = match before {
+async fn goes(way: Way, address: &str, message: Message) -> bool {
+    let sending = async { mail::mailer(&way.mailer).to(address).send(message).await };
+    let sent = match way.before {
         Some(before) => engine::as_before(before, sending).await,
         None => sending.await,
     };
@@ -557,7 +639,7 @@ async fn goes((mailer, before): (String, Option<State>), address: &str, message:
 }
 
 /// What they read. It holds no word that somebody chose but the addresses of those who made the changes.
-fn message(one: &Known, changes: &Unheard, way: Way) -> Message {
+fn message(one: &Known, changes: &Unheard, is_before: bool) -> Message {
     let app = &laravel::config().app;
     let site = in_a_line(&app.name);
     let (from, to) = (when::shown(changes.from), when::shown(changes.to));
@@ -601,9 +683,10 @@ fn message(one: &Known, changes: &Unheard, way: Way) -> Message {
              there is nothing to do.\n\nIf you don't, tell whoever runs the site, and not by email"
         }
     };
-    let which = match way {
-        Way::Before => "This email went the way the site's email went before the change.",
-        Way::Today => "This email went the way the site's email goes since the change.",
+    let which = if is_before {
+        "This email went the way the site's email went before the change."
+    } else {
+        "This email went the way the site's email goes since the change."
     };
     let _ = write!(
         text,

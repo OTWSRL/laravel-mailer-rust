@@ -198,6 +198,15 @@ impl State {
         }
     }
 
+    /// Whether mail goes through the same connections as with `other`.
+    pub(crate) fn goes_like(&self, other: &Self) -> bool {
+        let chosen = |state: &Self| (state.choices.main, state.choices.backup);
+
+        chosen(self) == chosen(other)
+            && self.connection(self.choices.main) == other.connection(other.choices.main)
+            && self.connection(self.choices.backup) == other.connection(other.choices.backup)
+    }
+
     /// Whether a connection was ever chosen, or is.
     pub(crate) const fn was_set_up(&self) -> bool {
         self.is_set_up || self.choices.main.is_some()

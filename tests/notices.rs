@@ -47,11 +47,6 @@ async fn at_rest(world: &World) -> usize {
 async fn owed() -> laravel::Result<u64> {
     let newest: Option<Option<i64>> = db::table("mailer_settings").value("owed").await?;
     let Some(newest) = newest.flatten() else {
-        assert_eq!(
-            rows("mailer_changes").await?,
-            0,
-            "nothing is kept that nobody waits for"
-        );
         return Ok(0);
     };
 
@@ -143,8 +138,10 @@ async fn a_word_that_does_not_go_is_brought_later_by_the_way_before() -> laravel
         let mut browser = Browser::of(&app, &ada).await;
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
         assert_eq!(said(browser.last()), "");
-        assert!(at_rest(&world).await >= 2, "one for each of them");
-        assert_eq!(owed().await?, 2);
+        assert!(at_rest(&world).await >= 4, "one for each of them, and one by today's way");
+        let both = |by: &str| [(by.to_owned(), "ada@example.test".to_owned()), (by.to_owned(), "bo@example.test".to_owned())];
+        assert_eq!(words(&world), both("Barn"));
+        assert_eq!(owed().await?, 2, "today's way may be somebody else's");
         clean(&app).await;
         assert_eq!(world.asked(), 0, "not again at once");
 
@@ -157,8 +154,7 @@ async fn a_word_that_does_not_go_is_brought_later_by_the_way_before() -> laravel
         world.loft("Coop", Mood::Well);
         app.travel(61.seconds());
         clean(&app).await;
-        let both = [("Coop", "ada@example.test"), ("Coop", "bo@example.test")];
-        assert_eq!(words(&world), both.map(|(by, to)| (by.to_owned(), to.to_owned())));
+        assert_eq!(words(&world), both("Coop"));
         assert_eq!(owed().await?, 0);
         app.travel(1.day());
         clean(&app).await;
@@ -182,23 +178,94 @@ async fn a_word_goes_todays_way_too_and_is_given_up_after_three_days() -> larave
         world.loft("Coop", Mood::Refuses);
         let mut browser = Browser::of(&app, &ada).await;
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
-        assert_eq!(at_rest(&world).await, 1);
-        let mut brought = Vec::new();
+        assert_eq!(at_rest(&world).await, 2);
+        assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
         for minutes in [2, 6, 16, 61] {
             app.travel(minutes.minutes());
             clean(&app).await;
-            brought.push(words(&world).into_iter().map(|(by, _)| by).collect::<Vec<_>>());
-            assert_eq!(owed().await?, 1);
+            assert_eq!((words(&world), owed().await?), (vec![], 1), "once by today's");
+            assert!(world.asked() > 0, "and tried on by the other");
         }
-        let none = Vec::<String>::new();
-        assert_eq!(
-            brought,
-            [none.clone(), vec!["Barn".to_owned()], none.clone(), none],
-            "once by today's"
-        );
         app.travel(3.days());
         clean(&app).await;
         assert_eq!((owed().await?, words(&world)), (0, vec![]));
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever turns the mail to themselves, back before anybody looks and to themselves once more has the way "before"
+/// be theirs. What counts is the way of a day ago.
+#[laravel::test]
+async fn mail_that_is_turned_away_and_back_and_away_again_keeps_nobody_from_hearing() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        let turn = async |main: i64| {
+            let mut browser = Browser::of(&app, &ada).await;
+            browser.save(SETTINGS, PASSWORD, &[("main", &main.to_string())]).await;
+            assert_eq!(said(browser.last()), "");
+        };
+        turn(barn).await;
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(words(&world), [("Coop".to_owned(), "ada@example.test".to_owned())]);
+        turn(coop).await;
+        turn(barn).await;
+        app.travel(6.minutes());
+        clean(&app).await;
+        let by: Vec<String> = words(&world).into_iter().map(|(by, _)| by).collect();
+        assert!(by.contains(&"Coop".to_owned()), "{by:?}");
+        assert_eq!(owed().await?, 0);
+
+        // A day later the way it goes is the one that counts.
+        app.travel(25.hours());
+        clean(&app).await;
+        assert_eq!(rows("mailer_changes").await?, 0, "nothing is kept any longer");
+        turn(coop).await;
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A provider that is gone for good takes no word any more, and the word is tried there for three days. What is
+/// changed meanwhile is told by the way that works since.
+#[laravel::test]
+async fn a_way_that_is_gone_for_good_hides_no_later_change() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn, nest) = (loft("Coop").await?, loft("Barn").await?, loft("Nest").await?);
+        choose(Some(coop), None).await?;
+        world.loft("Coop", Mood::Refuses);
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
+        app.travel(2.minutes());
+        clean(&app).await;
+        app.travel(5.hours());
+        clean(&app).await;
+        assert_eq!((words(&world), owed().await?), (vec![], 1), "once by that way");
+
+        // Two at one moment, so that the way before the last one is somebody else's already.
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &nest.to_string())]).await;
+        browser.save(SETTINGS, PASSWORD, &[("backup", &coop.to_string())]).await;
+        app.travel(6.minutes());
+        clean(&app).await;
+        let arrived = world.arrived();
+        let by: Vec<&str> = arrived.iter().map(|one| one.by.as_str()).collect();
+        assert_eq!(by, ["Barn"], "the way before the first they haven't heard of");
+        assert!(arrived[0].text.contains("- the backup connection"), "{}", arrived[0].text);
+        assert_eq!(owed().await?, 1, "and by the first way it is tried on");
 
         Ok(())
     })
@@ -224,7 +291,8 @@ async fn a_word_outlives_the_copy_that_owed_it() -> laravel::Result<()> {
             let mut browser = Browser::of(&app, &ada).await;
             browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
             assert_eq!(said(browser.last()), "");
-            assert_eq!(at_rest(&world).await, 1);
+            assert_eq!(at_rest(&world).await, 2);
+            assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
 
             Ok::<_, laravel::Error>(barn)
         })
@@ -392,8 +460,9 @@ async fn a_sender_nobody_takes_mail_from_keeps_no_word_back() -> laravel::Result
         until(async || !world.state().arrived.is_empty()).await;
         assert_eq!(world.arrived()[0].from, "The site <known@example.test>");
         assert_eq!(at_rest(&world).await, 1);
-        app.travel(10.minutes());
-
+        // So long ago that the way of a day ago has the address nobody knows.
+        app.travel(25.hours());
+        let mut browser = Browser::of(&app, &ada).await;
         world.state().unwanted = Some("stranger@example.test".to_owned());
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
         assert!(at_rest(&world).await >= 1);
