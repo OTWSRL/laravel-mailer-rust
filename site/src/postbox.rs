@@ -1,6 +1,8 @@
 //! An email service of the application's own: mail into one of the postboxes on the wall. It stands
 //! in for whatever a site has that the package doesn't bring, and shows all there is to adding one.
 
+use std::time::Duration;
+
 use laravel::mail::SentMessage;
 use otwdesign_admin::Field;
 use otwdesign_mailer::{Failure, Letter, Problem, Service, Settings};
@@ -45,7 +47,7 @@ impl Service for Postbox {
         })
     }
 
-    /// The box 404 isn't there, the box 13 is always full.
+    /// The box 404 isn't there, the box 13 is always full, and at the box 77 the lid falls shut slowly.
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
         match settings.get("number") {
             "404" => return Err(Failure::refused("There is no such box on the wall.").said("404 of 12 boxes")),
@@ -61,6 +63,10 @@ impl Service for Postbox {
                 "text": letter.text(),
             });
             outbox::write(&line).map_err(|_| Failure::not_known("The box fell off the wall."))?;
+        }
+
+        if settings.get("number") == "77" {
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
 
         Ok(SentMessage::new(format!("postbox-{}", letter.id())))

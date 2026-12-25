@@ -94,13 +94,13 @@ mails then go through the connections, and are held, like all others.
 Then nothing stands behind the connections, and while none is chosen a mail fails and says so. `connections` may be a member
 of a `failover`: the next member has its turn when the connection and its backup both fail.
 
-**While no connection is chosen** a mail goes through the mailer that `MAIL_MAILER` names, whatever it is, also one of the
-application's own in the place of the framework's `log` or `resend`. The framework doesn't let one mailer hand a mail to
-another, so it gets a copy, which has another id. What a package told the mailer about the mail (a transport option) is
-carried over when its type is known: the private mark, `Template` and `Topic` are, and yours is once the application names
-it, `app.mailer().carries::<Sandbox>()`. A mail with one that isn't known fails and says so: it may be what keeps the mail
-from the person it is addressed to. Resend knows by its id a mail that it had before, so there a queued mail that it took without an answer may come
-twice.
+**While no connection is chosen** a mail goes through the mailer that `MAIL_MAILER` names, whatever it is, also one of
+the application's own in the place of the framework's `log` or `resend`. The framework doesn't let one mailer hand a
+mail to another, so it gets a copy, which has another id. What a package told the mailer about the mail (a transport
+option) is carried over when its type is known: the private mark, `Template` and `Topic` are, and yours is once the
+application names it, `app.mailer().carries::<Sandbox>()`. A mail with one that isn't known fails and says so: it may be
+what keeps the mail from the person it is addressed to. Resend knows by its id a mail that it had before, so there a
+queued mail that it took without an answer may come twice.
 
 ## When a connection fails
 
@@ -113,10 +113,12 @@ twice.
   less than the fifteen seconds they are given. An ordinary mail that was handed over and has no answer yet is waited for
   longer, 25 seconds at most: a slow answer is no reason to send it a second time.
 - **A mail goes its way to the end,** and so does its entry in the log, when whoever sent it leaves, and past a transaction
-  of the caller's that is undone. An orderly stop of the application waits for it.
+  of the caller's that is undone. An orderly stop of the application waits for it. What stops takes no new work on, though:
+  a mail that is sent while it stops ends when its sender leaves, and its entry says "Not known".
 - **A queued mail is tried again** by the queue, as often as the application's queue tries. It is given up at once only when
-  every connection refused this very mail, because an address doesn't exist, say. A wrong key, a quota that is used up or a
-  server that can't be reached is no such reason: somebody may mend it meanwhile.
+  every connection refused this very mail, because an address doesn't exist, say. A wrong key, a quota that is used up, a
+  sender's address that the service doesn't know yet or a server that can't be reached is no such reason: somebody may mend
+  it meanwhile.
 - **An address that a mail server doesn't take is left out,** and the others get the mail. The log's entry names it. When
   none of them is taken, the mail is refused.
 - **When the settings themselves can't be read,** the mail fails. It doesn't go the old way.
@@ -140,11 +142,13 @@ the page gets the error. Queued, they are tried again.
 When a connection breaks, or takes too long, after it was handed the mail, nobody knows whether the mail went. The log then
 says "Not known". The backup sends it all the same, and so does the queue's next try, since a mail that comes twice is
 better than a sign-in code that never comes. The queue gives such a mail one more try at most, so with a backup it comes
-four times at the very most. A queued mail may also come twice when its worker is stopped right after the mail went and
-before the queue was told, as with everything a queue does.
+four times at the very most. It knows from the log that there was a try: without one, or when its entry couldn't be
+written, the queue doesn't try such a mail again. A queued mail may also come twice when its worker is stopped right after
+the mail went and before the queue was told, as with everything a queue does.
 
-Resend is told each mail's own id and sends it once, however often it is asked within a day. The other services take no
-such id. A newsletter that must not come twice needs a service that keeps count itself.
+Resend is told each mail's own id and sends it once, however often it is asked within a day, so the queue tries such a mail
+as often as any other. The other services take no such id. A newsletter that must not come twice needs a service that keeps
+count itself.
 
 A mail server that takes the call and then says nothing at all is reported the same way, though it was never handed the
 mail: the time for it was up.
@@ -263,7 +267,9 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   email to somebody else that speaks of them, or that names them as its sender or for the answer; and one that is sent to
   them after the deletion.
 - **Mail that doesn't go through a connection isn't in it:** see [the table above](#what-goes-through-a-connection).
-- **A log that can't be written fails no mail.** The application's log says that an entry is missing.
+- **A log that can't be written fails no mail.** A mail waits two seconds for its entry, which may take a minute more by
+  itself, as long as those that wait fill no more than 16 MB. After that the application's log says that one is missing, and
+  names the mail by its id.
 - **What an email looked like** is drawn when somebody presses for it, by the admin's `Card::html`: nothing in it runs or is
   fetched, and no link in it leads anywhere.
 - **Searching a large log is work for the whole database,** and so is a page more than a thousand emails back. Each copy of
@@ -307,12 +313,12 @@ cargo run -- mailer:status
   ```
 
   No connection is chosen any more, "Do not send any email" is off, and mail goes through the application's own mailer
-  again. The connections stay, to be chosen again. Whoever manages users is told by email. The command says when that mailer reaches nobody either, as `log` does:
-  then sign in with a backup code, or set `MAIL_MAILER` to one that sends and start the application again. A role that must
-  use a code still must: only a site where no connection was ever chosen counts as one that sends no mail. With
-  [two-step sign-in](https://crates.io/crates/otwdesign-laravel-otp), `OTP_DISABLED=true` in the environment and a restart
-  let everybody in on their password, until it is taken out again. Its `otp:reset` isn't enough for somebody whose role must
-  use a code: they are asked for one by email.
+  again. The connections stay, to be chosen again. Whoever manages users is told by email. The command says when that
+  mailer reaches nobody either, as `log` does: then sign in with a backup code, or set `MAIL_MAILER` to one that sends
+  and start the application again. A role that must use a code still must: only a site where no connection was ever
+  chosen counts as one that sends no mail. With [two-step sign-in](https://crates.io/crates/otwdesign-laravel-otp),
+  `OTP_DISABLED=true` in the environment and a restart let everybody in on their password, until it is taken out again.
+  Its `otp:reset` isn't enough for somebody whose role must use a code: they are asked for one by email.
 - **"The mail settings have no row in the database":** part of a backup was put back, say. No email goes out, and nobody
   comes in without a code for it. Save Email, Settings, or run `mailer:own`: both write the row anew.
 - **Nothing is wrong and nothing arrives:** look at the log's entry. "Sent" with a number of the service's means that the
@@ -388,21 +394,29 @@ app.mailer().service(Pigeons);
 
 - **Say how a failure ended:** `Failure::refused` when it will never take this mail, `not_now` when it may later, and
   `not_known` when the mail was handed over and no answer came. `http::ask` and `accepted` say it for a service that is
-  asked over HTTP. Give the reason in words of your own: it is written into the log. What the service answered goes into
-  `said`, which only the person who sends a test email is shown.
+  asked over HTTP: only the answers 400, 413 and 422 are a no to the mail itself. Give the reason in words of your own:
+  it is written into the log. What the service answered goes into `said`, which only the person who sends a test email
+  is shown.
 - **`check` judges what was typed,** beyond what the fields ask for, and has five seconds. When it fails, hangs or panics,
   nothing is saved and the person is told so. They are shown 250 characters of what it answers.
 - **`at_once` says how many mails your service is given at once** by each copy of the application: ten unless you say another
   number. Answer `Failure::busy` when it has too many all the same: a private mail is then tried again while it has time.
 - **Say `letter.handing_over()` right before the mail leaves.** From then on an ordinary mail's slow answer is waited for,
-  and the backup doesn't send the same mail meanwhile. Say `letter.left_out(address, why)` for an address that your service
-  didn't take while it took the others.
+  and the backup doesn't send the same mail meanwhile. With `letter.says_when()` before it you promise that nothing leaves
+  earlier, so a mail that never got that far is known not to have gone.
+- **Say `letter.goes_once()`** when your service is given `letter.id()` as its key against sending twice: then a mail without
+  an answer is tried again as often as any other.
+- **Not everybody:** say `letter.left_out(address, why)` for an address that your service didn't take while it took the
+  others, and `letter.went_to_all_but(others)` as it goes, when it takes the mail for a few at a time.
 - **Files** come from `letter.files()`, read, with those that are named by an address fetched by the rule above, or from
   `letter.attachments()` as they were named, for a service that fetches them itself.
 - **Don't block the thread:** a call that isn't `async` belongs into `tokio::task::spawn_blocking`.
 - **`free` names the fields that may change while the password stays,** and only those that say nothing of where it goes.
 - **When sending hangs or panics,** it is a failure like another, and the backup has its turn. No lock and no transaction
-  of this package's is held while your code runs.
+  of this package's is held while your code runs. Of a panic the application's log has the place and not the words, which
+  may hold a key. That holds for the task your code was called in and not for one it starts itself.
+- **Don't send with the application's mail from within a service:** `mail::to(..)` comes back to the same connection, and can
+  wait for the very place its own mail holds.
 - **A server that a person types** is asked with `http::client_to(url)`, which connects to nothing but the addresses that the
   rule about the application's own network allows. It uses no proxy, which would look the name up again, and follows no
   redirect. For anything but HTTP, `otwdesign_mailer::host::addresses` gives the addresses to connect to.

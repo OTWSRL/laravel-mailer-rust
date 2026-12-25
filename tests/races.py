@@ -10,8 +10,10 @@ import concurrent.futures
 import http.client
 import http.cookiejar
 import json
+import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -274,8 +276,10 @@ def test_emails_beyond_the_limit(_):
     while (status := ADA[0].press(f"{CONNECTIONS}/{number}", "test", to="reader@example.test")[0]) == 200:
         went += 1
     check(status == 422 and went == TESTS_AN_HOUR, f"{went} test emails went in the hour, then {status}")
-    status, _ = BO[0].press(f"{CONNECTIONS}/{number}", "test", to="reader@example.test")
-    check(status == 200, f"somebody else's test email: {status}")
+    # The address has had its twenty too, whoever sends. Another one hasn't, and nor has Bo.
+    for address, right in (("Reader@example.test", 422), ("bo@example.test", 200)):
+        status, _ = BO[0].press(f"{CONNECTIONS}/{number}", "test", to=address)
+        check(status == right, f"somebody else's test email to {address}: {status}")
 
 
 def the_most_connections(_):
@@ -342,6 +346,37 @@ def mails_beside_a_clean_up(rounds):
         check(f"A message from {names[0]} after" in body, "a mail after the deletion is in the log")
 
 
+def a_sender_leaves_while_the_site_stops(_):
+    """What stops takes no work on, so the mail is sent while its sender waits, and ends when they leave. It is out by
+    then, and the log knows it."""
+    ADA[0].send(CONNECTIONS, postbox("Slow", "77"))
+    ADA[0].send(SETTINGS, ADA[0].settings(main=str(connection("Slow"))), method="PUT")
+    name = f"{next(NEXT)} leaving"
+    browser = ADA[1]
+    copy = int(subprocess.run(["lsof", "-nP", f"-iTCP:{browser.port}", "-sTCP:LISTEN", "-t"], capture_output=True, text=True).stdout.split()[0])
+    cookies = "; ".join(f"{cookie.name}={cookie.value}" for cookie in browser.jar)
+    body = urllib.parse.urlencode({"name": name, "message": "Hello."}).encode()
+    line = http.client.HTTPConnection("127.0.0.1", browser.port, timeout=60)
+    line.putrequest("POST", "/write-to-us")
+    for key, value in (browser.headers("application/x-www-form-urlencoded") | {"Cookie": cookies, "Content-Length": str(len(body))}).items():
+        line.putheader(key, value)
+    line.endheaders()
+    line.send(body[:5])
+    time.sleep(0.5)
+    os.kill(copy, signal.SIGTERM)
+    time.sleep(0.5)
+    line.send(body[5:])
+    until = time.monotonic() + 10
+    while not outbox(f"A message from {name}") and time.monotonic() < until:
+        time.sleep(0.05)
+    line.close()
+    time.sleep(1)
+    went = len(outbox(f"A message from {name}"))
+    entries = sql(f"select status from mailer_log where subject = 'A message from {name}'")
+    check(went == 1, f"the mail left {went} times")
+    check(entries == ["unsure"], f"it left, and the log says {entries}")
+
+
 ROUNDS = [
     ("one name for a connection, six times at once", one_name_six_times, 4),
     ("two forms of the settings at once", two_forms_of_the_settings, 6),
@@ -352,6 +387,8 @@ ROUNDS = [
     ("the most connections there can be", the_most_connections, 1),
     ("a role taken while a request arrives", the_right_is_taken_while_the_request_arrives, 1),
     ("mails beside the log's deletion", mails_beside_a_clean_up, 4),
+    # The last one: it stops a copy.
+    ("a sender who leaves while the site stops", a_sender_leaves_while_the_site_stops, 1),
 ]
 for name, work, rounds in ROUNDS:
     before = len(FAILED)
