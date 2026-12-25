@@ -106,7 +106,8 @@ impl<U: AdminUser> Resource for Log<U> {
         let is_dear = Readers::is_dear(query.search.is_some(), offset);
         let mailer = laravel::resolve::<Mailer>().await?;
         let Some(place) = mailer.readers().place(number(&access)?, is_dear).await else {
-            laravel::abort!(503, BUSY);
+            // The asker's own doing, and no error of the site's: that would be a line in its log each time.
+            laravel::abort!(429, BUSY);
         };
         // Whoever leaves doesn't stop the statement, so its place is taken until it has ended.
         let (entries, total) = work::to_its_end(async move {

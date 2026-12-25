@@ -81,7 +81,7 @@ async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> lara
             "a page and a sign-in waited for {others:?}"
         );
         for tab in &tabs {
-            tab.assert_status(503);
+            tab.assert_status(429);
         }
         hers.assert_ok();
         assert!(
