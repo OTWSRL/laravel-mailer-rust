@@ -13,7 +13,7 @@ use laravel::db::{self, Condition, col, values};
 use laravel::event::Event;
 use laravel::model::Deleted;
 use laravel::time::ToSpan;
-use otwdesign_admin::AdminUser;
+use otwdesign_admin::{AdminUser, transaction_within};
 
 use crate::log::{self, CONTENTS, LOG, lowered};
 use crate::service::Mailer;
@@ -24,6 +24,10 @@ const FORGET: &str = "mailer_forget";
 
 /// How many ids one stretch covers.
 const STRETCH: i64 = 1_000;
+
+/// How long one deletion may take, in seconds. It holds the room behind the log's last entry on MySQL and
+/// MariaDB, where every mail writes its own. A thousand of the largest contents are gone in one.
+pub(crate) const HOLDS: u16 = 10;
 
 /// How many contents are weighed at once: two hundred of the largest are forty megabytes.
 const HEAVY: u64 = 200;
@@ -135,7 +139,7 @@ async fn stretches(end: i64, which: Condition) -> laravel::Result<u64> {
     while let Some(from) = next(LOG, "id", done).await?.filter(|from| *from <= end) {
         let to = end.min(from + STRETCH - 1);
         let which = which.clone();
-        gone += db::transaction(async move |_| {
+        gone += transaction_within(HOLDS, async move |_| {
             // The entries before what they said, as a mail writes them: MySQL and MariaDB hold the room behind
             // the last row too, and the other way round each would wait for the other.
             let entries = || db::table(LOG).filter(col("id").between(from, to));

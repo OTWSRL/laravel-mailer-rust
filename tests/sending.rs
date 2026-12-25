@@ -390,6 +390,76 @@ async fn a_mail_and_the_clean_up_never_wait_for_each_other() -> laravel::Result<
     .await
 }
 
+/// The clean-up holds the room of the log's newest entries while it deletes what their mails said, and
+/// waits there for whoever holds that. It gives up, at the server too, and mails have their entries again.
+#[laravel::test]
+async fn a_clean_up_that_has_to_wait_holds_the_log_for_ten_seconds() -> laravel::Result<()> {
+    if !["mysql", "mariadb"].contains(&database().0.as_str()) {
+        return Ok(());
+    }
+    keep_the_log();
+    let world = World::default();
+    let app = apart(&world, "held", |builder| builder).await;
+    let (stopped, is_stopped) = oneshot::channel();
+    let (gave_up, has_given_up) = oneshot::channel();
+    let holding = app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        let settings = || db::table("mailer_settings");
+        settings().update(values! { keeps_content: true }).await?;
+        send("The first").await?;
+        send("The second").await?;
+        settings()
+            .update(values! { cleared_to: 2, keeps_content: false })
+            .await?;
+
+        let (locked, is_locked) = oneshot::channel();
+        let (free, is_free) = oneshot::channel::<()>();
+        let theirs = "select log_id from mailer_contents where log_id = 1 for update";
+        laravel::task::background(hold(theirs, locked, is_free))?;
+        is_locked.await.expect("it is locked");
+        let _ = stopped.send(());
+        let took: Duration = has_given_up.await.expect("the clean-up ends");
+        assert!(took < Duration::from_secs(14), "{took:?}");
+        // What it held is free, though the other one still holds the text.
+        send("The third").await?;
+        let written: i64 = entries()
+            .await?
+            .iter()
+            .filter(|one| one.subject.as_deref() == Some("The third"))
+            .count() as i64;
+        assert_eq!(written, 1);
+        drop(free);
+
+        Ok::<_, laravel::Error>(())
+    });
+    let cleaning = async {
+        is_stopped.await.expect("the text is held");
+        let began = Instant::now();
+        let ended = app.command("mailer:clean").await;
+        ended.assert_failed();
+        let _ = gave_up.send(began.elapsed());
+    };
+    let (held, ()) = tokio::join!(holding, cleaning);
+    held?;
+    app.scope(async || {
+        assert_eq!(
+            rows("mailer_log").await?,
+            3,
+            "nothing of a stretch that was given up is made"
+        );
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.command("mailer:clean").await.assert_successful();
+    app.scope(async || {
+        assert_eq!((rows("mailer_log").await?, rows("mailer_contents").await?), (1, 0));
+
+        Ok(())
+    })
+    .await
+}
+
 /// Holds a table with the statement `lock` until `is_free` is told or dropped.
 async fn hold(lock: &'static str, locked: oneshot::Sender<()>, is_free: oneshot::Receiver<()>) -> laravel::Result<()> {
     db::transaction(async move |tx| {

@@ -12,6 +12,7 @@ use laravel::db::{self, Builder, col, values};
 use laravel::mail::{Address, Email, Message, SentMessage, TransportOption};
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::Private;
+use otwdesign_admin::transaction_within;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -822,7 +823,7 @@ pub(crate) async fn delete(ids: &[i64]) -> laravel::Result<u64> {
     }
     let ids = ids.to_vec();
 
-    db::transaction(async move |_| {
+    transaction_within(sweep::HOLDS, async move |_| {
         // In the order a mail writes them, so that neither waits for the other.
         let gone = db::table(LOG).filter(col("id").is_in(ids.clone())).delete().await?;
         db::table(CONTENTS).filter(col("log_id").is_in(ids)).delete().await?;
