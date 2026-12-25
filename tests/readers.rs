@@ -17,14 +17,92 @@ use tokio::time::sleep;
 const SEARCH: &str = "/admin/email-log?s=nobody-has-this";
 const FAR: &str = "/admin/email-log?paged=4000";
 
+/// Holds the log's table until the other side is dropped.
+fn hold(lock: &'static str) -> laravel::Result<(oneshot::Receiver<()>, oneshot::Sender<()>)> {
+    let (locked, is_locked) = oneshot::channel();
+    let (free, is_free) = oneshot::channel::<()>();
+    laravel::task::background(async move {
+        db::transaction(async move |tx| {
+            tx.query(lock).unprepared().await?;
+            let _ = locked.send(());
+            let _ = is_free.await;
+            if lock.starts_with("lock tables") {
+                tx.query("unlock tables").unprepared().await?;
+            }
+            Ok(())
+        })
+        .await
+    })?;
+
+    Ok((is_locked, free))
+}
+
+/// The statement that holds it, or none on a database where a test can't.
+fn lock() -> Option<&'static str> {
+    match database().0.as_str() {
+        "postgres" => Some("lock table mailer_log in access exclusive mode"),
+        "mysql" | "mariadb" => Some("lock tables mailer_log write"),
+        _ => None,
+    }
+}
+
+/// Each page of the list says how many entries there are. On a large log that takes a while, and six people
+/// who have it open in three tabs each are no more than a morning at an office.
+#[laravel::test]
+async fn the_log_in_everybodys_tabs_leaves_the_database_to_everybody_else() -> laravel::Result<()> {
+    let Some(lock) = lock() else {
+        return Ok(());
+    };
+    let world = World::default();
+    let app = apart(&world, "tabs", |builder| builder.with_env("APP_DEBUG", "false")).await;
+    app.scope(async || {
+        role_with("reader", &[READ_MAIL_LOG]).await?;
+        let eve = account("Eve", "").await?;
+        let mut browsers = Vec::new();
+        for name in ["Bob", "Cy", "Di", "Ed", "Flo", "Gus"] {
+            browsers.push(Browser::of(&app, &account(name, "reader").await?).await);
+        }
+        let (is_locked, free) = hold(lock)?;
+        is_locked.await.expect("it is locked");
+        let tabs = join_all(browsers.iter().flat_map(|browser| {
+            [
+                "/admin/email-log",
+                "/admin/email-log?view=sent",
+                "/admin/email-log?paged=2",
+            ]
+            .map(|path| browser.cookies(app.get(path)).into_future())
+        }));
+        let others = async {
+            sleep(Duration::from_millis(500)).await;
+            let began = Instant::now();
+            app.get("/admin/login").await.assert_ok();
+            let credentials = [("email", eve.email.as_str()), ("password", PASSWORD)];
+            app.post("/admin/login").form(credentials).await;
+            let took = began.elapsed();
+            drop(free);
+
+            took
+        };
+        let (tabs, others) = tokio::join!(tabs, others);
+        assert!(
+            others < Duration::from_secs(1),
+            "a page and a sign-in waited for {others:?}"
+        );
+        for tab in &tabs {
+            assert!(tab.status().as_u16() < 400, "each has its turn: {}", tab.status());
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// The log is held here, so each statement that reads it takes as long as the test likes: what a search
 /// on millions of entries is for the rest of the application.
 #[laravel::test]
 async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> laravel::Result<()> {
-    let lock = match database().0.as_str() {
-        "postgres" => "lock table mailer_log in access exclusive mode",
-        "mysql" | "mariadb" => "lock tables mailer_log write",
-        _ => return Ok(()),
+    let Some(lock) = lock() else {
+        return Ok(());
     };
     let world = World::default();
     let app = apart(&world, "readers", |builder| builder.with_env("APP_DEBUG", "false")).await;
@@ -32,20 +110,7 @@ async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> lara
         role_with("reader", &[READ_MAIL_LOG]).await?;
         let (bob, eve) = (account("Bob", "reader").await?, account("Eve", "reader").await?);
         let (bobs, eves) = (Browser::of(&app, &bob).await, Browser::of(&app, &eve).await);
-        let (locked, is_locked) = oneshot::channel();
-        let (free, is_free) = oneshot::channel::<()>();
-        laravel::task::background(async move {
-            db::transaction(async move |tx| {
-                tx.query(lock).unprepared().await?;
-                let _ = locked.send(());
-                let _ = is_free.await;
-                if lock.starts_with("lock tables") {
-                    tx.query("unlock tables").unprepared().await?;
-                }
-                Ok(())
-            })
-            .await
-        })?;
+        let (is_locked, free) = hold(lock)?;
         is_locked.await.expect("it is locked");
 
         // Sixteen tabs of one browser, which are closed again after a second: that stops no statement.
