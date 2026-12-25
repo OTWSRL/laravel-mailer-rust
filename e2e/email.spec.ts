@@ -41,6 +41,9 @@ async function save(page: Page, button: string) {
     await page.getByRole('button', { name: button }).click();
 }
 
+/** What the mail server took with `subject`. Mails about a change of the settings go out beside these. */
+const taken = (subject: string) => office.mails.filter(({ data }) => data.includes(`Subject: ${subject}\n`));
+
 /** Opens a connection's own page from the list. */
 async function open(page: Page, name: string) {
     await page.goto('/admin/email-connections');
@@ -123,8 +126,10 @@ test('a test email says how it went, in the words of the server', async ({ page,
     office.signIn = '235 come in';
     await send.click();
     await expect(page.getByRole('status')).toContainText(`took the test email for ada-${browserName}@example.test`);
-    expect(office.mails.at(-1)).toMatchObject({ user: 'ada', to: [`ada-${browserName}@example.test`] });
-    expect(office.mails.at(-1)!.data).toContain('Subject: Test email from Acme Site');
+    expect(taken('Test email from Acme Site').at(-1)).toMatchObject({
+        user: 'ada',
+        to: [`ada-${browserName}@example.test`],
+    });
 });
 
 test('the main connection and its backup are chosen, and mail goes there at once', async ({ page }) => {
@@ -142,8 +147,8 @@ test('the main connection and its backup are chosen, and mail goes there at once
 
     const subject = named('Through the office');
     await mail(subject);
-    expect(office.mails.at(-1)!.data).toContain(`Subject: ${subject}`);
-    expect(office.mails.at(-1)!.data).toContain('Acme Books');
+    expect(taken(subject)).toHaveLength(1);
+    expect(taken(subject)[0]!.data).toContain('Acme Books');
     // The office turns everybody away, and the postbox takes it.
     office.signIn = '535 5.7.8 go away';
     const second = named('Through the wall');
@@ -191,11 +196,11 @@ test('the log keeps who and whether, and what mails say once that is switched on
     await expect(page).not.toHaveTitle(/taken/);
 
     page.on('dialog', (dialog) => void dialog.accept());
-    const before = office.mails.length;
     await page.getByRole('button', { name: 'Send again' }).click();
     await expect(page.getByRole('status')).toContainText('again');
-    expect(office.mails).toHaveLength(before + 1);
-    expect(office.mails.at(-1)!.to).toEqual(['office@example.test', 'copy@example.test']);
+    const both = taken(subject);
+    expect(both).toHaveLength(2);
+    expect(both[1]!.to).toEqual(['office@example.test', 'copy@example.test']);
     // The mail's picture wasn't fetched: whoever sent it isn't told that it was read. What the browser says is that it
     // held the frame to that, and to running nothing.
     const said = heard.splice(0);
@@ -240,10 +245,9 @@ test('the log is searched, and its entries deleted', async ({ page }) => {
 
 test('nothing leaves the site while "Do not send any email" is on', async ({ page }) => {
     await settings(page, () => page.getByLabel('Do not send any email').check());
-    const before = office.mails.length;
     const subject = named('Held back');
     await mail(subject);
-    expect(office.mails).toHaveLength(before);
+    expect(taken(subject)).toEqual([]);
     expect(sent(subject)).toEqual([]);
     await page.goto('/admin/email-connections');
     await expect(alert(page)).toContainText('no email leaves this site');
