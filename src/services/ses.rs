@@ -155,7 +155,8 @@ async fn body(set: &str, letter: &Letter<'_>) -> Result<Value, Failure> {
     let bare =
         |addresses: &[Address]| -> Vec<String> { addresses.iter().map(|address| address.email().to_owned()).collect() };
     let mut body = json!({
-        "FromEmailAddress": letter.from().to_string(),
+        // Without the name: here it may hold no letters but ASCII's, and the mail itself says it.
+        "FromEmailAddress": letter.from().email(),
         "Destination": {
             "ToAddresses": bare(letter.to()),
             "CcAddresses": bare(letter.cc()),

@@ -330,7 +330,8 @@ async fn amazon_ses_is_asked_as_it_asks_to_be() -> laravel::Result<()> {
         assert!(!signed.contains(KEY));
         assert_eq!(asked.header("Content-Type"), Some("application/json"));
         let body: Value = asked.json()?;
-        assert_eq!(body["FromEmailAddress"], FROM);
+        // Amazon takes a name of other letters than ASCII's only in the mail itself.
+        assert_eq!(body["FromEmailAddress"], "shop@example.test");
         assert_eq!(
             body["Destination"],
             json!({
