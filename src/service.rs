@@ -13,6 +13,7 @@ use otwdesign_admin::Field;
 
 use crate::gate::Gates;
 use crate::letter::Letter;
+use crate::readers::Readers;
 use crate::secret;
 use crate::sweep::Turns;
 use crate::work::Lane;
@@ -339,12 +340,32 @@ pub(crate) fn cleaned(text: &str) -> String {
 }
 
 /// Whether `letter` can stand in a line without changing how the rest is read: no control
-/// characters, and none of those that turn the direction of a text around or don't show.
+/// characters, and none of those that turn the direction of a text around or don't show. (Those are
+/// Unicode's default ignorable characters, and the empty pattern of braille.)
 fn is_plain(letter: char) -> bool {
     !letter.is_control()
         && !matches!(
             letter,
-            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fff8}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
         )
 }
 
@@ -499,6 +520,7 @@ pub struct Mailer {
     turns: Turns,
     gates: Gates,
     lanes: Lanes,
+    readers: Readers,
 }
 
 /// The places for what is asked of the database on a mail's way, so that a table that is held keeps
@@ -547,6 +569,11 @@ impl Mailer {
 
     pub(crate) const fn lanes(&self) -> &Lanes {
         &self.lanes
+    }
+
+    /// The places to read the log at.
+    pub(crate) const fn readers(&self) -> &Readers {
+        &self.readers
     }
 
     /// The services, in the order they were added.

@@ -30,6 +30,7 @@ mod log;
 mod names;
 mod own;
 mod presses;
+mod readers;
 mod screens;
 mod secret;
 mod service;
