@@ -1,5 +1,6 @@
 //! Email → Email Log: who was sent what, whether it went, and what it said when that is kept.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
@@ -16,6 +17,7 @@ use crate::engine::Unsent;
 use crate::log::{self, Content, Kept, Logged, Status};
 use crate::names::{MAILER, MANAGE_MAIL, READ_MAIL_LOG};
 use crate::presses::{self, What};
+use crate::sight::Sight;
 use crate::store::{self, Choices};
 use crate::{sweep, when};
 
@@ -23,6 +25,7 @@ const AGAIN: &str = "again";
 const DELETE: &str = "delete";
 const CLEAR: &str = "clear";
 
+const NOT_SHOWN: &str = "The subject of an email, and what it says, are shown only to people who manage users.";
 const GONE_FOR_GOOD: &str = "This can't be undone.";
 
 pub(super) struct Log<U> {
@@ -92,15 +95,16 @@ impl<U: AdminUser> Resource for Log<U> {
         Ok(Status::ALL.map(|status| View::new(status.key(), status.label())).into())
     }
 
-    async fn list(&self, _: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+    async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+        let sight = Sight::of(&access(request)?).await?;
         let choices = store::state(None).await?.choices;
-        let found = matching(&choices, query);
-        let entries = log::page(&found, query.offset(), query.per_page).await?;
+        let found = matching(&choices, query, sight);
+        let entries = log::page(&found, query.offset(), query.per_page, sight).await?;
         let names = store::names(entries.iter().filter_map(|entry| entry.connection_id)).await?;
 
         Ok(Listing {
             total: log::count(&found, query.offset(), query.per_page, entries.len()).await?,
-            rows: entries.iter().map(|entry| row(entry, &names)).collect(),
+            rows: entries.iter().map(|entry| row(entry, &names, sight)).collect(),
         })
     }
 
@@ -124,20 +128,19 @@ impl<U: AdminUser> Resource for Log<U> {
 
     async fn card(&self, request: &Request, id: Option<&str>) -> laravel::Result<Option<Card>> {
         let choices = store::state(None).await?.choices;
-        let manages = access(request)?.can(MANAGE_MAIL).await?;
+        let access = access(request)?;
+        let sight = Sight::of(&access).await?;
+        let manages = access.can(MANAGE_MAIL).await?;
         let Some(id) = id else {
-            return Ok(Some(under_the_list(&choices, manages).await?));
+            return Ok(Some(under_the_list(&choices, manages, sight).await?));
         };
-        let Some(entry) = found(&choices, id).await? else {
+        let Some(entry) = found(&choices, id, sight).await? else {
             return Ok(None);
         };
         let names = store::names(entry.connection_id.into_iter()).await?;
-        let kept = match Content::of(&entry.content) {
-            Content::Kept => log::kept(entry.id).await?,
-            _ => None,
-        };
+        let kept = log::kept(&choices, &entry).await?;
 
-        Ok(Some(page(&entry, &names, kept.as_ref(), manages)))
+        Ok(Some(page(&entry, &names, kept.as_ref(), manages, sight)))
     }
 
     /// All of it at once is what somebody who came in with another's session would want gone.
@@ -177,9 +180,10 @@ impl<U: AdminUser> Log<U> {
 
     async fn again(&self, request: &Request, id: &str) -> laravel::Result<Answer> {
         let refused = |why: String| Ok(Answer::refused(Invalid::form(why)));
-        let who = number(&now::<U>(request).await?)?;
+        let access = now::<U>(request).await?;
+        let who = number(&access)?;
         let choices = store::state(None).await?.choices;
-        let Some(entry) = found(&choices, id).await? else {
+        let Some(entry) = found(&choices, id, Sight::of(&access).await?).await? else {
             laravel::abort!(404);
         };
         if mailer_reaches_people(MAILER).await == Reach::Nobody {
@@ -190,7 +194,7 @@ impl<U: AdminUser> Log<U> {
         if !presses::may(who, What::Again).await? {
             return refused(What::Again.refused().to_owned());
         }
-        let sent = match log::again(entry.id).await? {
+        let sent = match log::again(&choices, &entry).await? {
             Ok(sent) => sent,
             Err(not) => return refused(not.said().to_owned()),
         };
@@ -216,31 +220,31 @@ impl<U: AdminUser> Log<U> {
     }
 }
 
-async fn found(choices: &Choices, id: &str) -> laravel::Result<Option<Logged>> {
+async fn found(choices: &Choices, id: &str, sight: Sight) -> laravel::Result<Option<Logged>> {
     match id.parse() {
-        Ok(id) => log::find(choices, id).await,
+        Ok(id) => log::find(choices, id, sight).await,
         Err(_) => Ok(None),
     }
 }
 
-fn matching(choices: &Choices, query: &ListQuery) -> Builder {
+fn matching(choices: &Choices, query: &ListQuery, sight: Sight) -> Builder {
     let mut entries = log::entries(choices);
     if let Some(status) = query.view.as_deref().and_then(Status::of) {
         entries = entries.filter(col("status").eq(status.key()));
     }
     if let Some(text) = &query.search {
-        entries = entries.filter(log::holds(text));
+        entries = entries.filter(sight.finds(text));
     }
 
     entries
 }
 
-fn row(entry: &Logged, names: &BTreeMap<i64, String>) -> Row {
+fn row(entry: &Logged, names: &BTreeMap<i64, String>, sight: Sight) -> Row {
     let more =
         i64::try_from(entry.others.as_deref().map_or(0, |lines| lines.lines().count())).unwrap_or(0) + entry.more;
 
     Row::new(entry.id)
-        .cell("subject", subject(entry))
+        .cell("subject", subject(entry, sight))
         .cell(
             "to",
             match more {
@@ -253,12 +257,14 @@ fn row(entry: &Logged, names: &BTreeMap<i64, String>) -> Row {
         .cell("at", when::shown(entry.created_at))
 }
 
-fn subject(entry: &Logged) -> &str {
+/// What stands for the mail in the list and on its page.
+fn subject(entry: &Logged, sight: Sight) -> Cow<'_, str> {
     match entry.subject.as_deref() {
-        Some("") => "(no subject)",
-        Some(subject) => subject,
-        None if Content::of(&entry.content) == Content::Private => "Private email",
-        None => "(subject not kept)",
+        _ if !sight.is_whole() => format!("Email {}", entry.id).into(),
+        Some("") => "(no subject)".into(),
+        Some(subject) => subject.into(),
+        None if Content::of(&entry.content) == Content::Private => "Private email".into(),
+        None => "(subject not kept)".into(),
     }
 }
 
@@ -280,7 +286,7 @@ fn through(entry: &Logged, names: &BTreeMap<i64, String>) -> String {
 }
 
 /// What stands under the list: what the log holds, and its end.
-async fn under_the_list(choices: &Choices, manages: bool) -> laravel::Result<Card> {
+async fn under_the_list(choices: &Choices, manages: bool, sight: Sight) -> laravel::Result<Card> {
     let days = match choices.days {
         1 => "1 day".to_owned(),
         days => format!("{days} days"),
@@ -292,10 +298,13 @@ async fn under_the_list(choices: &Choices, manages: bool) -> laravel::Result<Car
     } else {
         format!("Entries are kept for {days}. What the emails say isn't kept.")
     };
-    let card = Card::new().text(format!(
+    let mut card = Card::new().text(format!(
         "{words} Only email that goes through a connection is in the log. Times are in {}.",
         when::zone_name()
     ));
+    if !sight.is_whole() {
+        card = card.text(NOT_SHOWN);
+    }
     if !manages || !log::entries(choices).exists().await? {
         return Ok(card);
     }
@@ -305,11 +314,15 @@ async fn under_the_list(choices: &Choices, manages: bool) -> laravel::Result<Car
         .confirm(format!("Delete every email from the log? {GONE_FOR_GOOD}"))]))
 }
 
-/// One entry's page.
-fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, manages: bool) -> Card {
-    let mut card = Card::new()
-        .row("Subject", subject(entry), None)
-        .row("Status", status(entry), None);
+/// One entry's page. `kept` is what there is to send again, and is written on it only for whoever is
+/// shown that.
+fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, manages: bool, sight: Sight) -> Card {
+    let shown = kept.filter(|_| sight.is_whole());
+    let mut card = Card::new();
+    if sight.is_whole() {
+        card = card.row("Subject", subject(entry, sight), None);
+    }
+    card = card.row("Status", status(entry), None);
     let listed = |kind: &str| -> String {
         let prefix = format!("{kind} ");
         let mut addresses: Vec<&str> = entry
@@ -328,8 +341,8 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
         0 => String::new(),
         more => format!("{more} more, who aren't named here"),
     };
-    let from = kept.map(|kept| kept.envelope.from.to_string()).unwrap_or_default();
-    let files = kept.map(|kept| kept.envelope.files.join(", ")).unwrap_or_default();
+    let from = shown.map(|kept| kept.envelope.from.to_string()).unwrap_or_default();
+    let files = shown.map(|kept| kept.envelope.files.join(", ")).unwrap_or_default();
     let changed = (entry.updated_at != entry.created_at).then(|| when::shown(entry.updated_at));
     for (label, text) in [
         ("What went wrong", entry.problem.clone().unwrap_or_default()),
@@ -365,7 +378,8 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
     }
 
     card = card.heading("What it says");
-    card = match kept {
+    card = match shown {
+        None if !sight.is_whole() => card.text(NOT_SHOWN),
         None => card.text(Content::of(&entry.content).why()),
         Some(Kept { html, text, .. }) => {
             if let Some(html) = html {

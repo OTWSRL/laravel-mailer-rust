@@ -166,12 +166,17 @@ sends mail another way, whoever made it is told by one mail that still goes the 
 
 ## The log
 
-**Email → Email Log** says who was sent what, when, through which connection, and whether it went. "Sent" means that the
-service or the server took the mail. Whether it reached the inbox isn't known here.
+**Email → Email Log** says who was sent an email, when, through which connection, and whether it went. "Sent" means that
+the service or the server took the email. Whether it reached the inbox isn't known here.
 
-- **What emails say isn't kept** until somebody switches it on. Then an email can be read by everybody who may read the log,
-  and sent again by whoever may manage it. Files are never kept, and an email that had files can't be sent again. An email
-  over 200 kB, or to more than a hundred people, is logged without its text. Switching it off deletes what was kept.
+- **An email's subject and text are shown only to people who manage users,** whatever other rights somebody has: in the
+  list, on an entry's page, in a search. Either may hold a code or a link that lets its reader in, and nobody can tell
+  which by looking. Everybody else who may read the log sees "Email 123" in the subject's place, and a search of theirs
+  looks in the addresses alone.
+- **What emails say isn't kept** until somebody switches it on. Files are never kept, and an email that had files can't be
+  sent again. An email over 200 kB, or to more than a hundred people, is logged without its text. Switching it off takes
+  what was kept from everybody's sight at once and deletes it in the background. All of it together takes 500 MB at most
+  (`MAILER_CONTENTS_MB`): past that the clean-up deletes what the oldest emails said, and their entries stay.
 - **A private mail keeps neither its subject nor its text,** only who, when and whether it went. Whoever sends a code or
   a link that opens an account marks the mail, in an application as in a package:
 
@@ -181,21 +186,23 @@ service or the server took the mail. Whether it reached the inbox isn't known he
   mail::to(address).send(Message::new().subject("Your code").text(code).with(Private)).await?;
   ```
 
-- **A mail that nobody marked** isn't kept either when it holds a link or a long run of letters that looks like it lets its
-  reader in, and a subject that holds one isn't. The framework's own mails to choose a new password and to confirm an
-  address are such mails. Nobody can list what a secret looks like, so the rule is the other way round: what is plainly a
-  word, a short number or a date is plain, and everything else counts as a secret. So some harmless mails aren't kept, one
-  with a tracking number in a link, say.
-- **What this can't see is a code without a link** in a mail that nobody marked: "Your code is 123456". In the subject a
-  number of six digits or more stands as `…`, and so does a word like `A1B2C3`, but a shorter code stays, and so does the
-  text where keeping it is switched on. Look at what your packages send, and ask their authors for the mark.
+- **A mail that nobody marked** is read before it is kept, as a second wall behind the first. It isn't kept when it holds a
+  link or a long run of letters that looks like it lets its reader in, and a subject that holds one isn't. The
+  framework's own mails to choose a new password and to confirm an address are such mails. In a subject a number of six
+  digits or more stands as `…`, however it is spaced, and so does a word like `A1B2C3`. Nobody can list what a secret looks
+  like, so the rule is the other way round: what is plainly a word, a short number, a date or a price is plain, and
+  everything else counts as a secret. So some harmless mails aren't kept, one with a tracking number in a link, say.
+- **That wall has holes:** "Your code is 123456" in the text of a mail that nobody marked is kept where keeping is switched
+  on, and people who manage users can read it. Look at what your packages send, and ask their authors for the mark.
 - **Entries end** after the days in the settings, once a night by the application's scheduler
-  (`cargo run -- schedule:work`) and with every hundredth mail. "Delete all" takes them from everybody's sight at once, and
-  the rows go in the background.
+  (`cargo run -- schedule:work`) and with about one mail in a hundred. "Delete all" takes them from everybody's sight at
+  once, and the rows go in the background.
 - **When a user is deleted,** every entry of an email to their address goes with them, also one that went to others as well,
   with what it said. That holds when the application deletes them as a model, as the Users screen does; a mass deletion by
-  a query tells nobody. For those, and for anybody else who asks: `cargo run -- mailer:forget ada@example.com`. An email to
-  somebody else that speaks of them stays until its days are over, and so does one that is sent to them after the deletion.
+  a query tells nobody. For those, and for anybody else who asks: `cargo run -- mailer:forget ada@example.com`.
+- **What stays then until its days are over:** an email to an address they had before, unless you name that one too; an
+  email to somebody else that speaks of them, or that names them as its sender or for the answer; and one that is sent to
+  them after the deletion.
 - **Mail that doesn't go through a connection isn't in it:** see [the table above](#what-goes-through-a-connection).
 - **A log that can't be written fails no mail.** The application's log says that an entry is missing.
 
@@ -203,9 +210,10 @@ service or the server took the mail. Whether it reached the inbox isn't known he
 
 | | |
 | --- | --- |
-| `read_mail_log` | See the log, with what emails say where that is kept |
+| `read_mail_log` | See the log: who, when, through which connection, whether it went |
+| `read_mail_log`, for somebody who manages users too | The subjects, and what emails say where that is kept |
 | `manage_mail` | Send logged emails again, delete from the log |
-| `manage_mail`, for somebody who manages users too | Connections and settings |
+| `manage_mail`, for somebody who manages users too | Connections, settings and test emails |
 
 Whoever chooses the connection receives every link to a new password. So connections and settings are for people who could
 change everybody's password anyway, and each change takes their password again and asks once more who they are before it is
@@ -246,6 +254,7 @@ cargo run -- mailer:status
 | `MAILER_TAKE_OVER` | `true` at first. With `false` the application's mail goes as `MAIL_MAILER` says, and [the connections are picked by hand](#what-goes-through-a-connection) |
 | `MAILER_HOSTS_INSIDE` | Your own mail servers that aren't on the public internet, each with its port, with commas between them: `mail.corp:587,127.0.0.1:1025`. Only these are reached inside the network, and only to these may a password go unencrypted |
 | `MAILER_CA_FILE` | A file of certificates (PEM) that a mail server's certificate may be signed with, beside those the system trusts |
+| `MAILER_CONTENTS_MB` | 500 at first: how much of what emails said is kept, all of it together, where the settings ask for keeping it |
 | `MAILER_TIMEZONE` | The time zone the email screens show times in, `UTC` at first, such as `Europe/Rome` |
 
 One that can't be read stops the application when it starts, and says which. No password belongs here: they are typed in the
@@ -334,7 +343,7 @@ key, and in the log by their email address.
 | A page of the admin, and a sign-in | No statement. The menu's four items, 326 bytes of page data, for people who manage email |
 | The script of any page | Nothing: this package has none. Its screens are drawn by the admin's |
 | A mail while no connection is chosen | One statement |
-| A mail through a connection | Two: how mail goes, and the log's entry. The backup's turn costs none more. One more where what emails say is kept |
+| A mail through a connection | Two: how mail goes, and the log's entry. The backup's turn costs none more. Two more where what emails say is kept |
 | The screens | Between three and six statements, and two to five kilobytes of page data |
 | The time of a mail | 0.1 ms more while no connection is chosen. Through a connection 0.7 ms more, with a mail server on the same machine: with a real one, its answer is what takes time |
 | The program | 3.5 MB more of 43.6 MB, stripped (1.5 MB gzipped). Without the feature `smtp` 3.1 MB (1.3 MB gzipped) |

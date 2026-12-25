@@ -96,6 +96,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.long_text("envelope");
             table.long_text("html").nullable();
             table.long_text("text").nullable();
+            // Its size in bytes. All of them together have a bound, and an index of these alone is
+            // read to know the sum.
+            table.big_integer("weight").default(0);
+            table.index(["weight"]);
         })
         .await?;
 

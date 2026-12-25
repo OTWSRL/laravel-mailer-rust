@@ -436,43 +436,161 @@ async fn old_entries_end_with_what_their_mails_said() -> laravel::Result<()> {
     .await
 }
 
+/// By chance and not by the entry's number: two masters give each other's numbers a wide berth, and
+/// none of these ends in two noughts.
 #[laravel::test]
-async fn a_site_without_a_scheduler_is_cleaned_with_its_hundredth_mail() -> laravel::Result<()> {
+async fn a_site_without_a_scheduler_is_cleaned_with_one_mail_in_a_hundred() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
         coop().await?;
         aged(1, 40, true).await?;
-        // The next entry gets a number that ends in two noughts.
-        let mut last = 0;
-        while last % 100 != 99 {
-            last = db::table("mailer_log")
-                .insert_get_id(
-                    values! {
-                        mail: format!("filler-{last}"),
-                        status: "sent",
-                        to_address: "bo@example.test",
-                        content: "off",
-                        created_at: laravel::now().timestamp(),
-                        updated_at: laravel::now().timestamp(),
-                    },
-                    "id",
-                )
+        for _ in 0..3_000 {
+            send("One of many").await?;
+            let last = entry_ids().await?.pop().unwrap();
+            assert_ne!(last % 100, 0);
+            if last % 2 == 1 {
+                skip_a_number().await?;
+            }
+            if rows("mailer_contents").await? == 0 {
+                return Ok(());
+            }
+        }
+        panic!("three thousand mails, and the old entry is still there");
+    })
+    .await
+}
+
+async fn entry_ids() -> laravel::Result<Vec<i64>> {
+    db::table("mailer_log")
+        .order_by(col("id").desc())
+        .limit(1)
+        .pluck("id")
+        .await
+}
+
+/// Uses one number up, so that the next mail gets an odd one again.
+async fn skip_a_number() -> laravel::Result<()> {
+    let at = laravel::now().timestamp();
+    db::table("mailer_log")
+        .insert(values! {
+            mail: laravel::str::uuid7().to_string(),
+            status: "sent",
+            to_address: "bo@example.test",
+            content: "off",
+            created_at: at,
+            updated_at: at,
+        })
+        .await?;
+
+    Ok(())
+}
+
+/// Whoever switched the keeping off is told that what was kept is deleted, and so is what a mail on
+/// its way said: its text is written after their clean-up is over.
+#[laravel::test]
+async fn nothing_is_kept_of_a_mail_that_was_on_its_way_when_the_keeping_ended() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        world.state().meanwhile = Some(Box::new(|| {
+            Box::pin(async {
+                settings(values! { keeps_content: false }).await?;
+                Ok::<_, laravel::Error>(())
+            })
+        }));
+        send("On its way").await?;
+        assert_eq!((rows("mailer_log").await?, rows("mailer_contents").await?), (1, 0));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn what_is_kept_has_a_bound_and_the_oldest_goes_first() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("MAILER_CONTENTS_MB", "1").create();
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        for nth in 0..8 {
+            mail::to("ada@example.test")
+                .send(note(&format!("Letter {nth}")).html("a ".repeat(95_000)))
                 .await?;
         }
-        let entries = rows("mailer_log").await?;
-        send("The hundredth").await?;
-        for _ in 0..100 {
-            if rows("mailer_contents").await? == 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(rows("mailer_contents").await?, 8);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.command("mailer:clean").await.assert_successful();
+    app.scope(async || {
+        let kept: Vec<i64> = db::table("mailer_contents")
+            .order_by(col("log_id").asc())
+            .pluck("log_id")
+            .await?;
+        let all: Vec<i64> = entries().await?.iter().map(|entry| entry.id).collect();
+        assert_eq!(all.len(), 8, "the entries stay");
+        assert_eq!(kept, all[3..], "five of 190 kB fit into one megabyte, the newest");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Two connections with long names, each of a service that gives its reason in a few sentences.
+#[laravel::test]
+async fn a_long_reason_is_cut_and_the_entry_is_there() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let name = |nth: char| nth.to_string().repeat(100);
+        let mut ids = Vec::new();
+        for nth in ['a', 'b'] {
+            let id = connection(
+                &name(nth),
+                "pigeons",
+                serde_json::json!({ "loft": name(nth) }),
+                serde_json::json!({ "whistle": format!("whistle of {}", name(nth)) }),
+            )
+            .await?;
+            world.loft(&name(nth), Mood::Explains);
+            ids.push(id);
         }
-        // One more, and the old one less.
-        assert_eq!(
-            (rows("mailer_log").await?, rows("mailer_contents").await?),
-            (entries, 0)
+        choose(Some(ids[0]), Some(ids[1])).await?;
+        assert!(send("Two long reasons").await.is_err());
+
+        let problem = entries().await?.pop().expect("the entry is there").problem.unwrap();
+        assert!(
+            problem.starts_with(&name('a')) && problem.contains(&name('b')),
+            "{problem}"
         );
+        assert_eq!(problem.chars().count(), 600);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A form may put a stranger's text into a subject. A worker reads each in no time.
+#[laravel::test]
+async fn a_subject_of_two_megabytes_is_read_as_fast_as_a_short_one() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        let mut fastest = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let subject = "1a-2 b/3%4".repeat(200_000);
+            let message = Message::new().subject(&subject).text("x");
+            let begun = std::time::Instant::now();
+            mail::to("ada@example.test").send(message).await?;
+            fastest = fastest.min(begun.elapsed());
+        }
+        assert!(fastest < std::time::Duration::from_millis(250), "{fastest:?}");
 
         Ok(())
     })
@@ -504,6 +622,11 @@ async fn a_deleted_user_takes_every_entry_that_names_them_with_them() -> laravel
             .cc("ada@example.test.example")
             .send(note("And another"))
             .await?;
+        // For the collation of MySQL and MariaDB these are hers too.
+        for other in ["áda@example.test", "adä@example.test"] {
+            mail::to(other).send(note("Another's")).await?;
+            mail::to("bo@example.test").cc(other).send(note("Another's")).await?;
+        }
 
         // Undone, the deletion takes nothing.
         let undone = db::transaction(async |_| {
@@ -512,7 +635,7 @@ async fn a_deleted_user_takes_every_entry_that_names_them_with_them() -> laravel
         })
         .await;
         assert!(undone.is_err());
-        assert_eq!((rows("mailer_forget").await?, rows("mailer_log").await?), (0, 5));
+        assert_eq!((rows("mailer_forget").await?, rows("mailer_log").await?), (0, 9));
 
         ada.delete().await?;
         for _ in 0..100 {
@@ -521,9 +644,19 @@ async fn a_deleted_user_takes_every_entry_that_names_them_with_them() -> laravel
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let left: Vec<Option<String>> = entries().await?.into_iter().map(|one| one.subject).collect();
-        assert_eq!(left, [Some("Another".to_owned()), Some("And another".to_owned())]);
-        assert_eq!((rows("mailer_contents").await?, rows("mailer_forget").await?), (2, 0));
+        let left: Vec<String> = entries().await?.into_iter().filter_map(|one| one.subject).collect();
+        assert_eq!(
+            left,
+            [
+                "Another",
+                "And another",
+                "Another's",
+                "Another's",
+                "Another's",
+                "Another's"
+            ]
+        );
+        assert_eq!((rows("mailer_contents").await?, rows("mailer_forget").await?), (6, 0));
 
         Ok(())
     })
@@ -600,4 +733,75 @@ async fn a_mail_to_somebody_of_a_message_without_a_name_is_logged() -> laravel::
         Ok(())
     })
     .await
+}
+
+/// The sign for kelvin has the small letter `k`. Whoever takes an address with it takes nobody's
+/// entries with them.
+#[laravel::test]
+async fn an_address_in_a_sign_that_looks_like_a_letter_is_another_one() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        mail::to("kim@example.test").send(note("To Kim")).await
+    })
+    .await?;
+    app.command("mailer:forget \u{212a}im@example.test")
+        .await
+        .assert_successful();
+    app.scope(async || {
+        assert_eq!(rows("mailer_log").await?, 1);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.command("mailer:forget KIM@example.test").await.assert_successful();
+    app.scope(async || {
+        assert_eq!(rows("mailer_log").await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A database that others read from may be a moment behind. What is deleted is looked for where it
+/// is written. Here the copy has the tables and none of the entries.
+#[laravel::test]
+async fn what_is_deleted_is_looked_for_where_it_is_written() -> laravel::Result<()> {
+    let world = World::default();
+    apart(&world, "behind_copy", |site| site).await;
+    let app = apart(&world, "behind", |site| {
+        site.with_env("DB_READ_HOSTS", database_called("behind_copy"))
+            .with_env("DB_STICKY", "false")
+    })
+    .await;
+    let written = async || {
+        app.scope(async || db::table("mailer_log").use_write_connection().count().await)
+            .await
+    };
+    app.scope(async || {
+        coop().await?;
+        send("One").await?;
+        send("Two").await?;
+        assert_eq!(rows("mailer_log").await?, 0, "the copy is behind");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    assert_eq!(written().await?, 2);
+    let said = app.command("mailer:forget ada@example.test").await;
+    said.assert_error_output_contains("Deleted 2 entries");
+    assert_eq!(written().await?, 0);
+
+    app.scope(async || {
+        send("Three").await?;
+        db::table("mailer_log")
+            .update(values! { created_at: laravel::now().timestamp() - (31 * 24).hours() })
+            .await
+    })
+    .await?;
+    app.command("mailer:clean").await.assert_successful();
+    assert_eq!(written().await?, 0, "an old entry goes, too");
+
+    Ok(())
 }

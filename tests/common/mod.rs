@@ -87,6 +87,10 @@ pub enum Mood {
     Later,
     /// It took it, and nobody knows whether it went.
     Unsure,
+    /// It will never take this mail, and says so with the mail's own words.
+    Quotes,
+    /// It can't take it now, and says why in a few sentences.
+    Explains,
     Hangs,
     Panics,
 }
@@ -229,10 +233,10 @@ impl Service for Pigeons {
                 Ok(Err(Problem::field("loft", "No pigeon knows that loft.")))
             }
             Mood::Well => Ok(Ok(())),
-            Mood::Refuses => Ok(Err(Problem::form("The pigeons are on strike."))),
+            Mood::Refuses | Mood::Quotes => Ok(Err(Problem::form("The pigeons are on strike."))),
             // A field nobody has.
             Mood::Unsure => Ok(Err(Problem::field("_form\"><script>", "What is this?"))),
-            Mood::Later => Err(laravel::Error::msg(format!("no judge for {whistle}"))),
+            Mood::Later | Mood::Explains => Err(laravel::Error::msg(format!("no judge for {whistle}"))),
             Mood::Hangs => std::future::pending().await,
             Mood::Panics => panic!("a cat with {whistle}"),
         }
@@ -267,6 +271,10 @@ impl Service for Pigeons {
                     )),
                 );
             }
+            Mood::Quotes => {
+                return Err(Failure::refused(format!("Pigeons that quote: “{}”.", letter.subject())));
+            }
+            Mood::Explains => return Err(Failure::not_now("The pigeons are out. ".repeat(20))),
             Mood::Later => return Err(Failure::not_now("The pigeons are asleep.")),
             Mood::Unsure => return Err(Failure::not_known("The pigeon didn't come back.")),
             Mood::Hangs => std::future::pending().await,
@@ -314,14 +322,44 @@ pub fn database() -> (String, String) {
 }
 
 /// A host whose own mailer gives its mails to `world`, with the admin and nothing of this package.
+///
+/// The framework runs all of it in one transaction that is undone in the end, so there is one
+/// connection to the database and nothing happens at the same time. For that see [`apart`].
 pub fn without(world: &World) -> ApplicationBuilder {
-    let (connection, url) = database();
+    let (_, url) = database();
+
+    host(world, &url).refresh_database()
+}
+
+/// The same with this package, in a database called `name` that is this test's alone and that many
+/// connections can use at once. It stays there afterwards, and is emptied when the test runs again.
+pub async fn apart(world: &World, name: &str, build: impl Fn(ApplicationBuilder) -> ApplicationBuilder) -> Application {
+    let app = build(installed(host(world, &database_called(name)), world)).create();
+    app.command("migrate:fresh --force").await.assert_successful();
+
+    app
+}
+
+/// The address of another database on the server the tests run on, or of another file.
+pub fn database_called(name: &str) -> String {
+    match database().1.rsplit_once('/') {
+        Some((server, _)) => format!("{server}/mailer_{name}"),
+        None => {
+            let file = std::env::temp_dir().join(format!("mailer-{}-{name}.db", std::process::id()));
+
+            format!("sqlite://{}?mode=rwc", file.display())
+        }
+    }
+}
+
+fn host(world: &World, url: &str) -> ApplicationBuilder {
+    let (connection, _) = database();
     let world = world.clone();
 
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("DB_CONNECTION", &connection)
-        .with_env("DATABASE_URL", &url)
+        .with_env("DATABASE_URL", url)
         .with_env("ADMIN_NAME", "Acme")
         .with_env("APP_NAME", "Acme Site")
         .with_env("MAIL_MAILER", "own")
@@ -332,7 +370,6 @@ pub fn without(world: &World) -> ApplicationBuilder {
             config.mail.add_mailer("own", MailerConfig::custom("own"));
         })
         .with_migrations(migrations())
-        .refresh_database()
         .with_auth(|auth, _| {
             auth.session::<model::Users<Account>>();
         })
@@ -349,9 +386,13 @@ pub fn without(world: &World) -> ApplicationBuilder {
 
 /// The same with this package, and pigeons beside its own services.
 pub fn with(world: &World) -> ApplicationBuilder {
+    installed(without(world), world)
+}
+
+fn installed(builder: ApplicationBuilder, world: &World) -> ApplicationBuilder {
     let pigeons = world.clone();
 
-    without(world)
+    builder
         .with_providers(|providers| {
             providers.add(otwdesign_mailer::service_provider::<Account>());
         })

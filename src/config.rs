@@ -29,6 +29,10 @@ pub struct MailerConfig {
     /// as `Europe/Rome`.
     #[env("MAILER_TIMEZONE", default = "UTC")]
     pub timezone: String,
+    /// How much of what emails say is kept, all of them together, in megabytes, where the settings ask
+    /// for keeping it at all. Past it the oldest go first, and their entries stay.
+    #[env("MAILER_CONTENTS_MB", default = 500)]
+    pub contents_mb: u32,
 }
 
 /// The mailer the application had before this package took its place: `None` when the
@@ -69,6 +73,11 @@ pub(crate) fn own() -> Option<String> {
 /// application started, and stopped it if it couldn't be.
 pub(crate) fn inside() -> Inside {
     Inside::read(&laravel::config().section::<MailerConfig>().hosts_inside).unwrap_or_default()
+}
+
+/// The most that all kept contents weigh, in bytes.
+pub(crate) fn most_kept() -> i64 {
+    i64::from(laravel::config().section::<MailerConfig>().contents_mb) * 1_000_000
 }
 
 /// What is wrong with the settings, in words for whoever wrote them.

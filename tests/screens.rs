@@ -863,10 +863,9 @@ async fn the_log_is_listed_narrowed_and_searched() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
-        role_with("reader", &[READ_MAIL_LOG]).await?;
-        let bob = account("Bob", "reader").await?;
+        let ada = account("Ada", "administrator").await?;
         some_mails(&world).await?;
-        let mut browser = Browser::of(&app, &bob).await;
+        let mut browser = Browser::of(&app, &ada).await;
         let all = list(&mut browser, LOG).await;
         let shown: Vec<[&str; 4]> = all
             .iter()
@@ -896,13 +895,74 @@ async fn the_log_is_listed_narrowed_and_searched() -> laravel::Result<()> {
         assert_eq!(subjects("?s=123456").await, Vec::<String>::new());
         assert_eq!(subjects("?s=%25").await, Vec::<String>::new(), "a sign and no pattern");
 
-        // Whoever reads it neither deletes from it nor sends from it.
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever may read the log and doesn't manage users learns who was sent a mail and whether it went,
+/// and nothing that could let them in as somebody else: no text, no subject, in no place.
+#[laravel::test]
+async fn whoever_manages_nobody_sees_who_was_sent_a_mail_and_not_what() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        role_with("reader", &[READ_MAIL_LOG]).await?;
+        role_with("postman", &[READ_MAIL_LOG, MANAGE_MAIL]).await?;
+        some_mails(&world).await?;
+        // What no reading of a mail finds: a link in plain words, a code of four, and a service that
+        // repeats the subject in its reason.
+        laravel::mail::to("ada@example.test")
+            .send(note("Your word is swordfish").html("<a href=\"https://example.test/enter/open-sesame\">Enter</a>"))
+            .await?;
+        world.loft("Coop", Mood::Quotes);
+        let _ = send("Say 4829 to enter").await;
+        world.loft("Coop", Mood::Well);
+
+        let entries = entries().await?;
+        assert_eq!(entries[5].content, "kept", "the reading of it lets it through");
+        let (reader, postman) = (account("Bob", "reader").await?, account("Eve", "postman").await?);
+        for who in [&reader, &postman] {
+            let role = &who.name;
+            let mut browser = Browser::of(&app, who).await;
+            let all = list(&mut browser, LOG).await;
+            assert_eq!(
+                all[0][..4],
+                [
+                    &format!("Email {}", entries[6].id),
+                    "ada@example.test",
+                    "Failed",
+                    "Coop"
+                ]
+            );
+            assert_eq!(
+                all[6][..2],
+                [&format!("Email {}", entries[0].id), "ada@example.test and 1 more"]
+            );
+            let mut said = browser.page(LOG).await.to_string();
+            assert!(said.contains("shown only to people who manage users"), "{said}");
+            for entry in &entries {
+                said.push_str(&browser.page(&format!("{LOG}/{}/card", entry.id)).await.to_string());
+            }
+            assert!(said.contains("Pigeons that quote: “…”."), "the reason stays: {said}");
+            for secret in ["invoice", "reminder", "greeting", "swordfish", "sesame", "4829"] {
+                assert!(!said.contains(secret), "{role} reads {secret}: {said}");
+            }
+
+            // A search that finds is an answer, and one that finds nothing is one too.
+            for (asked, found) in [("invoice", 0), ("4829", 0), ("ADA%40example", 6), ("bo%40example", 1)] {
+                let rows = list(&mut browser, &format!("{LOG}?s={asked}")).await;
+                assert_eq!(rows.len(), found, "{role} searches for {asked}");
+            }
+        }
+
+        // Whoever only reads the log neither deletes from it nor sends from it.
+        let mut browser = Browser::of(&app, &reader).await;
         let page = browser.page(LOG).await;
         assert_eq!(page["props"]["resource"]["bulk_actions"], json!([]));
         assert!(!page.to_string().contains("Delete all"));
-        let id = entries().await?[0].id;
+        let id = entries[0].id;
         let page = browser.page(&format!("{LOG}/{id}/card")).await.to_string();
-        assert!(page.contains("The text of An invoice."), "{page}");
         assert!(!page.contains("Send again"), "{page}");
         for action in ["again", "delete"] {
             browser
@@ -915,7 +975,51 @@ async fn the_log_is_listed_narrowed_and_searched() -> laravel::Result<()> {
             .await
             .assert_status(403);
         browser.bulk(LOG, "", "delete", &[id]).await.assert_status(403);
-        assert_eq!(rows("mailer_log").await?, 5);
+        assert_eq!(rows("mailer_log").await?, 7);
+
+        // Whoever may send it again may, without reading it.
+        let mut browser = Browser::of(&app, &postman).await;
+        world.arrived();
+        let page = browser.page(&format!("{LOG}/{id}/card")).await.to_string();
+        assert!(page.contains("Send again"), "{page}");
+        let answer = browser.press(&format!("{LOG}/{id}/card"), "again", json!({})).await;
+        answer.assert_ok();
+        assert!(!answer.text().contains("invoice"), "{}", answer.text());
+        assert_eq!(world.arrived()[0].to, ["ada@example.test"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// What was kept before the keeping was switched off is on its way out, and nobody meets it.
+#[laravel::test]
+async fn nothing_kept_is_shown_or_sent_while_nothing_is_to_be_kept() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        some_mails(&world).await?;
+        let path = format!("{LOG}/{}/card", entries().await?[0].id);
+        let mut browser = Browser::of(&app, &ada).await;
+        assert!(
+            browser
+                .page(&path)
+                .await
+                .to_string()
+                .contains("The text of An invoice.")
+        );
+        settings(values! { keeps_content: false }).await?;
+
+        let page = browser.page(&path).await.to_string();
+        assert!(
+            !page.contains("The text of An invoice.") && !page.contains("Send again"),
+            "{page}"
+        );
+        let answer = browser.press(&path, "again", json!({})).await;
+        answer.assert_status(422);
+        assert!(answer.text().contains("wasn't kept"), "{}", answer.text());
+        assert!(world.arrived().is_empty());
 
         Ok(())
     })
@@ -982,7 +1086,8 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
         world.arrived();
         let mut browser = Browser::of(&app, &ada).await;
         let entries = entries().await?;
-        let path = |nth: usize| format!("{LOG}/{}/card", entries[nth].id);
+        let copy = entries[5].id + 1;
+        let path = |nth: usize| format!("{LOG}/{}/card", entries.get(nth).map_or(copy, |entry| entry.id));
         let bill = browser.page(&path(5)).await.to_string();
         assert!(
             bill.contains("bill.txt") && bill.contains("had files with it"),
@@ -1015,6 +1120,8 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
             answer.json().to_string()
         };
         assert!(refused(0).await.contains("a moment ago"));
+        // The copy that was sent is an entry of its own, and counts with the one it began with.
+        assert!(refused(6).await.contains("a moment ago"));
         assert!(refused(5).await.contains("had files with it"));
         assert!(refused(3).await.contains("wasn't kept"));
         settings(values! { stopped: true }).await?;

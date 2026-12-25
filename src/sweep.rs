@@ -1,10 +1,11 @@
 //! What ends: the log's old entries, all of them after "Delete all", those of a deleted user, and
 //! the marks of the limits per person.
 //!
-//! It runs once a day by the application's scheduler, with every hundredth mail, and after what
+//! It runs once a day by the application's scheduler, with one mail in a hundred, and after what
 //! asks for it. Each statement takes a stretch of ids and no list of them, and each stretch is a
 //! transaction of its own: mails go on being written between two of them, on every database.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
@@ -14,15 +15,18 @@ use laravel::model::Deleted;
 use laravel::time::ToSpan;
 use otwdesign_admin::AdminUser;
 
-use crate::log::{CONTENTS, LOG, lowered};
-use crate::presses;
+use crate::log::{self, CONTENTS, LOG, lowered};
 use crate::service::Mailer;
 use crate::store::{self, now};
+use crate::{config, presses};
 
 const FORGET: &str = "mailer_forget";
 
 /// How many ids one stretch covers.
 const STRETCH: i64 = 1_000;
+
+/// How many contents are weighed at once: two hundred of the largest are forty megabytes.
+const HEAVY: u64 = 200;
 
 /// How long others have the database to themselves between two stretches. On SQLite one writer
 /// holds all of it.
@@ -106,6 +110,7 @@ pub(crate) async fn sweep() -> laravel::Result<u64> {
     let old = now() - (choices.days.clamp(1, store::MOST_DAYS) * 24).hours();
     // The newest of the old ones. Ids and times grow together, so nothing past it is looked at.
     let newest: Option<i64> = db::table(LOG)
+        .use_write_connection()
         .filter(col("created_at").lt(old))
         .order_by(col("created_at").desc())
         .select(["id"])
@@ -114,7 +119,9 @@ pub(crate) async fn sweep() -> laravel::Result<u64> {
         .await?;
     let end = newest.unwrap_or(0).max(choices.cleared_to);
     let gone = stretches(end, col("id").le(choices.cleared_to) | col("created_at").lt(old)).await?;
-    if !choices.keeps_content {
+    if choices.keeps_content {
+        lighten(config::most_kept()).await?;
+    } else {
         forget_contents().await?;
     }
 
@@ -146,9 +153,11 @@ async fn stretches(end: i64, which: Condition) -> laravel::Result<u64> {
     Ok(gone)
 }
 
-/// The first id of `table` after `done`: ids that are gone take no time.
+/// The first id of `table` after `done`: ids that are gone take no time. It is asked where it is
+/// written, as everything is that decides what goes: a copy that others read from may be behind.
 async fn next(table: &'static str, id: &'static str, done: i64) -> laravel::Result<Option<i64>> {
     db::table(table)
+        .use_write_connection()
         .filter(col(id).gt(done))
         .order_by(col(id).asc())
         .limit(1)
@@ -165,6 +174,43 @@ async fn forget_contents() -> laravel::Result<()> {
             .filter(col("log_id").between(from, done))
             .delete()
             .await?;
+        tokio::time::sleep(BREATH).await;
+    }
+
+    Ok(())
+}
+
+/// Deletes what the oldest mails said until all that is kept weighs `most` bytes or less. Whoever can
+/// make the application send a mail can make it keep one, and the disk is everybody's.
+async fn lighten(most: i64) -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct Weighed {
+        log_id: i64,
+        weight: i64,
+    }
+
+    let contents = || db::table(CONTENTS).use_write_connection();
+    let weight: Option<i64> = contents().sum("weight").await?;
+    let mut over = weight.unwrap_or(0).saturating_sub(most);
+    while over > 0 {
+        let oldest: Vec<Weighed> = contents()
+            .select(["log_id", "weight"])
+            .order_by(col("log_id").asc())
+            .limit(HEAVY)
+            .get()
+            .await?;
+        let mut end = None;
+        for one in &oldest {
+            if over <= 0 {
+                break;
+            }
+            over -= one.weight.max(1);
+            end = Some(one.log_id);
+        }
+        let Some(end) = end else {
+            break;
+        };
+        contents().filter(col("log_id").le(end)).delete().await?;
         tokio::time::sleep(BREATH).await;
     }
 
@@ -198,19 +244,59 @@ async fn forget_all() -> laravel::Result<u64> {
 }
 
 /// Deletes the entries that name one of `addresses`, wherever they name it.
+///
+/// The database finds them by its own collation, for which `ada@` and `áda@` may be one address, and
+/// the letters are compared here: nobody's entries go with somebody else's.
 pub(crate) async fn forget(addresses: impl Iterator<Item = &str>) -> laravel::Result<u64> {
-    let named: Vec<Condition> = addresses
-        .flat_map(|address| {
-            let address = lowered(address);
-            [
-                col("others").contains(format!(" {address}\n")),
-                col("to_address").eq(address),
-            ]
-        })
-        .collect();
-    let newest: Option<i64> = db::table(LOG).max("id").await?;
+    #[derive(db::FromRow)]
+    struct Named {
+        id: i64,
+        to_address: String,
+        others: Option<String>,
+    }
 
-    stretches(newest.unwrap_or(0), db::any(named)).await
+    let addresses: BTreeSet<String> = addresses.map(lowered).collect();
+    if addresses.is_empty() {
+        return Ok(0);
+    }
+    let named = db::any(addresses.iter().flat_map(|address| {
+        [
+            col("others").contains(format!(" {address}\n")),
+            col("to_address").eq(address.as_str()),
+        ]
+    }));
+    let is_theirs = |entry: &Named| {
+        let others = entry.others.iter().flat_map(|lines| lines.lines());
+
+        others
+            .filter_map(|line| line.split_once(' ').map(|(_, address)| address))
+            .chain([entry.to_address.as_str()])
+            .any(|address| addresses.contains(address))
+    };
+
+    let end = log::newest().await?.unwrap_or(0);
+    let mut gone = 0;
+    let mut done = 0;
+    while let Some(from) = next(LOG, "id", done).await?.filter(|from| *from <= end) {
+        let to = end.min(from + STRETCH - 1);
+        let found: Vec<Named> = db::table(LOG)
+            .use_write_connection()
+            .filter(col("id").between(from, to))
+            .filter(named.clone())
+            .select(["id", "to_address", "others"])
+            .get()
+            .await?;
+        let ids: Vec<i64> = found
+            .iter()
+            .filter(|entry| is_theirs(entry))
+            .map(|entry| entry.id)
+            .collect();
+        gone += log::delete(&ids).await?;
+        done = to;
+        tokio::time::sleep(BREATH).await;
+    }
+
+    Ok(gone)
 }
 
 /// Writes down that the entries of a deleted user have to go. It runs inside the transaction that

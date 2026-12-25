@@ -4,7 +4,9 @@
 //! when somebody switched that on, in a table of its own, and never for a mail that is private or
 //! that carries what lets its reader in.
 
-use laravel::db::{self, Builder, Condition, col, values};
+use std::hash::{BuildHasher, Hasher, RandomState};
+
+use laravel::db::{self, Builder, col, values};
 use laravel::mail::{Address, Email, Message, SentMessage};
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::Private;
@@ -13,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::Repeats;
 use crate::names::MAILER;
 use crate::service::{cleaned, in_a_line};
+use crate::sight::Sight;
 use crate::store::{self, Choices, now};
 use crate::{sweep, token};
 
@@ -33,8 +36,17 @@ const WRITING: i64 = 2;
 /// SQLite holds the whole database, has to end first.
 const WRITING_BEHIND: i64 = 15;
 
-/// Every so many entries the old ones are looked for, for an application that runs no scheduler.
-const SWEEPS_EVERY: i64 = 100;
+/// How much of a subject is read, in characters. More than the four hundred or so a column and a
+/// code across its end need, and little enough to be read in no time, whoever wrote it.
+const MOST_READ: usize = 1_000;
+
+/// The longest reason why a mail failed, in characters: two connections' names and what each said
+/// come to more.
+const LONGEST_PROBLEM: usize = 600;
+
+/// With one mail in so many the old entries are looked for, for an application that runs no
+/// scheduler. It goes by chance: some databases give only every second id, or every tenth.
+const SWEEPS_ONE_IN: u64 = 100;
 
 /// How long after a mail was sent again it can be sent again once more, in seconds.
 const BETWEEN: i64 = 30;
@@ -180,6 +192,29 @@ pub(crate) struct Kept {
     pub(crate) text: Option<String>,
 }
 
+impl Kept {
+    /// Everything in it that somebody wrote.
+    fn parts(&self) -> impl Iterator<Item = &str> {
+        let envelope = &self.envelope;
+
+        [
+            self.html.as_deref(),
+            self.text.as_deref(),
+            Some(envelope.subject.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(envelope.headers.iter().map(|(_, value)| value.as_str()))
+        .chain(envelope.tags.iter().map(|(_, value)| value.as_str()))
+        .chain(envelope.files.iter().map(String::as_str))
+    }
+
+    /// How much there is of it, in bytes.
+    fn weight(&self) -> usize {
+        self.parts().map(str::len).sum()
+    }
+}
+
 /// An entry before it is written.
 struct Entry {
     mail: String,
@@ -228,10 +263,15 @@ fn unwritten(error: &laravel::Error) {
 async fn store(entry: Entry, seconds: i64) {
     let written = laravel::task::timeout(seconds.seconds(), entry.store()).await;
     match written.and_then(std::convert::identity) {
-        Ok(Some(id)) if id % SWEEPS_EVERY == 0 => sweep::in_the_background(),
+        Ok(true) if by_chance(SWEEPS_ONE_IN) => sweep::in_the_background(),
         Ok(_) => {}
         Err(error) => unwritten(&error),
     }
+}
+
+/// True once in `one_in` times or so. The standard library gives each of these keys of its own.
+fn by_chance(one_in: u64) -> bool {
+    RandomState::new().build_hasher().finish().is_multiple_of(one_in)
 }
 
 impl Entry {
@@ -263,9 +303,10 @@ impl Entry {
         } else {
             content(email, choices, more > 0, &own)
         };
-        let subject = email.subject();
-        let subject =
-            (!is_private && !token::is_in(subject, &own)).then(|| cleaned(&token::without_codes(&in_a_line(subject))));
+        // Cut before it is read: a stranger's form may put a text of any length here.
+        let subject: String = email.subject().chars().take(MOST_READ).collect();
+        let subject = (!is_private && !token::is_in(&subject, &own))
+            .then(|| cleaned(&token::without_codes(&in_a_line(&subject))));
 
         Self {
             mail: email.id().chars().take(64).collect(),
@@ -280,10 +321,15 @@ impl Entry {
         }
     }
 
-    /// Writes the entry, or what came of this try into the one that is there. It gives the new
-    /// entry's id.
-    async fn store(self) -> laravel::Result<Option<i64>> {
+    /// Writes the entry, or what came of this try into the one that is there. It says whether the
+    /// entry is a new one.
+    async fn store(self) -> laravel::Result<bool> {
         let at = now();
+        let service_id = self.outcome.service_id.as_deref().map(cleaned);
+        let problem: Option<String> = self
+            .outcome
+            .problem
+            .map(|problem| problem.chars().take(LONGEST_PROBLEM).collect());
         let row = values! {
             mail: self.mail.clone(),
             status: self.outcome.status.key(),
@@ -293,16 +339,17 @@ impl Entry {
             more: self.more,
             subject: self.subject,
             content: self.content.key(),
-            service_id: self.outcome.service_id.as_deref().map(cleaned),
-            problem: self.outcome.problem.clone(),
+            service_id: service_id.as_deref(),
+            problem: problem.as_deref(),
             repeats: self.repeats,
             created_at: at,
             updated_at: at,
         };
         let written = match self.kept {
-            None => db::table(LOG).insert_get_id(row, "id").await,
+            None => db::table(LOG).insert_get_id(row, "id").await.map(drop),
             Some(kept) => {
-                db::transaction(async move |_| {
+                let weight = i64::try_from(kept.weight()).unwrap_or(i64::MAX);
+                let written = db::transaction(async move |_| {
                     let id: i64 = db::table(LOG).insert_get_id(row, "id").await?;
                     db::table(CONTENTS)
                         .insert(values! {
@@ -310,16 +357,21 @@ impl Entry {
                             envelope: serde_json::to_string(&kept.envelope)?,
                             html: kept.html,
                             text: kept.text,
+                            weight: weight,
                         })
                         .await?;
 
                     Ok(id)
                 })
-                .await
+                .await;
+                match written {
+                    Ok(id) => only_while_kept(id).await,
+                    Err(error) => Err(error),
+                }
             }
         };
         let error = match written {
-            Ok(id) => return Ok(Some(id)),
+            Ok(()) => return Ok(true),
             Err(error) => error,
         };
         if !db::is_unique_violation(&error) {
@@ -334,14 +386,26 @@ impl Entry {
             .update(values! {
                 status: self.outcome.status.key(),
                 connection_id: self.outcome.connection,
-                service_id: self.outcome.service_id.as_deref().map(cleaned),
-                problem: self.outcome.problem,
+                service_id: service_id,
+                problem: problem,
                 updated_at: at,
             })
             .await?;
 
-        Ok(None)
+        Ok(false)
     }
+}
+
+/// Takes what the mail of the entry `id` said out again, if somebody switched the keeping off while
+/// the mail was on its way. Their clean-up is over by then, or it finds this too: whichever of the
+/// two is later sees what the other did.
+async fn only_while_kept(id: i64) -> laravel::Result<()> {
+    let keeps: Option<bool> = store::settings_row().value("keeps_content").await?;
+    if keeps != Some(true) {
+        db::table(CONTENTS).filter(col("log_id").eq(id)).delete().await?;
+    }
+
+    Ok(())
 }
 
 /// The host this site is reached at: its own links are read by what follows it.
@@ -385,23 +449,17 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
         html: whole(email.html()),
         text: whole(email.text()),
     };
-    let parts = || {
-        let envelope = &kept.envelope;
-        [
-            kept.html.as_deref(),
-            kept.text.as_deref(),
-            Some(envelope.subject.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(envelope.headers.iter().map(|(_, value)| value.as_str()))
-        .chain(envelope.tags.iter().map(|(_, value)| value.as_str()))
-        .chain(envelope.files.iter().map(String::as_str))
-    };
-    if parts().map(str::len).sum::<usize>() > MOST_KEPT {
+    if kept.weight() > MOST_KEPT {
         return (Content::Large, None);
     }
-    if parts().any(|part| token::is_in(part, own)) {
+    // An answer that goes to `reply+k3j9...@` is written in its reader's name.
+    let senders = || {
+        std::iter::once(&kept.envelope.from)
+            .chain(&kept.envelope.reply_to)
+            .flat_map(|address| [Some(address.email()), address.name()])
+            .flatten()
+    };
+    if kept.parts().chain(senders()).any(|part| token::is_in(part, own)) {
         return (Content::Link, None);
     }
 
@@ -409,8 +467,22 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
 }
 
 /// An address as the log keeps it: in small letters and no longer than its column.
+///
+/// A letter that has a plain one of another alphabet for its small form stays as it is, such as the
+/// sign for kelvin, whose small form is `k`: two people's addresses must not become one.
 pub(crate) fn lowered(address: &str) -> String {
-    in_a_line(address).to_lowercase().chars().take(254).collect()
+    let mut lowered = String::with_capacity(address.len());
+    for letter in in_a_line(address).chars() {
+        if letter.is_ascii() {
+            lowered.push(letter.to_ascii_lowercase());
+        } else if letter.to_lowercase().any(|small| small.is_ascii()) {
+            lowered.push(letter);
+        } else {
+            lowered.extend(letter.to_lowercase());
+        }
+    }
+
+    lowered.chars().take(254).collect()
 }
 
 /// An entry, as the list and its page read it.
@@ -454,27 +526,18 @@ pub(crate) fn entries(choices: &Choices) -> Builder {
     db::table(LOG).filter(col("id").gt(choices.cleared_to))
 }
 
-/// Those that name `text` in their subject or in an address.
-pub(crate) fn holds(text: &str) -> Condition {
-    let address = text.to_lowercase();
-
-    db::any([
-        col("subject").contains(text),
-        col("to_address").contains(address.as_str()),
-        col("others").contains(address.as_str()),
-    ])
-}
-
-/// The newest of `found`, `limit` after the first `offset`.
-pub(crate) async fn page(found: &Builder, offset: u64, limit: u64) -> laravel::Result<Vec<Logged>> {
-    found
+/// The newest of `found`, `limit` after the first `offset`, as `sight` shows them.
+pub(crate) async fn page(found: &Builder, offset: u64, limit: u64, sight: Sight) -> laravel::Result<Vec<Logged>> {
+    let entries: Vec<Logged> = found
         .clone()
         .select(COLUMNS)
         .order_by(col("id").desc())
         .offset(offset)
         .limit(limit)
         .get()
-        .await
+        .await?;
+
+    Ok(entries.into_iter().map(|entry| sight.of_entry(entry)).collect())
 }
 
 /// How many `found` are, after a page of them was read that held `got`. A page that isn't full is
@@ -488,12 +551,20 @@ pub(crate) async fn count(found: &Builder, offset: u64, limit: u64, got: usize) 
     found.count().await
 }
 
-pub(crate) async fn find(choices: &Choices, id: i64) -> laravel::Result<Option<Logged>> {
-    entries(choices).filter(col("id").eq(id)).select(COLUMNS).first().await
+/// The entry `id`, as `sight` shows it.
+pub(crate) async fn find(choices: &Choices, id: i64, sight: Sight) -> laravel::Result<Option<Logged>> {
+    let entry: Option<Logged> = entries(choices)
+        .filter(col("id").eq(id))
+        .select(COLUMNS)
+        .first()
+        .await?;
+
+    Ok(entry.map(|entry| sight.of_entry(entry)))
 }
 
-/// What the mail of the entry `id` said, when it was kept.
-pub(crate) async fn kept(id: i64) -> laravel::Result<Option<Kept>> {
+/// What the mail of `entry` said, when it was kept and is to be kept still: what is on its way out
+/// after the settings changed is nobody's to read any more.
+pub(crate) async fn kept(choices: &Choices, entry: &Logged) -> laravel::Result<Option<Kept>> {
     #[derive(db::FromRow)]
     struct Read {
         envelope: String,
@@ -501,8 +572,11 @@ pub(crate) async fn kept(id: i64) -> laravel::Result<Option<Kept>> {
         text: Option<String>,
     }
 
+    if !choices.keeps_content || Content::of(&entry.content) != Content::Kept {
+        return Ok(None);
+    }
     let read: Option<Read> = db::table(CONTENTS)
-        .filter(col("log_id").eq(id))
+        .filter(col("log_id").eq(entry.id))
         .select(["envelope", "html", "text"])
         .first()
         .await?;
@@ -538,19 +612,27 @@ impl Not {
     }
 }
 
-/// Sends the mail of the entry `id` again, to the people it went to and to nobody else, as a mail
-/// of its own with an entry of its own.
-pub(crate) async fn again(id: i64) -> laravel::Result<Result<laravel::Result<SentMessage>, Not>> {
-    let Some(kept) = kept(id).await? else {
+/// Sends the mail of `entry` again, to the people it went to and to nobody else, as a mail of its
+/// own with an entry of its own.
+pub(crate) async fn again(
+    choices: &Choices,
+    entry: &Logged,
+) -> laravel::Result<Result<laravel::Result<SentMessage>, Not>> {
+    let Some(kept) = kept(choices, entry).await? else {
         return Ok(Err(Not::Kept));
     };
     if !kept.envelope.files.is_empty() {
         return Ok(Err(Not::Whole));
     }
-    // One statement, so that of two presses at once one is first.
+    // One statement on one row, so that of two presses at once one is first. A copy counts with the
+    // entry it began with: each copy is an entry of its own, and could be sent again at once.
+    let first = match entry.repeats {
+        Some(first) if is_there(first).await? => first,
+        _ => entry.id,
+    };
     let at = now();
     let taken = db::table(LOG)
-        .filter(col("id").eq(id))
+        .filter(col("id").eq(first))
         .filter(db::any([
             col("repeated_at").is_null(),
             col("repeated_at").lt(at - BETWEEN.seconds()),
@@ -566,7 +648,7 @@ pub(crate) async fn again(id: i64) -> laravel::Result<Result<laravel::Result<Sen
         .from(envelope.from)
         .reply_to(envelope.reply_to)
         .subject(envelope.subject)
-        .with(Repeats { entry: id });
+        .with(Repeats { entry: first });
     if let Some(html) = kept.html {
         message = message.html(html);
     }
@@ -588,11 +670,18 @@ pub(crate) async fn again(id: i64) -> laravel::Result<Result<laravel::Result<Sen
         .await))
 }
 
+async fn is_there(id: i64) -> laravel::Result<bool> {
+    db::table(LOG)
+        .use_write_connection()
+        .filter(col("id").eq(id))
+        .exists()
+        .await
+}
+
 /// Deletes every entry for whoever looks, at once. The rows go after it, in the background and with
 /// the daily clean-up.
 pub(crate) async fn clear() -> laravel::Result<()> {
-    let newest: Option<i64> = db::table(LOG).max("id").await?;
-    if let Some(newest) = newest {
+    if let Some(newest) = newest().await? {
         store::settings_row()
             .filter(col("cleared_to").lt(newest))
             .update(values! { cleared_to: newest })
@@ -600,6 +689,12 @@ pub(crate) async fn clear() -> laravel::Result<()> {
     }
 
     Ok(())
+}
+
+/// The newest entry's id. A copy of the database that others read from may not have it yet, and what
+/// is to be deleted up to it would stay.
+pub(crate) async fn newest() -> laravel::Result<Option<i64>> {
+    db::table(LOG).use_write_connection().max("id").await
 }
 
 /// Deletes the entries `ids`, those of one page of the list, and what their mails said.

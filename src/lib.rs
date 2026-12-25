@@ -33,6 +33,7 @@ mod screens;
 mod secret;
 mod service;
 mod services;
+mod sight;
 mod store;
 mod sweep;
 mod token;

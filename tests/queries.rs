@@ -140,7 +140,11 @@ async fn a_mail_runs_what_is_written_here() -> laravel::Result<()> {
         settings(values! { keeps_content: true }).await?;
         queries.take();
         send("Kept whole").await?;
-        assert_eq!(queries.own().len(), 3, "and what it says");
+        assert_eq!(
+            queries.own().len(),
+            4,
+            "and what it says, with a look whether that is still to be kept"
+        );
 
         settings(values! { keeps_log: false }).await?;
         queries.take();
