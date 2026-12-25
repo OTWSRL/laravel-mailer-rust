@@ -242,6 +242,16 @@ async fn a_mail_inside_a_transaction_goes_and_leaves_the_transaction_whole() -> 
         assert_eq!(world.brought_by(), ["Coop"]);
         assert_eq!(rows("mailer_presses").await?, 1);
 
+        // What is undone takes no mail back, so the log keeps it.
+        let undone: laravel::Result<()> = db::transaction(async |_| {
+            send("Undone").await?;
+            Err(laravel::Error::msg("the caller's own failure"))
+        })
+        .await;
+        assert!(undone.is_err());
+        assert_eq!(world.brought_by(), ["Coop"]);
+        until(async || rows("mailer_log").await.is_ok_and(|entries| entries == 2)).await;
+
         // Neither does a failure to read the settings take the caller's work with it. (On MySQL and
         // MariaDB a table that goes ends the test's own transaction, and a failure takes nothing.)
         if ["mysql", "mariadb"].contains(&database().0.as_str()) {

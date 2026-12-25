@@ -69,17 +69,6 @@ const COOP: [(&str, &str); 5] = [
     ("pigeons_whistle", "whistle of Coop"),
 ];
 
-/// Waits until the application's background work ended with what `done` waits for.
-async fn until(mut done: impl AsyncFnMut() -> bool) {
-    for _ in 0..200 {
-        if done().await {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("it didn't happen in two seconds");
-}
-
 // ── Connections ─────────────────────────────────────────────────────────────────────────────────
 
 #[laravel::test]
@@ -186,6 +175,11 @@ async fn each_change_takes_the_password_and_a_manager() -> laravel::Result<()> {
 
         // Somebody who holds the capability and doesn't manage users.
         let mut browser = Browser::of(&app, &eve).await;
+        let menu = browser.page("/admin").await["props"]["admin"]["menu"].to_string();
+        assert!(
+            !menu.contains("email-connections") && !menu.contains("settings/email"),
+            "{menu}"
+        );
         for path in [NEW, edit(coop).as_str(), SETTINGS] {
             browser.get(path).await.assert_status(403);
         }
@@ -400,6 +394,48 @@ async fn of_two_forms_drawn_at_once_the_second_is_drawn_again() -> laravel::Resu
         }));
         browser.save(&edit(coop), PASSWORD, &form("Tower")).await;
         assert!(held(coop).await?.settings.contains("Attic"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// The admin compares the form with the record, then checks the password, which takes a while, and
+/// then hands the form on. What was changed in that while is not written over either.
+#[laravel::test]
+async fn a_change_made_while_the_password_is_checked_is_not_written_over() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("BCRYPT_ROUNDS", "10").create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let coop = loft("Coop").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        let begun = std::time::Instant::now();
+        browser.save(&edit(coop), "not my password", &[("name", "Coop")]).await;
+        let check = begun.elapsed();
+        assert!(said(browser.last()).contains("password"), "{}", said(browser.last()));
+
+        let change = async {
+            tokio::time::sleep(check / 2).await;
+            db::table("mailer_connections")
+                .filter(col("id").eq(coop))
+                .update(values! { name: "Theirs" })
+                .await
+        };
+        let seen = browser.page(&edit(coop)).await["props"]["seen"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let form = [
+            ("name", "Mine"),
+            ("pigeons_loft", "Coop"),
+            ("pigeons_note", ""),
+            ("pigeons_whistle", ""),
+        ];
+        let path = edit(coop);
+        let (_, changed) = futures_util::join!(browser.save_as_seen(&path, PASSWORD, &seen, &form), change);
+        assert_eq!(changed?, 1);
+        assert_eq!(held(coop).await?.name, "Theirs");
 
         Ok(())
     })
@@ -939,9 +975,19 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
     app.scope(async || {
         let ada = account("Ada", "administrator").await?;
         some_mails(&world).await?;
+        laravel::mail::to("ada@example.test")
+            .send(note("A bill").attach(laravel::mail::Attachment::from_bytes("x", "bill.txt")))
+            .await?;
+        world.arrived();
         let mut browser = Browser::of(&app, &ada).await;
         let entries = entries().await?;
         let path = |nth: usize| format!("{LOG}/{}/card", entries[nth].id);
+        let bill = browser.page(&path(5)).await.to_string();
+        assert!(
+            bill.contains("bill.txt") && bill.contains("had files with it"),
+            "{bill}"
+        );
+        assert!(!bill.contains("Send again"), "{bill}");
         // What a browser adds to the press counts for nothing.
         browser
             .press(&path(0), "again", json!({ "to": "eve@example.test" }))
@@ -968,6 +1014,7 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
             answer.json().to_string()
         };
         assert!(refused(0).await.contains("a moment ago"));
+        assert!(refused(5).await.contains("had files with it"));
         assert!(refused(3).await.contains("wasn't kept"));
         settings(values! { stopped: true }).await?;
         assert!(refused(1).await.contains("reaches nobody now"));
@@ -1029,6 +1076,34 @@ async fn entries_are_deleted_one_by_one_and_all_at_once() -> laravel::Result<()>
                 "{lines:?}"
             );
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// "Delete all" answers at once and the rows go afterwards. Until they are gone nobody meets them.
+#[laravel::test]
+async fn what_was_deleted_is_gone_for_everybody_before_its_rows_are() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        some_mails(&world).await?;
+        let ids: Vec<i64> = entries().await?.iter().map(|entry| entry.id).collect();
+        settings(values! { cleared_to: ids[3] }).await?;
+
+        let mut browser = Browser::of(&app, &ada).await;
+        assert_eq!(browser.page(LOG).await["props"]["shown"]["total"], 1);
+        assert_eq!(list(&mut browser, LOG).await[0][0], "A greeting");
+        assert!(list(&mut browser, &format!("{LOG}?s=invoice")).await.is_empty());
+        assert!(list(&mut browser, &format!("{LOG}?view=sent")).await.is_empty());
+        browser.get(&format!("{LOG}/{}/card", ids[0])).await.assert_status(404);
+        browser
+            .press(&format!("{LOG}/{}/card", ids[0]), "again", json!({}))
+            .await
+            .assert_status(404);
+        assert!(world.arrived().is_empty());
 
         Ok(())
     })

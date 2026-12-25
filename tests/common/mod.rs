@@ -240,6 +240,7 @@ impl Service for Pigeons {
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
         let loft = settings.get("loft").to_owned();
+        self.0.state().asked += 1;
         assert_eq!(
             settings.get("whistle"),
             format!("whistle of {loft}"),
@@ -247,7 +248,6 @@ impl Service for Pigeons {
         );
         let (mood, meanwhile) = {
             let mut state = self.0.state();
-            state.asked += 1;
             (
                 state.lofts.get(&loft).copied().unwrap_or_default(),
                 state.meanwhile.take(),
@@ -502,6 +502,17 @@ pub async fn role_with(name: &str, capabilities: &[&'static str]) -> laravel::Re
         .await?
         .give_permissions_to(capabilities.iter().copied().chain(["access_admin"]))
         .await
+}
+
+/// Waits until the application's background work ended with what `done` waits for.
+pub async fn until(mut done: impl AsyncFnMut() -> bool) {
+    for _ in 0..200 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("it didn't happen in two seconds");
 }
 
 // ── The application's log ───────────────────────────────────────────────────────────────────

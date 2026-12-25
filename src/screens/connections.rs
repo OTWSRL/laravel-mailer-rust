@@ -1,5 +1,6 @@
 //! Email → Connections: what a mail can go through, each with a service and what was typed for it.
 
+use std::fmt;
 use std::marker::PhantomData;
 
 use laravel::mail::{self, Message};
@@ -216,22 +217,19 @@ impl<U: AdminUser> Resource for Connections<U> {
             laravel::abort!(403);
         }
         let ids: Vec<i64> = ids.iter().filter_map(|id| id.parse().ok()).collect();
-        if used(&ids).await? {
-            return Ok(Notice::error(
-                "Nothing was deleted: this site's email goes through one of these connections. Choose another under \
-                 Email, Settings, then delete it.",
-            ));
-        }
         let what = format!("email connections deleted: {ids:?}");
         let delete = async move {
-            // Somebody chose one of them in the meantime.
             if used(&ids).await? {
-                laravel::abort!(409);
+                return Err(InUse.into());
             }
 
             store::delete(&ids).await
         };
-        let gone = access(request)?.manage(MANAGE_MAIL, what, delete).await?;
+        let gone = match access(request)?.manage(MANAGE_MAIL, what, delete).await {
+            Ok(gone) => gone,
+            Err(error) if error.downcast_ref::<InUse>().is_some() => return Ok(Notice::error(InUse.to_string())),
+            Err(error) => return Err(error),
+        };
 
         Ok(Notice::success(match gone {
             1 => "1 connection deleted.".to_owned(),
@@ -353,6 +351,21 @@ async fn find(id: &str) -> laravel::Result<Option<Connection>> {
         Err(_) => Ok(None),
     }
 }
+
+/// Why a connection isn't deleted.
+#[derive(Debug)]
+struct InUse;
+
+impl fmt::Display for InUse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "Nothing was deleted: this site's email goes through one of these connections. Choose another under \
+             Email, Settings, then delete it.",
+        )
+    }
+}
+
+impl std::error::Error for InUse {}
 
 /// Whether the settings name one of these connections.
 async fn used(ids: &[i64]) -> laravel::Result<bool> {

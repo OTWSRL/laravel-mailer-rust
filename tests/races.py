@@ -194,7 +194,8 @@ NEXT = iter(range(1, 10_000))
 def one_name_six_times(rounds):
     for _ in range(rounds):
         name = f"Box {next(NEXT)}"
-        at_once([lambda browser=browser: browser.send(CONNECTIONS, postbox(name)) for browser in ADA])
+        answers = at_once([lambda browser=browser: browser.send(CONNECTIONS, postbox(name))[0] for browser in ADA])
+        check(all(status < 500 for status in answers), f"adding one name at once: {answers}")
         count = one(f"select count(*) from mailer_connections where name = '{name}'")
         check(count == 1, f"{count} connections are called {name}")
 
