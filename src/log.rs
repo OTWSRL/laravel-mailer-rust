@@ -815,12 +815,11 @@ pub(crate) async fn delete(ids: &[i64]) -> laravel::Result<u64> {
     let ids = ids.to_vec();
 
     db::transaction(async move |_| {
-        db::table(CONTENTS)
-            .filter(col("log_id").is_in(ids.clone()))
-            .delete()
-            .await?;
+        // In the order a mail writes them, so that neither waits for the other.
+        let gone = db::table(LOG).filter(col("id").is_in(ids.clone())).delete().await?;
+        db::table(CONTENTS).filter(col("log_id").is_in(ids)).delete().await?;
 
-        db::table(LOG).filter(col("id").is_in(ids)).delete().await
+        Ok(gone)
     })
     .await
 }

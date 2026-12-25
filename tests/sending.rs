@@ -339,6 +339,57 @@ async fn a_log_that_is_locked_holds_a_mail_for_two_seconds() -> laravel::Result<
     .await
 }
 
+/// The clean-up takes the rows of the log and of what emails say in the order a mail writes them. MySQL and
+/// MariaDB hold the room behind the last row too: the other way round a mail that has written its entry and
+/// not yet what it says would wait for the clean-up, and the clean-up for the mail, until one is ended.
+#[laravel::test]
+async fn a_mail_and_the_clean_up_never_wait_for_each_other() -> laravel::Result<()> {
+    if !["mysql", "mariadb"].contains(&database().0.as_str()) {
+        return Ok(());
+    }
+    keep_the_log();
+    let world = World::default();
+    let app = apart(&world, "beside", |builder| builder).await;
+    let (stopped, is_stopped) = oneshot::channel();
+    let sending = app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        let settings = || db::table("mailer_settings");
+        settings().update(values! { keeps_content: true }).await?;
+        send("The first").await?;
+        send("The second").await?;
+        settings().update(values! { cleared_to: 2 }).await?;
+
+        // The next mail writes its entry and stops there.
+        let (locked, is_locked) = oneshot::channel();
+        let (free, is_free) = oneshot::channel::<()>();
+        let behind_the_last = "select log_id from mailer_contents where log_id > 2 for update";
+        laravel::task::background(hold(behind_the_last, locked, is_free))?;
+        is_locked.await.expect("it is locked");
+        let next = laravel::task::spawn(send("The third"));
+        sleep(Duration::from_millis(300)).await;
+        let _ = stopped.send(());
+        sleep(Duration::from_millis(500)).await;
+        drop(free);
+        next.await.expect("no task panics")?;
+
+        Ok::<_, laravel::Error>(())
+    });
+    let cleaning = async {
+        is_stopped.await.expect("the mail is on its way");
+        app.command("mailer:clean").await.assert_successful();
+    };
+    let (sent, ()) = tokio::join!(sending, cleaning);
+    sent?;
+    assert_eq!(logged("written into the email log"), Vec::<String>::new());
+    app.scope(async || {
+        assert_eq!(rows("mailer_log").await?, 1);
+        assert_eq!(rows("mailer_contents").await?, 1);
+
+        Ok(())
+    })
+    .await
+}
+
 /// Holds a table with the statement `lock` until `is_free` is told or dropped.
 async fn hold(lock: &'static str, locked: oneshot::Sender<()>, is_free: oneshot::Receiver<()>) -> laravel::Result<()> {
     db::transaction(async move |tx| {

@@ -136,14 +136,17 @@ async fn stretches(end: i64, which: Condition) -> laravel::Result<u64> {
         let to = end.min(from + STRETCH - 1);
         let which = which.clone();
         gone += db::transaction(async move |_| {
-            let entries = db::table(LOG).filter(col("id").between(from, to)).filter(which);
+            // The entries before what they said, as a mail writes them: MySQL and MariaDB hold the room behind
+            // the last row too, and the other way round each would wait for the other.
+            let entries = || db::table(LOG).filter(col("id").between(from, to));
+            let gone = entries().filter(which).delete().await?;
             db::table(CONTENTS)
                 .filter(col("log_id").between(from, to))
-                .filter(col("log_id").is_in(entries.clone().select(["id"])))
+                .filter(col("log_id").is_not_in(entries().select(["id"])))
                 .delete()
                 .await?;
 
-            entries.delete().await
+            Ok(gone)
         })
         .await?;
         done = to;
