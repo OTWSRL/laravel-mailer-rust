@@ -36,28 +36,43 @@ async fn fill(connection: i64) -> laravel::Result<()> {
             })
             .await?;
     }
+    // Each round doubles them. The databases leave gaps between the ids of rows that are copied, so
+    // a round takes so many rows and not so many ids.
     let mut there = 1_000;
     while there < MILLION {
         let more = there.min(MILLION - there);
         db::query!(
             "insert into mailer_log (mail, status, tries, connection_id, to_address, others, more, subject, content, created_at, updated_at) \
-             select concat('m', id + {there}), status, tries, connection_id, concat('person', id + {there}, '@example.test'), others, more, \
-             subject, content, created_at, updated_at from mailer_log where id <= {more} order by id"
+             select concat('m', id, '-', id + {there}), status, tries, connection_id, concat('person', id + {there}, '@example.test'), others, \
+             more, subject, content, created_at, updated_at from mailer_log order by id limit {more}"
         )
         .insert()
         .await?;
         there += more;
     }
+    let old = nth(MILLION / 10).await?;
     db::table("mailer_log")
-        .filter(col("id").le(MILLION / 10))
+        .filter(col("id").lt(old))
         .update(values! { created_at: now - (24 * 400).hours() })
         .await?;
     db::table("mailer_log")
-        .filter(col("id").eq(MILLION / 10 + 1))
+        .filter(col("id").eq(old))
         .update(values! { subject: "The needle" })
         .await?;
 
     Ok(())
+}
+
+/// The id of the entry that so many are older than.
+async fn nth(older: i64) -> laravel::Result<i64> {
+    let id: Option<i64> = db::table("mailer_log")
+        .order_by(col("id").asc())
+        .offset(older.unsigned_abs())
+        .limit(1)
+        .value("id")
+        .await?;
+
+    Ok(id.expect("there are that many"))
 }
 
 #[laravel::test]
@@ -83,7 +98,7 @@ async fn a_log_of_a_million_mails() -> laravel::Result<()> {
             ("a search that finds much", format!("{LOG}?s=person"), 5_000),
             ("a search that finds one", format!("{LOG}?s=needle"), 5_000),
             ("a search that finds nothing", format!("{LOG}?s=nobody-has-this"), 5_000),
-            ("an entry with a hundred people", format!("{LOG}/{}/card", MILLION / 2), 1_000),
+            ("an entry with a hundred people", format!("{LOG}/{}/card", nth(MILLION / 2 + 99).await?), 1_000),
         ] {
             let began = Instant::now();
             let page = browser.page(&path).await;
