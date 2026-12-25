@@ -140,6 +140,8 @@ async fn a_log_of_a_million_mails() -> laravel::Result<()> {
         assert!(rows("mailer_log").await? < 892_000);
 
         // All of it: nobody waits for the rows to go, and a mail beside it comes through.
+        let newest: Option<i64> = db::table("mailer_log").max("id").await?;
+        let newest = newest.expect("most of them are left");
         let began = Instant::now();
         let body = serde_json::json!({ "action": "clear", "password": serde_json::to_string(PASSWORD).unwrap() });
         browser
@@ -151,7 +153,16 @@ async fn a_log_of_a_million_mails() -> laravel::Result<()> {
         assert!(!page.contains("person"), "nobody is shown one any more");
         let mut slowest = std::time::Duration::ZERO;
         let mut sent = 0;
-        while rows("mailer_log").await? > sent {
+        // Counting what is left would slow the servers down more than the deletion does.
+        let mut oldest = 0;
+        while let Some(left) = db::table("mailer_log")
+            .filter(col("id").between(oldest, newest))
+            .order_by(col("id").asc())
+            .limit(1)
+            .value::<i64>("id")
+            .await?
+        {
+            oldest = left;
             let began = Instant::now();
             send(&format!("Beside the end, {sent}")).await?;
             slowest = slowest.max(began.elapsed());
