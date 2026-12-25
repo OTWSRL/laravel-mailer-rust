@@ -24,11 +24,12 @@ default = ["smtp"]
 # reached by the framework's own HTTP client.
 smtp = ["dep:lettre"]
 
+# Each version that is asked for is one with no known hole: an older lock file would keep the hole otherwise.
 [dependencies]
 # How a mail's files are written in what a service is sent.
 base64 = "0.23"
 # Catches a service that panics, and joins what is waited for. The framework's own.
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.7", default-features = false, features = ["std"] }
 # The signature Amazon SES asks for, and the framework's own hashes at its versions, so the two
 # add nothing to a build.
 hmac = "0.13"
@@ -49,10 +50,11 @@ mail-builder = { version = "2", default-features = false }
 # published crate asks for the version, which cargo puts in the path's place.
 otwdesign-laravel-admin = { version = "0.2.0", path = "../laravel-admin-rust" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# What a service answers is read with it, and 1.0.157 ended a way to overflow the stack with that.
+serde_json = "1.0.157"
 sha2 = "0.11"
-tokio = { version = "1", default-features = false, features = ["net", "rt", "sync", "time"] }
-tracing = "0.1"
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "sync", "time"] }
+tracing = "0.1.40"
 
 [dev-dependencies]
 # Every driver: the tests run on each database in turn.
