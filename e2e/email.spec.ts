@@ -265,9 +265,13 @@ test('whoever reads the log changes nothing in it, and an editor has no part in 
     await page.goto('/admin/email-log');
     await expect(page.getByRole('link', { name: 'Connections' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Delete all' })).toHaveCount(0);
-    await page.getByRole('link', { name: named('For the clerk') }).click();
+    // Who and whether, and not what: subjects are for people who manage users.
+    const entry = page.locator('tbody tr', { hasText: 'office@example.test' }).first();
+    expect(await page.content()).not.toContain('For the clerk');
+    await entry.getByRole('link', { name: /Email \d+/ }).click();
     await expect(page.getByText('copy@example.test')).toBeVisible();
-    await expect(page.getByRole('button', { name: /Send again|Delete/ })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Send again|Delete|Show/ })).toHaveCount(0);
+    expect(await page.content()).not.toContain('For the clerk');
     expect((await page.goto('/admin/email-connections'))!.status()).toBe(403);
 
     await signIn(page, `eve-${browserName}@example.test`);
