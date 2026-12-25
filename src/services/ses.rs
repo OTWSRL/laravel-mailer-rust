@@ -116,6 +116,7 @@ impl Service for Ses {
             .header("X-Amz-Content-Sha256", &hash)
             .header("Authorization", &authorization)
             .body(body, "application/json");
+        letter.handing_over();
         let answer = http::ask(LABEL, request).await?;
         let not_this_mail = answer
             .header("x-amzn-errortype")

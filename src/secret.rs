@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use laravel::crypt;
 use serde::{Deserialize, Serialize};
 
@@ -57,9 +59,63 @@ pub(crate) fn same(one: &Values, other: &Values) -> bool {
     holds(one, other) && holds(other, one)
 }
 
+/// How much of a secret in a row gives it away, in bytes.
+pub(crate) const PART: usize = 8;
+
+/// Whether `text` repeats `secret` or a good part of it: as it is, or as a mail server is given it, in
+/// base64 with the user's name in front.
+pub(crate) fn is_in(text: &str, secret: &str) -> bool {
+    let holds = |form: &[u8]| {
+        !form.is_empty()
+            && form
+                .windows(PART.min(form.len()))
+                .any(|part| text.as_bytes().windows(part.len()).any(|found| found == part))
+    };
+
+    holds(secret.as_bytes())
+        // What stands in front moves a text by none, one or two places of the three that make four
+        // letters. The letters at both ends hold something of the neighbours and are left out.
+        || (0..3).any(|before| {
+            let written = STANDARD_NO_PAD.encode([&vec![0; before], secret.as_bytes()].concat());
+            let from = if before == 0 { 0 } else { 4 };
+            let to = written.len() - written.len() % 4;
+
+            from < to && to - from >= PART && holds(&written.as_bytes()[from..to])
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_is_found_as_it_is_and_as_a_mail_server_is_given_it() {
+        let secret = "correct-horse-battery";
+        for said in [
+            "535 wrong password correct-horse-battery".to_owned(),
+            "the key rrect-horse-ba… is unknown".to_owned(),
+            format!(
+                "bad line: AUTH PLAIN {}",
+                STANDARD_NO_PAD.encode(format!("\0ada\0{secret}"))
+            ),
+            format!(
+                "bad line: AUTH PLAIN {}",
+                STANDARD_NO_PAD.encode(format!("\0bo\0{secret}"))
+            ),
+            format!(
+                "bad line: AUTH PLAIN {}",
+                STANDARD_NO_PAD.encode(format!("\0user\0{secret}"))
+            ),
+            format!("bad line: {}", STANDARD_NO_PAD.encode(secret)),
+        ] {
+            assert!(is_in(&said, secret), "{said}");
+        }
+        for said in ["", "535 5.7.8 the password is wrong", "correct your horse"] {
+            assert!(!is_in(said, secret), "{said}");
+        }
+        assert!(is_in("no user with abc", "abc"));
+        assert!(!is_in("anything", ""));
+    }
 
     #[test]
     fn a_setting_that_is_empty_is_one_that_is_not_there() {

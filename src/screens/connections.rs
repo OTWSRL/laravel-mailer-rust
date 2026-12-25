@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use laravel::mail::{self, Message};
 use laravel::prelude::*;
@@ -24,9 +25,9 @@ const TO: &str = "to";
 const TEST: &str = "test";
 const DELETE: &str = "delete";
 
-/// The most a connection's settings weigh, and its secrets: what MySQL's `TEXT` holds, with room
-/// for what encrypting adds.
-const LARGEST: usize = 40_000;
+/// The most a connection's settings weigh as they are written, and its secrets once they are encrypted,
+/// in bytes: a little less than MySQL's `TEXT` holds.
+const LARGEST: usize = 60_000;
 
 pub(super) struct Connections<U> {
     user: PhantomData<fn() -> U>,
@@ -509,7 +510,7 @@ fn values_of(connection: &Connection, mailer: &Mailer) -> Values {
 /// What the form brought for `service`, once the service itself finds nothing wrong with it. With
 /// nothing held: a service may take its time.
 async fn judged(
-    service: &Offered,
+    service: &Arc<Offered>,
     values: &Values,
     held: Option<&Connection>,
 ) -> laravel::Result<Result<Stored, Invalid>> {
@@ -521,15 +522,18 @@ async fn judged(
     if let Err(problem) = service.check(&whole).await {
         return Ok(Err(on_the_form(service, &problem)));
     }
-    let weight = |values: &Values| values.iter().map(|(key, value)| key.len() + value.len()).sum::<usize>();
-    if weight(&settings) > LARGEST || weight(&secrets) > LARGEST {
+    let stored = Stored {
+        secrets: secret::seal(&service.id, &store::bound(service, &settings), &secrets)?,
+        settings,
+    };
+    // Weighed as it is written: a quote takes two letters there, and what is encrypted a third more.
+    let settings = serde_json::to_string(&stored.settings)?.len();
+    let secrets = stored.secrets.as_ref().map_or(0, String::len);
+    if settings > LARGEST || secrets > LARGEST {
         return Ok(Err(Invalid::form("That is too much text for one connection.")));
     }
 
-    Ok(Ok(Stored {
-        secrets: secret::seal(&service.id, &store::bound(service, &settings), &secrets)?,
-        settings,
-    }))
+    Ok(Ok(stored))
 }
 
 fn on_the_form(service: &Offered, problem: &Problem) -> Invalid {

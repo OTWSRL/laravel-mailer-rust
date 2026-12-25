@@ -22,6 +22,7 @@ mod check;
 mod config;
 mod console;
 mod engine;
+mod gate;
 pub mod host;
 pub mod http;
 mod letter;
@@ -38,6 +39,7 @@ mod store;
 mod sweep;
 mod token;
 mod when;
+mod work;
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -109,6 +111,12 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
                 "Email: this application writes its own mail configuration, so the connections set up in the admin \
                  aren't used. Call `otwdesign_mailer::take_over(config)` in `with_config`, or set \
                  MAILER_TAKE_OVER=false if that is meant"
+            );
+        } else if config::is_passed_by(app.config()) {
+            tracing::warn!(
+                "Email: this application sets its own mailer up after this package took its place. An email that was \
+                 queued before the package was added goes past the connections, and past \"Do not send any email\". Call \
+                 `otwdesign_mailer::take_over(config)` in `with_config`, after the mailer"
             );
         }
 

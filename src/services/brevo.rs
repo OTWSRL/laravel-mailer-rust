@@ -39,6 +39,7 @@ impl Service for Brevo {
             .accept_json()
             .header("api-key", settings.get("key"))
             .json(body(letter).await?);
+        letter.handing_over();
         let answer = http::ask(LABEL, request)
             .await?
             .accepted(|said| text_of(said, "message"))?;

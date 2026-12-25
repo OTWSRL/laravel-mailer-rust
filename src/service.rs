@@ -3,24 +3,33 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::FutureExt;
 use laravel::container::Registrar;
 use laravel::mail::SentMessage;
 use otwdesign_admin::Field;
 
+use crate::gate::Gates;
 use crate::letter::Letter;
+use crate::secret;
 use crate::sweep::Turns;
+use crate::work::Lane;
 
 /// The longest text of a failure that is kept or shown, in characters.
 const LONGEST: usize = 250;
 
 /// The shortest subject that is taken out of a failure's reason, in characters: a code has four.
 const SHORTEST_SUBJECT: usize = 4;
+
+/// How many mails a service is given at once unless it says otherwise.
+const AT_ONCE: usize = 10;
+
+/// How many mails at once read the settings, or write their entry. Each takes a thousandth of a second
+/// or a few, so nobody waits for a place but behind a table that is held. The framework gives a copy
+/// of the application ten connections to the database.
+const LANE: usize = 3;
 
 /// How long a service has to judge what was typed. Somebody waits for the form.
 const JUDGING: Duration = Duration::from_secs(5);
@@ -97,13 +106,26 @@ pub trait Service: Send + Sync + 'static {
         async { Ok(Ok(())) }
     }
 
+    /// How many mails the service takes at once from one sender, for each copy of the application.
+    ///
+    /// More of them wait for a moment, and a mail that waited too long is a failure like another.
+    /// One of the places is kept for private mails, such as sign-in codes, so that no number of others
+    /// keeps them from going out.
+    fn at_once(&self, settings: &Settings) -> usize {
+        let _ = settings;
+
+        AT_ONCE
+    }
+
     /// Sends one mail.
     ///
     /// It has a few seconds, more for a mail with large files, and is dropped after that: the
-    /// backup connection has to have its turn while somebody still waits. Nothing is held while
-    /// it works, and one that panics is a failure like another.
+    /// backup connection has to have its turn while somebody still waits. Say
+    /// [`Letter::handing_over`] right before the mail itself leaves: an answer to a mail that is out
+    /// of the house is waited for longer. Nothing is held while it works, and one that panics is a
+    /// failure like another. Wait, never block the thread: it is everybody's.
     ///
-    /// Say how a failure ended with [`Failure::refused`], [`Failure::not_now`] or
+    /// Say how a failure ended with [`Failure::refused`], [`Failure::not_now`], [`Failure::busy`] or
     /// [`Failure::not_known`]. Don't write the mail or the settings into a log.
     fn send(
         &self,
@@ -165,6 +187,7 @@ pub enum End {
 #[derive(Clone)]
 pub struct Failure {
     end: End,
+    is_busy: bool,
     why: String,
     said: Option<String>,
 }
@@ -185,6 +208,17 @@ impl Failure {
     #[must_use]
     pub fn not_now(why: impl AsRef<str>) -> Self {
         Self::new(End::NotNow, why.as_ref())
+    }
+
+    /// The service takes no more mails at this moment, and will in the next: it has too many calls, or
+    /// was asked too often. It is [`not_now`](Self::not_now), and a private mail, which somebody waits
+    /// for, is tried again while there is time. `why` as for [`refused`](Self::refused).
+    #[must_use]
+    pub fn busy(why: impl AsRef<str>) -> Self {
+        Self {
+            is_busy: true,
+            ..Self::not_now(why)
+        }
     }
 
     /// The mail was handed over and no answer came, so it may have gone. `why` as for
@@ -218,15 +252,37 @@ impl Failure {
     fn new(end: End, why: &str) -> Self {
         Self {
             end,
+            is_busy: false,
             why: cleaned(why),
             said: None,
         }
+    }
+
+    /// The same without the words that repeat one of `secrets`: whoever reads them may not be who typed
+    /// it.
+    pub(crate) fn without_secrets<'a>(mut self, secrets: impl Iterator<Item = &'a str>) -> Self {
+        for secret in secrets {
+            if self.said.as_ref().is_some_and(|said| secret::is_in(said, secret)) {
+                self.said = Some("words that repeat the password or key, so they aren't shown.".to_owned());
+            }
+            // A shorter one may well stand in a sentence that has nothing to do with it.
+            if secret.len() >= secret::PART && secret::is_in(&self.why, secret) {
+                self.why = "It gave a reason that repeats the password or key, so it isn't shown.".to_owned();
+            }
+        }
+
+        self
     }
 
     /// How it ended.
     #[must_use]
     pub const fn end(&self) -> End {
         self.end
+    }
+
+    /// Whether the service only had too much to do at that moment.
+    pub(crate) const fn is_busy(&self) -> bool {
+        self.is_busy
     }
 
     /// Why, in the words of whoever wrote the service.
@@ -316,6 +372,14 @@ impl Problem {
         }
     }
 
+    /// The same with no more words than a person reads: a service may have put a whole answer in.
+    fn in_short(self) -> Self {
+        Self {
+            field: self.field.map(|key| key.chars().take(LONGEST).collect()),
+            why: cleaned(&self.why),
+        }
+    }
+
     /// The key of the field it is about.
     pub(crate) fn key(&self) -> Option<&str> {
         self.field.as_deref()
@@ -331,12 +395,17 @@ type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// What of a [`Service`] runs while the application does.
 trait Works: Send + Sync {
     fn check<'a>(&'a self, settings: &'a Settings) -> Pending<'a, laravel::Result<Result<(), Problem>>>;
+    fn at_once(&self, settings: &Settings) -> usize;
     fn send<'a>(&'a self, settings: &'a Settings, letter: &'a Letter<'a>) -> Pending<'a, Result<SentMessage, Failure>>;
 }
 
 impl<S: Service> Works for S {
     fn check<'a>(&'a self, settings: &'a Settings) -> Pending<'a, laravel::Result<Result<(), Problem>>> {
         Box::pin(Service::check(self, settings))
+    }
+
+    fn at_once(&self, settings: &Settings) -> usize {
+        Service::at_once(self, settings)
     }
 
     fn send<'a>(&'a self, settings: &'a Settings, letter: &'a Letter<'a>) -> Pending<'a, Result<SentMessage, Failure>> {
@@ -366,18 +435,25 @@ impl Offered {
         }
     }
 
-    /// What the service says of `settings`. It is another's code: it may fail, take for ever or
-    /// panic, and none of them says that the settings are right.
-    pub(crate) async fn check(&self, settings: &Settings) -> Result<(), Problem> {
-        let judging = AssertUnwindSafe(async { self.works.check(settings).await }).catch_unwind();
+    /// What the service says of `settings`. It is another's code: it may fail, take for ever, block its
+    /// thread or panic, and none of them says that the settings are right.
+    pub(crate) async fn check(self: &Arc<Self>, settings: &Settings) -> Result<(), Problem> {
+        let (service, typed) = (Arc::clone(self), settings.clone());
+        // On a thread of its own: one that blocks it keeps nobody else waiting, and is not waited for.
+        let judging = laravel::task::spawn_blocking(move || {
+            let judging = async { tokio::time::timeout(JUDGING, service.works.check(&typed)).await };
+
+            tokio::runtime::Handle::current().block_on(judging)
+        });
+        let late = || format!("it took more than {} seconds", JUDGING.as_secs());
         let why = match tokio::time::timeout(JUDGING, judging).await {
-            Ok(Ok(Ok(judged))) => return judged,
-            Ok(Ok(Err(error))) => {
+            Ok(Ok(Ok(Ok(judged)))) => return judged.map_err(Problem::in_short),
+            Ok(Ok(Ok(Err(error)))) => {
                 // It may quote what it was handed, so only its kind is said.
                 format!("it failed with the status {}", error.status().as_u16())
             }
             Ok(Err(_)) => "it panicked".to_owned(),
-            Err(_) => format!("it took more than {} seconds", JUDGING.as_secs()),
+            Ok(Ok(Err(_))) | Err(_) => late(),
         };
         tracing::error!(
             service = self.id,
@@ -388,6 +464,11 @@ impl Offered {
             "What you typed for {} couldn't be checked now, so nothing was saved. Try again in a moment.",
             self.label
         )))
+    }
+
+    /// How many mails it takes at once.
+    pub(crate) fn at_once(&self, settings: &Settings) -> usize {
+        self.works.at_once(settings)
     }
 
     pub(crate) async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
@@ -416,6 +497,26 @@ pub(crate) fn is_secret(field: &Field) -> bool {
 pub struct Mailer {
     services: Vec<Arc<Offered>>,
     turns: Turns,
+    gates: Gates,
+    lanes: Lanes,
+}
+
+/// The places for what is asked of the database on a mail's way, so that a table that is held keeps
+/// no more than these connections from the rest of the application.
+pub(crate) struct Lanes {
+    /// How mail goes.
+    pub(crate) settings: Lane,
+    /// The entries of the log.
+    pub(crate) entries: Lane,
+}
+
+impl Default for Lanes {
+    fn default() -> Self {
+        Self {
+            settings: Lane::new(LANE),
+            entries: Lane::new(LANE),
+        }
+    }
 }
 
 impl fmt::Debug for Mailer {
@@ -437,6 +538,15 @@ impl Mailer {
     /// Whose turn it is to clean the log up.
     pub(crate) const fn turns(&self) -> &Turns {
         &self.turns
+    }
+
+    /// The places of each connection.
+    pub(crate) const fn gates(&self) -> &Gates {
+        &self.gates
+    }
+
+    pub(crate) const fn lanes(&self) -> &Lanes {
+        &self.lanes
     }
 
     /// The services, in the order they were added.

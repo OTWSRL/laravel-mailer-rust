@@ -1,0 +1,360 @@
+//! What happens to a mail beside others, inside a transaction, when whoever sent it leaves, when its
+//! service is slow, and when it was queued before this package was there.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::*;
+use futures_util::future::join_all;
+use laravel::db::{self, values};
+use laravel::mail;
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use otwdesign_admin::mail::Private;
+use tokio::sync::oneshot;
+use tokio::time::{sleep, timeout};
+
+/// Something that takes `long` happens the next time a pigeon is out.
+fn meanwhile(world: &World, long: Duration) {
+    world.state().meanwhile = Some(Box::new(move || {
+        Box::pin(async move {
+            sleep(long).await;
+            Ok(())
+        })
+    }));
+}
+
+async fn code() -> laravel::Result<mail::SentMessage> {
+    mail::to("ada@example.test").send(note("Your code").with(Private)).await
+}
+
+/// The framework ends a request at its next wait once the browser has gone.
+#[laravel::test]
+async fn whoever_leaves_while_a_mail_is_out_takes_neither_its_entry_nor_its_backup_away() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Main").await?), Some(loft("Backup").await?)).await?;
+        for (nth, (mood, by)) in [(Mood::Well, "Main"), (Mood::Later, "Backup")].into_iter().enumerate() {
+            world.loft("Main", mood);
+            meanwhile(&world, Duration::from_millis(200));
+            let left = timeout(Duration::from_millis(100), send("Left")).await;
+            assert!(left.is_err(), "{mood:?}: it is still out");
+            until(async || rows("mailer_log").await.is_ok_and(|entries| entries == nth as u64 + 1)).await;
+            assert_eq!(world.brought_by(), [by], "{mood:?}");
+            assert_eq!(entries().await?[nth].status, "sent", "{mood:?}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever can make the site send mail, by its contact form, say, sends a lot of it.
+#[laravel::test]
+async fn a_flood_of_mails_leaves_room_for_a_code() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        world.loft("Coop", Mood::Crowded);
+        world.state().room = Some(3);
+        let flood = join_all((0..24).map(|_| send("Contact")));
+        let private = async {
+            sleep(Duration::from_millis(300)).await;
+            let began = Instant::now();
+            (code().await, began.elapsed())
+        };
+        let (sent, (code, took)) = tokio::join!(flood, private);
+        code?;
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(world.state().out.1 <= 3, "it is given no more than it takes at once");
+        // Twelve seconds of two at a time are enough for the first of them, and nobody is let down who
+        // could have been served: at one a second there is room for six seconds' worth.
+        let went = sent.iter().filter(|one| one.is_ok()).count();
+        assert!((10..=16).contains(&went), "{went} went");
+        let why = sent
+            .into_iter()
+            .find_map(Result::err)
+            .expect("some waited in vain")
+            .to_string();
+        assert!(why.contains("waited in vain"), "{why}");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_service_that_has_the_mail_and_dawdles_is_waited_for_unless_somebody_waits_for_a_code() -> laravel::Result<()>
+{
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Main").await?), Some(loft("Backup").await?)).await?;
+        world.loft("Main", Mood::Dawdles);
+        let began = Instant::now();
+        let (ordinary, private) = tokio::join!(send("Order"), async { code().await.map(|_| began.elapsed()) });
+        ordinary?;
+        assert!(private? < Duration::from_secs(8), "the backup sent the code");
+        let mut arrived: Vec<_> = world.arrived().into_iter().map(|one| (one.subject, one.by)).collect();
+        arrived.sort();
+        let went = |subject: &str, by: &str| (subject.to_owned(), by.to_owned());
+        assert_eq!(arrived, [went("Order", "Main"), went("Your code", "Backup")]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// With each try it may go once more, by the main connection and by the backup.
+#[laravel::test]
+async fn a_queued_mail_that_may_have_gone_is_tried_once_more_and_not_again() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        world.loft("Coop", Mood::Unsure);
+        mail::to("ada@example.test").queue(note("Unsure")).await?;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    for (tries, waiting) in [(1, 1), (2, 0), (2, 0)] {
+        app.command("queue:work --stop-when-empty").await;
+        app.scope(async || {
+            assert_eq!(rows("jobs").await?, waiting, "after {tries}");
+            let entry = entries().await?.pop().expect("an entry");
+            assert_eq!((entry.status.as_str(), entry.tries), ("unsure", tries));
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        app.travel(120.seconds());
+    }
+    assert_eq!(world.asked(), 2);
+
+    Ok(())
+}
+
+/// An application may have put its own mailer in the place of one of the framework's: the driver's name
+/// says nothing of what it does.
+#[laravel::test]
+async fn what_an_application_put_in_the_place_of_a_driver_goes_on_sending() -> laravel::Result<()> {
+    for driver in ["log", "resend", "failover", "array"] {
+        let world = World::default();
+        let app = in_the_place_of(driver, with(&world), &world)
+            .with_env("MAIL_MAILER", driver)
+            .with_env("RESEND_API_KEY", "none")
+            .with_config(move |config, _| {
+                config
+                    .mail
+                    .mailers
+                    .entry(driver.to_owned())
+                    .or_insert_with(|| laravel::config::mail::MailerConfig::custom(driver).into());
+            })
+            .create();
+        app.scope(async || {
+            send("Hello").await?;
+            assert_eq!(world.brought_by(), ["own"], "{driver}");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// A job names the mailer it was queued with, which before this package was there was the
+/// application's own.
+#[laravel::test]
+async fn what_was_queued_before_goes_the_way_mail_goes_now() -> laravel::Result<()> {
+    keep_the_log();
+    let world = World::default();
+    let passed_by = || logged("goes past the connections").len();
+    // The tests' host sets its mailer up after the package's provider.
+    with(&world).create().scope(async || ()).await;
+    assert!(passed_by() > 0, "whoever runs the site is told");
+    let app = with(&world)
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_config(|config, _| otwdesign_mailer::take_over(config))
+        .create();
+    let queued = async |subject: &str| {
+        mail::mailer("own")
+            .to("ada@example.test")
+            .queue(note(subject))
+            .await
+            .map(drop)
+    };
+    app.scope(async || {
+        settings(values! { stopped: true }).await?;
+        queued("While nothing goes").await
+    })
+    .await?;
+    app.command("queue:work --stop-when-empty").await;
+    app.scope(async || {
+        assert_eq!(world.asked(), 0);
+        assert_eq!(
+            (rows("jobs").await?, entries().await?[0].status.as_str()),
+            (0, "stopped")
+        );
+        settings(values! { stopped: false }).await?;
+        choose(Some(loft("Coop").await?), None).await?;
+        queued("Through a connection").await
+    })
+    .await?;
+    app.command("queue:work --stop-when-empty").await;
+    app.scope(async || {
+        assert_eq!(world.brought_by(), ["Coop"]);
+        choose(None, None).await?;
+        queued("The old way").await
+    })
+    .await?;
+    app.command("queue:work --stop-when-empty").await;
+    assert_eq!(world.brought_by(), ["own"]);
+
+    Ok(())
+}
+
+// ── On a database that others use at the same time ──────────────────────────────────────────────
+
+/// Mails in a transaction that lasts leave the rest of the application its database, and each has its
+/// entry in the end, whether or not the transaction's work is kept.
+#[laravel::test]
+async fn a_long_transaction_full_of_mails_holds_up_nobody() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "transaction", |builder| builder).await;
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        for is_kept in [true, false] {
+            let (begun, has_begun) = oneshot::channel();
+            let work = db::transaction(async move |_| {
+                db::table("mailer_presses")
+                    .insert(values! { user_id: 1, what: "x", created_at: laravel::now().timestamp() })
+                    .await?;
+                for _ in 0..30 {
+                    send("Import").await?;
+                }
+                let _ = begun.send(());
+                sleep(Duration::from_secs(1)).await;
+                if is_kept {
+                    Ok(())
+                } else {
+                    Err(laravel::Error::msg("undone"))
+                }
+            });
+            let other = async {
+                has_begun.await.expect("the transaction begins");
+                let began = Instant::now();
+                laravel::task::spawn(async { rows("accounts").await }).await??;
+                Ok::<_, laravel::Error>(began.elapsed())
+            };
+            let (work, other) = tokio::join!(work, other);
+            assert_eq!(work.is_ok(), is_kept);
+            assert!(other? < Duration::from_millis(500), "somebody else's page waits");
+            assert_eq!(world.arrived().len(), 30);
+            let all = if is_kept { 30 } else { 60 };
+            until(async || rows("mailer_log").await.is_ok_and(|entries| entries == all)).await;
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A transaction may see the database as it was when it began. How mail goes is read as it is now.
+#[laravel::test]
+async fn a_change_of_the_settings_counts_inside_a_transaction_that_began_before() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        // Nobody can change anything there while a transaction writes.
+        return Ok(());
+    }
+    let world = World::default();
+    let app = apart(&world, "snapshot", |builder| builder).await;
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        db::transaction(async |_| {
+            db::table("mailer_settings").count().await?;
+            changed_meanwhile(async || settings(values! { stopped: true }).await).await?;
+            send("Stopped").await?;
+            assert_eq!(world.asked(), 0);
+            changed_meanwhile(async || {
+                settings(values! { stopped: false }).await?;
+                choose(Some(loft("Other").await?), None).await
+            })
+            .await?;
+            send("Through the other").await?;
+            assert_eq!(world.brought_by(), ["Other"]);
+            Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+/// Runs `change` as another request would, outside the caller's transaction.
+async fn changed_meanwhile<F: Future<Output = laravel::Result<()>> + Send + 'static>(
+    change: impl FnOnce() -> F + Send + 'static,
+) -> laravel::Result<()> {
+    let (tell, told) = oneshot::channel();
+    laravel::task::background(async move {
+        let _ = tell.send(change().await);
+        Ok(())
+    })?;
+
+    told.await.expect("it ends")
+}
+
+/// A migration, say, holds the settings' table.
+#[laravel::test]
+async fn settings_that_are_locked_are_waited_for_three_seconds_and_hold_no_connections() -> laravel::Result<()> {
+    let lock = match database().0.as_str() {
+        "postgres" => "lock table mailer_settings in access exclusive mode",
+        "mysql" | "mariadb" => "lock tables mailer_settings write",
+        _ => return Ok(()),
+    };
+    let world = World::default();
+    let app = apart(&world, "locked", |builder| builder).await;
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        let (locked, is_locked) = oneshot::channel();
+        let (free, is_free) = oneshot::channel::<()>();
+        laravel::task::background(async move {
+            db::transaction(async move |tx| {
+                tx.query(lock).unprepared().await?;
+                let _ = locked.send(());
+                let _ = is_free.await;
+                if lock.starts_with("lock tables") {
+                    tx.query("unlock tables").unprepared().await?;
+                }
+                Ok(())
+            })
+            .await
+        })?;
+        is_locked.await.expect("it is locked");
+        let began = Instant::now();
+        let codes = join_all((0..30).map(|_| laravel::task::spawn(code())));
+        let page = async {
+            sleep(Duration::from_millis(500)).await;
+            let began = Instant::now();
+            rows("accounts").await.map(|_| began.elapsed())
+        };
+        let (codes, page) = tokio::join!(codes, page);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert!(page? < Duration::from_millis(500), "somebody else's page waits");
+        for one in codes {
+            let why = format!("{:#}", one?.unwrap_err());
+            assert!(why.contains("the mail settings can't be read"), "{why}");
+        }
+        drop(free);
+        assert_eq!(world.asked(), 0);
+        sleep(Duration::from_millis(500)).await;
+        code().await?;
+        assert_eq!(world.brought_by(), ["Coop"]);
+
+        Ok(())
+    })
+    .await
+}

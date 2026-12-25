@@ -44,6 +44,7 @@ pub(crate) async fn send(endpoint: &str, key: &str, letter: &Letter<'_>) -> Resu
         // The same mail tried again within a day is sent once.
         .header("Idempotency-Key", letter.id())
         .json(body(letter).await?);
+    letter.handing_over();
     let answer = http::ask(LABEL, request)
         .await?
         .accepted(|said| text_of(said, "message"))?;
@@ -83,20 +84,25 @@ async fn body(letter: &Letter<'_>) -> Result<Value, Failure> {
             .map(|(name, value)| json!({ "name": name, "value": value }));
         body.insert("tags".to_owned(), tags.collect());
     }
-    let files = letter.files().await?;
-    if !files.is_empty() {
-        let files = files.iter().map(|file| {
+    if !letter.attachments().is_empty() {
+        let mut files = Vec::with_capacity(letter.attachments().len());
+        for attachment in letter.attachments() {
             let mut entry = json!({
-                "filename": file.name(),
-                "content_type": file.mime_type(),
-                "content": STANDARD.encode(file.data()),
+                "filename": attachment.file_name(),
+                "content_type": attachment.mime_type(),
             });
-            if let Some(id) = file.content_id() {
+            match attachment.url() {
+                // Resend fetches it, as it does for the framework's own mailer: this server asks no
+                // address that somebody else may have named.
+                Some(url) => entry["path"] = url.into(),
+                None => entry["content"] = STANDARD.encode(letter.read(attachment).await?).into(),
+            }
+            if let Some(id) = attachment.content_id() {
                 entry["content_id"] = id.into();
             }
-            entry
-        });
-        body.insert("attachments".to_owned(), files.collect());
+            files.push(entry);
+        }
+        body.insert("attachments".to_owned(), files.into());
     }
     if let Some(template) = letter.option::<Template>()? {
         if letter.html().is_some() || letter.text().is_some() {

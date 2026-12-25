@@ -4,13 +4,14 @@
 
 mod common;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::post_office::{Encryption, PostOffice};
 use common::*;
 use laravel::db::values;
 use laravel::mail::{self, Attachment, Message};
 use serde_json::json;
+use tokio::time::sleep;
 
 const USER: (&str, &str) = ("ada", "pass\u{e9} w0rd");
 
@@ -192,11 +193,42 @@ async fn each_answer_of_a_server_means_what_it_means() -> laravel::Result<()> {
         choose(Some(id), None).await?;
         // Whether the queue tries again is what the difference is for.
         for (step, answer, words, is_final) in [
-            ("GREETING", "554 go away", "refused the mail (SMTP 554)", true),
+            (
+                "GREETING",
+                "554 go away",
+                "takes no mail from this site (SMTP 554)",
+                false,
+            ),
+            ("GREETING", "421 full", "has too many calls", false),
             ("GREETING", "", "broke the connection off", false),
-            ("MAIL", "550 not from you", "refused the mail (SMTP 550)", true),
+            (
+                "MAIL",
+                "550 not from you",
+                "takes no mail from this site (SMTP 550)",
+                false,
+            ),
             ("MAIL", "530 sign in first", "asks for a user name", false),
-            ("RCPT", "550 nobody", "refused the mail (SMTP 550)", true),
+            // For good is only what is said of the address itself.
+            (
+                "RCPT",
+                "550 5.1.1 nobody",
+                "doesn't take this address (SMTP 550, 5.1.1)",
+                true,
+            ),
+            (
+                "RCPT",
+                "550 5.7.1 blocked",
+                "doesn't take this address (SMTP 550)",
+                false,
+            ),
+            ("RCPT", "550 5.4.5 quota", "doesn't take this address (SMTP 550)", false),
+            (
+                "RCPT",
+                "553 5.1.8 not you",
+                "doesn't take this address (SMTP 553)",
+                false,
+            ),
+            ("RCPT", "550 nobody", "doesn't take this address (SMTP 550)", false),
             (
                 "RCPT",
                 "451 come back",
@@ -206,15 +238,29 @@ async fn each_answer_of_a_server_means_what_it_means() -> laravel::Result<()> {
             ("DATA", "452 full", "can't take the mail right now (SMTP 452)", false),
             ("DATA", "", "broke the connection off", false),
             ("TEXT", "554 looks bad", "refused the mail (SMTP 554)", true),
-            ("TEXT", "421 closing", "can't take the mail right now (SMTP 421)", false),
+            ("TEXT", "552 5.3.4 too large", "refused the mail (SMTP 552)", true),
+            (
+                "TEXT",
+                "550 5.4.5 quota",
+                "takes no mail from this site (SMTP 550)",
+                false,
+            ),
+            (
+                "TEXT",
+                "550 5.7.1 blocked",
+                "takes no mail from this site (SMTP 550)",
+                false,
+            ),
+            ("TEXT", "421 closing", "has too many calls", false),
             ("TEXT", "", "may have gone", false),
+            ("TEXT", "354 what else", "may have gone", false),
         ] {
             office.state().answers = [(step, answer)].into();
             let error = send("Hello").await.unwrap_err();
             let said = format!("{error:#} {error:?}");
             assert!(said.contains(words), "{step} {answer}: {said}");
             // The server's own words are not ours to repeat.
-            for theirs in ["go away", "nobody", "looks bad", "come back"] {
+            for theirs in ["go away", "nobody", "looks bad", "come back", "quota", "blocked"] {
                 assert!(!said.contains(theirs), "{step} {answer}: {said}");
             }
             let refused = laravel_queue::queue::delivery::refused(&error);
@@ -233,6 +279,235 @@ async fn each_answer_of_a_server_means_what_it_means() -> laravel::Result<()> {
         let why = send("Hello").await.unwrap_err().to_string();
         assert!(why.contains("didn't answer in 12 seconds"), "{why}");
         assert!(began.elapsed().as_secs() < 14);
+
+        Ok(())
+    })
+    .await
+}
+
+/// What a stranger wrote into a mail would be read as commands, on the connection the site signed in to.
+#[laravel::test]
+async fn a_server_that_answers_out_of_turn_is_told_nothing_of_the_mail() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        for (step, answer) in [
+            ("DATA", "250 ok"),
+            ("DATA", "250-2.0.0\r\n250 ok"),
+            ("DATA", "334 go on"),
+            ("MAIL", "354 go on"),
+            ("MAIL", "221 bye"),
+            ("RCPT", "354 go on"),
+            ("RCPT", "220 hello"),
+        ] {
+            office.state().told.clear();
+            office.state().answers = [(step, answer)].into();
+            let sent = mail::to("ada@example.test")
+                .send(
+                    Message::new()
+                        .subject("Hello")
+                        .text("x\nMAIL FROM:<boss@example.test>\nRCPT TO:<eve@example.test>\nDATA\nPay eve."),
+                )
+                .await;
+            let why = sent.unwrap_err().to_string();
+            assert!(why.contains("answered out of turn"), "{step} {answer}: {why}");
+            sleep(Duration::from_millis(50)).await;
+            let told = office.state().told.join("\n");
+            assert!(
+                !told.contains("Subject") && !told.contains("eve") && !told.contains("boss"),
+                "{step} {answer}: {told}"
+            );
+        }
+        assert!(office.taken().is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever writes a wrong address into an order form keeps the shop's own copy from nobody.
+#[laravel::test]
+async fn an_address_nobody_has_is_left_out_and_the_others_get_the_mail() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        office.state().nobody = vec!["wrong@example.test"];
+        let order = || {
+            mail::to("wrong@example.test")
+                .cc("ada@example.test")
+                .bcc("shop@example.test")
+                .send(note("Order"))
+        };
+        order().await?;
+        assert_eq!(office.taken()[0].to, ["ada@example.test", "shop@example.test"]);
+        let entry = entries().await?.pop().expect("an entry");
+        let problem = entry.problem.unwrap_or_default();
+        assert_eq!(entry.status, "sent");
+        assert!(
+            problem.contains("Office: Not to wrong@example.test: The mail server doesn't take this address")
+                && !problem.contains("nobody is there"),
+            "{problem}"
+        );
+
+        // To nobody else: for good, and no mail goes out.
+        let error = mail::to("wrong@example.test").send(note("Order")).await.unwrap_err();
+        assert!(laravel_queue::queue::delivery::refused(&error));
+        assert!(!office.state().told.iter().any(|line| line == "DATA") || office.taken().is_empty());
+
+        // A server that takes two at a time is given the mail as often as it takes.
+        office.state().most = Some(2);
+        let others: Vec<String> = (0..5).map(|nth| format!("{nth}@example.test")).collect();
+        mail::to(others.clone())
+            .cc("wrong@example.test")
+            .send(note("To many"))
+            .await?;
+        let taken: Vec<Vec<String>> = office.taken().into_iter().map(|one| one.to).collect();
+        assert_eq!(taken.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 1]);
+        assert_eq!(taken.concat(), others);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A mail server takes a few calls at once and turns the others away. A contact form, say, could take
+/// them all.
+#[laravel::test]
+async fn a_flood_of_mails_never_takes_a_servers_every_call() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({ "at_once": "" }), "").await?), None).await?;
+        {
+            let mut state = office.state();
+            (state.room, state.pace) = (Some(3), Duration::from_millis(700));
+        }
+        let flood = futures_util::future::join_all((0..12).map(|_| send("Contact")));
+        let code = async {
+            sleep(Duration::from_millis(200)).await;
+            let began = Instant::now();
+            let code = note("Your code").with(otwdesign_admin::mail::Private);
+            mail::to("ada@example.test").send(code).await.map(|_| began.elapsed())
+        };
+        let (sent, code) = tokio::join!(flood, code);
+        assert!(code? < Duration::from_secs(2));
+        assert!(sent.iter().all(Result::is_ok), "each has its turn");
+        assert!(office.state().here.1 <= 3);
+
+        // Another of the server's customers has its calls: a code is tried again, an ordinary mail isn't.
+        office.state().room = Some(0);
+        let theirs = async {
+            sleep(Duration::from_millis(1_200)).await;
+            office.state().room = Some(3);
+        };
+        let private = mail::to("ada@example.test").send(note("Your code").with(otwdesign_admin::mail::Private));
+        let (ordinary, private, ()) = tokio::join!(send("Contact"), private, theirs);
+        assert!(ordinary.unwrap_err().to_string().contains("too many calls"));
+        private?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_mails_id_is_of_the_domain_it_is_from() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        for (from, domain) in [("", "example.test"), ("post@shop.example", "shop.example")] {
+            settings(values! { from_address: from }).await?;
+            send("Hello").await?;
+            let head = office.taken()[0].head();
+            let ids: Vec<&str> = head
+                .lines()
+                .filter(|line| line.to_lowercase().starts_with("message-id:"))
+                .collect();
+            assert_eq!(ids.len(), 1, "{head}");
+            assert!(ids[0].ends_with(&format!("@{domain}>")), "{head}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A stranger may have named the address, in a form say. The framework's own reading of it follows it
+/// anywhere.
+#[laravel::test]
+async fn a_file_named_by_an_address_is_fetched_from_the_public_internet_only() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = inside.local_addr().unwrap().port();
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        let export = |url: String| {
+            mail::to("ada@example.test").send(
+                Message::new()
+                    .subject("Your export")
+                    .text("x")
+                    .html("<img src=\"cid:logo\">")
+                    .embed("logo", Attachment::from_bytes("a picture", "logo.png"))
+                    .attach(Attachment::from_url(url)),
+            )
+        };
+        for host in ["localhost", "127.0.0.1", "[::1]", "2130706433", "169.254.169.254"] {
+            let called = async { inside.accept().await.map(|_| ()) };
+            tokio::select! {
+                sent = export(format!("https://{host}:{port}/file.txt")) => {
+                    let why = sent.unwrap_err().to_string();
+                    assert!(why.contains("leads nowhere this site may go"), "{host}: {why}");
+                }
+                _ = called => panic!("{host} was called"),
+            }
+        }
+        // Nor where a server outside sends it on to.
+        let http = laravel::http::client::fake()
+            .with(
+                "https://files.example.com/moved",
+                laravel::http::client::response()
+                    .status(302)
+                    .header("Location", &format!("https://localhost:{port}/file.txt")),
+            )
+            .with(
+                "https://files.example.com/once",
+                laravel::http::client::response()
+                    .status(302)
+                    .header("Location", "/file.txt"),
+            )
+            .with(
+                "https://files.example.com/file.txt",
+                laravel::http::client::response().body("what it holds"),
+            )
+            .prevent_stray_requests();
+        let why = export("https://files.example.com/moved".to_owned())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("leads nowhere this site may go"), "{why}");
+        http.assert_sent_count(1);
+        assert!(office.taken().is_empty());
+
+        export("https://files.example.com/once".to_owned()).await?;
+        let taken = office.taken();
+        let mime = &taken[0].mime;
+        assert!(
+            mime.contains("d2hhdCBpdCBob2xkcw==") && mime.contains("YSBwaWN0dXJl"),
+            "{mime}"
+        );
+        assert!(
+            mime.contains("multipart/related") && mime.contains("filename=\"once\""),
+            "{mime}"
+        );
 
         Ok(())
     })

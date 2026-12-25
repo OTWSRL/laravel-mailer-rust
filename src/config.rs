@@ -1,5 +1,6 @@
 //! What the environment says.
 
+use laravel::config::mail::MailerConfig as Definition;
 use laravel::config::{Config, Section};
 
 use crate::host::Inside;
@@ -35,10 +36,13 @@ pub struct MailerConfig {
     pub contents_mb: u32,
 }
 
-/// The mailer the application had before this package took its place: `None` when the
-/// application itself picked the connections, and nothing stands behind them.
+/// The mailer the application had before this package took its place, by the name the application gave
+/// it: `None` when the application itself picked the connections, and nothing stands behind them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Own(pub(crate) Option<String>);
+
+/// The name the application's own mailer goes by once the connections stand under the one it had.
+const BEHIND: &str = "connections.own";
 
 /// Puts the connections in front of the mailer the application has, and remembers that one.
 ///
@@ -51,22 +55,85 @@ pub(crate) struct Own(pub(crate) Option<String>);
 /// .with_config(|config, _env| otwdesign_mailer::take_over(config))
 /// ```
 ///
+/// An application that adds its own mailer in `with_config` does the same, after it. The connections
+/// then stand under that mailer's name too, and a mail that was queued with it before this package was
+/// there goes through them like any other.
+///
 /// With `MAILER_TAKE_OVER=false` it adds the mailer `connections` and leaves the default alone.
 pub fn take_over(config: &mut Config) {
-    config
+    config.mail.add_mailer(MAILER, Definition::custom(MAILER));
+    let is_theirs = config
         .mail
-        .add_mailer(MAILER, laravel::config::mail::MailerConfig::custom(MAILER));
-    if config.mail.default != MAILER && config.section::<MailerConfig>().take_over {
+        .mailers
+        .get(&config.mail.default)
+        .is_none_or(|mailer| !is_the_connections(mailer));
+    if is_theirs && config.section::<MailerConfig>().take_over {
         let own = std::mem::replace(&mut config.mail.default, MAILER.to_owned());
         config.set(Own(Some(own)));
     } else if config.get::<Own>().is_none() {
         config.set(Own::default());
     }
+
+    // A job in the queue names the mailer it was queued with, and one that was queued before names the
+    // application's own.
+    let Some(own) = config.get::<Own>().and_then(|own| own.0.clone()) else {
+        return;
+    };
+    if config.mail.default != MAILER {
+        return;
+    }
+    if let Some(mailer) = config
+        .mail
+        .mailers
+        .get(&own)
+        .filter(|mailer| !is_the_connections(mailer))
+        .cloned()
+    {
+        config.mail.add_mailer(BEHIND, mailer);
+        config.mail.add_mailer(own, Definition::custom(MAILER));
+    }
+}
+
+/// Whether `mailer` is the connections, under whatever name.
+fn is_the_connections(mailer: &Definition) -> bool {
+    mailer.driver().eq_ignore_ascii_case(MAILER)
 }
 
 /// The mailer that stands behind the connections.
-pub(crate) fn own() -> Option<String> {
-    laravel::config().section::<Own>().0.clone()
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Behind {
+    /// What the application calls it.
+    pub(crate) called: String,
+    /// The name it goes by here.
+    pub(crate) name: String,
+}
+
+pub(crate) fn own() -> Option<Behind> {
+    let config = laravel::config();
+    let called = config.section::<Own>().0.clone()?;
+
+    Some(behind(&config, called))
+}
+
+fn behind(config: &Config, called: String) -> Behind {
+    let is_moved =
+        config.mail.mailers.get(&called).is_some_and(is_the_connections) && config.mail.mailers.contains_key(BEHIND);
+
+    Behind {
+        name: if is_moved { BEHIND.to_owned() } else { called.clone() },
+        called,
+    }
+}
+
+/// Whether mails that were queued before this package was there go past the connections: the
+/// application's own mailer was set up after they took its place.
+pub(crate) fn is_passed_by(config: &Config) -> bool {
+    config.mail.default == MAILER
+        && config
+            .get::<Own>()
+            .and_then(|own| own.0.as_ref())
+            .and_then(|own| config.mail.mailers.get(own))
+            .is_some_and(|mailer| !is_the_connections(mailer))
 }
 
 /// The mail servers whoever runs the application named as their own. The list was read when the

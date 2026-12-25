@@ -48,6 +48,7 @@ impl Service for SendGrid {
             .post(format!("{host}/v3/mail/send"))
             .token(settings.get("key"))
             .json(body(letter).await?);
+        letter.handing_over();
         let answer = http::ask(LABEL, request).await?;
         // Its answer to a yes is empty, and the id stands beside it.
         let id = answer.header("x-message-id").map(ToOwned::to_owned);

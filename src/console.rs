@@ -49,8 +49,13 @@ impl Command for Status {
         if choices.main.is_none() {
             console.line(format!(
                 "The application's own mailer sends: {}",
-                config::own().unwrap_or_else(|| "it has none".to_owned())
+                config::own().map_or_else(|| "it has none".to_owned(), |own| own.called)
             ));
+        }
+        if choices.stopped && default == MAILER {
+            console
+                .line("Mail reaches nobody while that is on. Whoever needs a code to sign in is still asked for one.");
+            return Ok(0);
         }
         console.line(match mailer_reaches_people(&default).await {
             Reach::People => "Mail reaches people, as far as the settings tell.",
@@ -89,7 +94,8 @@ impl Command for Own {
         // What sends without the connections: the mailer behind them, or the default one where they
         // were never put in front of it.
         let default = laravel::config().mail.default.clone();
-        let Some(own) = config::own().or((default != MAILER).then_some(default)) else {
+        let own = config::own().map(|own| (own.called, own.name));
+        let Some((own, name)) = own.or((default != MAILER).then(|| (default.clone(), default))) else {
             console.warn(
                 "No connection is chosen any more, and the application names no mailer of its own: MAIL_MAILER is \
                  `connections`. Set MAIL_MAILER to a mailer that sends and start the application again.",
@@ -97,7 +103,7 @@ impl Command for Own {
             return Ok(1);
         };
         console.success(format!("Mail goes through the application's own mailer `{own}` again."));
-        match mailer_reaches_people(&own).await {
+        match mailer_reaches_people(&name).await {
             Reach::People => {}
             Reach::Nobody => console.warn(format!(
                 "`{own}` sends to nobody: it writes emails into the log or isn't set up. Set MAIL_MAILER to a mailer \

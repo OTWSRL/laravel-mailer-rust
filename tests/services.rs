@@ -40,6 +40,7 @@ async fn send_whole() -> laravel::Result<laravel::mail::SentMessage> {
 }
 
 async fn chosen(service: &str, settings: Value, secret: &str) -> laravel::Result<()> {
+    laravel::db::table("mailer_connections").delete().await?;
     let id = connection("Service", service, settings, json!({ secret: KEY })).await?;
 
     choose(Some(id), None).await
@@ -410,6 +411,136 @@ async fn a_services_no_is_told_by_its_number_and_its_words_stay_out() -> laravel
     .await
 }
 
+/// Postmark says every no with one status. Which it is says whether the queue's next try can help.
+#[laravel::test]
+async fn a_no_that_is_about_the_account_is_not_the_mails_end() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        for (service, secret, url, settings) in [
+            (
+                "postmark",
+                "token",
+                "https://api.postmarkapp.com/email",
+                json!({ "stream": "" }),
+            ),
+            ("brevo", "key", "https://api.brevo.com/v3/smtp/email", json!({})),
+        ] {
+            chosen(service, settings, secret).await?;
+            for (status, code, is_final) in [(422, 300, true), (422, 406, true), (422, 405, false), (402, 0, false)] {
+                if service == "brevo" && status == 422 {
+                    continue;
+                }
+                let _http = client::fake().with(
+                    url,
+                    response()
+                        .status(status)
+                        .json(json!({ "ErrorCode": code, "Message": "no credit", "message": "no credit" })),
+                );
+                let error = send("Hello").await.unwrap_err();
+                assert_eq!(
+                    laravel_queue::queue::delivery::refused(&error),
+                    is_final,
+                    "{service} {status} {code}: {error}"
+                );
+            }
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Resend fetches it by itself, as it does for the framework's own mailer. For the others it is
+/// fetched here, where a stranger's address leads to nothing inside.
+#[laravel::test]
+async fn a_file_named_by_an_address_is_resends_to_fetch_and_not_this_servers() -> laravel::Result<()> {
+    const FILE: &str = "https://files.example.com/file.txt";
+
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        let export = |url: &str| {
+            mail::to("ada@example.test").send(
+                Message::new()
+                    .subject("Your export")
+                    .text("x")
+                    .attach(Attachment::from_url(url).content_type("text/plain")),
+            )
+        };
+        chosen("resend", json!({}), "key").await?;
+        let http = client::fake()
+            .with(
+                "https://api.resend.com/emails",
+                response().json(json!({ "id": "re-1" })),
+            )
+            .with(
+                "https://api.brevo.com/v3/smtp/email",
+                response().json(json!({ "messageId": "b-1" })),
+            )
+            .with(FILE, response().body("what it holds"))
+            .prevent_stray_requests();
+        for url in [FILE, "https://localhost/file.txt"] {
+            export(url).await?;
+        }
+        let asked: Vec<Value> = http.sent().iter().map(|one| one.json().unwrap()).collect();
+        assert_eq!(asked.len(), 2, "this server fetched nothing");
+        assert_eq!(
+            asked[1]["attachments"],
+            json!([{ "filename": "file.txt", "content_type": "text/plain", "path": "https://localhost/file.txt" }])
+        );
+
+        chosen("brevo", json!({}), "key").await?;
+        assert!(export("https://localhost/file.txt").await.is_err());
+        http.assert_sent_count(2);
+        export(FILE).await?;
+        let asked: Value = http.sent()[3].json()?;
+        assert_eq!(asked["attachment"][0]["content"], STANDARD.encode("what it holds"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// For a package whose service asks an address that somebody typed.
+#[laravel::test]
+async fn an_address_that_somebody_named_leads_to_nothing_inside() -> laravel::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        for url in [
+            format!("http://localhost:{port}/"),
+            format!("http://127.0.0.1:{port}/"),
+            format!("http://127.1:{port}/"),
+            format!("http://[::ffff:127.0.0.1]:{port}/"),
+            "http://169.254.169.254/latest/".to_owned(),
+            "file:///etc/passwd".to_owned(),
+            "ftp://files.example.com/".to_owned(),
+            "not an address".to_owned(),
+        ] {
+            assert_eq!(http::client_to(&url).unwrap_err().end(), End::NotNow, "{url}");
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    let app = with(&World::default())
+        .with_env("MAILER_HOSTS_INSIDE", format!("localhost:{port}"))
+        .create();
+    app.scope(async || {
+        let url = format!("http://localhost:{port}/");
+        let client = http::client_to(&url)?;
+        let asked = async { client.get(&url).stream().await.map(|_| ()) };
+        tokio::select! {
+            asked = asked => panic!("it ended: {:?}", asked.is_ok()),
+            called = listener.accept() => assert!(called.is_ok(), "one's own is called"),
+        }
+        assert!(http::client_to(&format!("http://localhost:{}/", port ^ 1)).is_err());
+
+        Ok(())
+    })
+    .await
+}
+
 /// A service on this machine that reads one request and then does what `answer` does.
 async fn service<F: Future<Output = ()> + Send + 'static>(
     answer: impl FnOnce(TcpStream) -> F + Send + 'static,
@@ -447,6 +578,28 @@ async fn an_answer_that_never_ends_is_read_up_to_a_limit() -> laravel::Result<()
         })
         .await;
         assert_eq!(asked(&url).await?.status(), 200);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The status says whether the mail was taken. What comes after it, drop by drop, is only words.
+#[laravel::test]
+async fn an_answer_that_drips_is_not_waited_for() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        let url = service(async |mut stream| {
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n";
+            stream.write_all(head).await.unwrap();
+            while stream.write_all(b" ").await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let began = std::time::Instant::now();
+        assert_eq!(asked(&url).await?.status(), 200);
+        assert!(began.elapsed().as_secs() < 4);
 
         Ok(())
     })

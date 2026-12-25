@@ -686,7 +686,7 @@ async fn the_commands_say_how_mail_stands_and_put_the_own_mailer_back() -> larav
     said.assert_error_output_contains("nothing leaves this site");
     said.assert_output_contains("Main connection: Coop (Pigeon post), ready");
     said.assert_output_contains("Backup connection: Attic. Its password or key can't be read any more");
-    said.assert_output_contains("Mail reaches nobody.");
+    said.assert_output_contains("Mail reaches nobody while that is on.");
 
     let said = app.command("mailer:own").await;
     said.assert_successful();

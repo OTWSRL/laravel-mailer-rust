@@ -6,6 +6,7 @@ pub mod post_office;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use laravel::auth::{Authenticatable, RememberToken};
 use laravel::config::mail::MailerConfig;
@@ -91,6 +92,12 @@ pub enum Mood {
     Quotes,
     /// It can't take it now, and says why in a few sentences.
     Explains,
+    /// It takes a mail in a second, and turns away whoever comes when it has as many as it takes at once.
+    Crowded,
+    /// It has the mail at once and says so after thirteen seconds.
+    Dawdles,
+    /// It keeps its thread to itself for eight seconds.
+    Blocks,
     Hangs,
     Panics,
 }
@@ -126,6 +133,10 @@ pub struct Outside {
     pub meanwhile: Option<Meanwhile>,
     /// How many times something was asked to send.
     pub asked: usize,
+    /// How many mails a loft takes at once.
+    pub room: Option<usize>,
+    /// How many are out from a loft that is crowded, and the most there were.
+    pub out: (usize, usize),
 }
 
 pub type Meanwhile = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, laravel::Result<()>> + Send>;
@@ -218,6 +229,10 @@ impl Service for Pigeons {
         &["note"]
     }
 
+    fn at_once(&self, _: &Settings) -> usize {
+        self.0.state().room.unwrap_or(10)
+    }
+
     async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Problem>> {
         let whistle = settings.get("whistle").to_owned();
         let (mood, meanwhile) = {
@@ -237,7 +252,11 @@ impl Service for Pigeons {
             // A field nobody has.
             Mood::Unsure => Ok(Err(Problem::field("_form\"><script>", "What is this?"))),
             Mood::Later | Mood::Explains => Err(laravel::Error::msg(format!("no judge for {whistle}"))),
-            Mood::Hangs => std::future::pending().await,
+            Mood::Hangs | Mood::Crowded | Mood::Dawdles => std::future::pending().await,
+            Mood::Blocks => {
+                std::thread::sleep(Duration::from_secs(8));
+                Ok(Ok(()))
+            }
             Mood::Panics => panic!("a cat with {whistle}"),
         }
     }
@@ -279,6 +298,23 @@ impl Service for Pigeons {
             Mood::Unsure => return Err(Failure::not_known("The pigeon didn't come back.")),
             Mood::Hangs => std::future::pending().await,
             Mood::Panics => panic!("a cat with {}", settings.get("whistle")),
+            Mood::Crowded => {
+                {
+                    let mut state = self.0.state();
+                    if state.out.0 >= state.room.unwrap_or(10) {
+                        return Err(Failure::not_now("There is no pigeon left."));
+                    }
+                    state.out.0 += 1;
+                    state.out.1 = state.out.1.max(state.out.0);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                self.0.state().out.0 -= 1;
+            }
+            Mood::Blocks => std::thread::sleep(Duration::from_secs(8)),
+            Mood::Dawdles => {
+                letter.handing_over();
+                tokio::time::sleep(Duration::from_secs(13)).await;
+            }
         }
         let bare = |addresses: &[laravel::mail::Address]| addresses.iter().map(|one| one.email().to_owned()).collect();
         let files = letter.files().await?;
@@ -382,6 +418,18 @@ fn host(world: &World, url: &str) -> ApplicationBuilder {
                 async move { Ok(Own(world)) }
             });
         })
+}
+
+/// The same, with that mailer of its own in the place of the framework's driver `driver`.
+pub fn in_the_place_of(driver: &'static str, builder: ApplicationBuilder, world: &World) -> ApplicationBuilder {
+    let world = world.clone();
+
+    builder.with_services(move |app| {
+        app.mail().extend(driver, move |_, _| {
+            let world = world.clone();
+            async move { Ok(Own(world)) }
+        });
+    })
 }
 
 /// The same with this package, and pigeons beside its own services.
@@ -543,6 +591,16 @@ pub async fn role_with(name: &str, capabilities: &[&'static str]) -> laravel::Re
         .await?
         .give_permissions_to(capabilities.iter().copied().chain(["access_admin"]))
         .await
+}
+
+/// Takes this package's migration out of the list of those that ran, as if it never had.
+pub async fn forget_the_migration() -> laravel::Result<()> {
+    db::table("migrations")
+        .filter(col("migration").like("%create_mailer_tables"))
+        .delete()
+        .await?;
+
+    Ok(())
 }
 
 /// Waits until the application's background work ended with what `done` waits for.

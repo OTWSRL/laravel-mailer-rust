@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -47,6 +48,16 @@ pub struct Office {
     pub user: Option<(&'static str, &'static str)>,
     /// Whether it offers STARTTLS, or speaks TLS from the first byte.
     pub encryption: Encryption,
+    /// How many calls it takes at once. It turns the next one away, as mail servers do.
+    pub room: Option<usize>,
+    /// How many calls there are, and the most there were.
+    pub here: (usize, usize),
+    /// How long it takes over each mail.
+    pub pace: Duration,
+    /// How many recipients it takes in one mail.
+    pub most: Option<usize>,
+    /// The addresses there is nobody at.
+    pub nobody: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -79,6 +90,7 @@ impl PostOffice {
                 let (office, acceptor) = (Arc::clone(&theirs), acceptor.clone());
                 tokio::spawn(async move {
                     held(&office).calls += 1;
+                    let _here = Here::of(&office);
                     if held(&office).encryption == Encryption::FromTheStart {
                         if let Ok(stream) = acceptor.accept(stream).await {
                             Talk::new(office, true).with(stream, None).await;
@@ -108,6 +120,25 @@ impl PostOffice {
     /// The mails it took since the last look.
     pub fn taken(&self) -> Vec<Taken> {
         std::mem::take(&mut self.state().taken)
+    }
+}
+
+/// A call, for as long as it lasts.
+struct Here(Arc<Mutex<Office>>);
+
+impl Here {
+    fn of(office: &Arc<Mutex<Office>>) -> Self {
+        let mut state = held(office);
+        state.here.0 += 1;
+        state.here.1 = state.here.1.max(state.here.0);
+
+        Self(Arc::clone(office))
+    }
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        held(&self.0).here.0 -= 1;
     }
 }
 
@@ -166,6 +197,14 @@ impl Talk {
     /// the caller begins with EHLO, without a greeting.
     async fn with<S: AsyncRead + AsyncWrite + Unpin>(mut self, stream: S, may_encrypt: Option<()>) -> Option<S> {
         let mut stream = BufReader::new(stream);
+        let is_full = {
+            let office = held(&self.office);
+            office.room.is_some_and(|room| office.here.0 > room)
+        };
+        if is_full {
+            let _ = stream.write_all(b"421 4.7.0 too many calls\r\n").await;
+            return None;
+        }
         let greets = !self.encrypted || held(&self.office).encryption == Encryption::FromTheStart;
         if greets && !self.says(&mut stream, "GREETING", "220 the tests' post office").await {
             return None;
@@ -209,10 +248,27 @@ impl Talk {
                     self.says(&mut stream, "MAIL", "250 ok").await
                 }
                 "RCPT" => {
-                    self.to.push(between(&line));
-                    self.says(&mut stream, "RCPT", "250 ok").await
+                    let to = between(&line);
+                    let (is_somebody, is_room) = {
+                        let office = held(&self.office);
+                        (
+                            !office.nobody.contains(&to.as_str()),
+                            office.most.is_none_or(|most| self.to.len() < most),
+                        )
+                    };
+                    if !is_somebody {
+                        self.says(&mut stream, "NOBODY", "550 5.1.1 nobody is there").await
+                    } else if !is_room {
+                        self.says(&mut stream, "MORE", "452 4.5.3 too many recipients").await
+                    } else {
+                        self.to.push(to);
+                        self.says(&mut stream, "RCPT", "250 ok").await
+                    }
                 }
                 "DATA" => {
+                    if self.to.is_empty() {
+                        return None;
+                    }
                     if !self.says(&mut stream, "DATA", "354 go on").await {
                         return None;
                     }
@@ -243,6 +299,8 @@ impl Talk {
             }
         }
         mime.truncate(mime.len() - 3);
+        let pace = held(&self.office).pace;
+        tokio::time::sleep(pace).await;
         let refuses = held(&self.office)
             .answers
             .get("TEXT")

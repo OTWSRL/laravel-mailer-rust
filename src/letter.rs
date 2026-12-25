@@ -1,11 +1,15 @@
 //! A mail as a service is handed it.
 
-use laravel::mail::{Address, Email, TransportOption};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use laravel::mail::{Address, Attachment, Email, Message, TransportOption};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as Written;
 use tokio::sync::OnceCell;
 
-use crate::service::Failure;
+use crate::http;
+use crate::service::{Failure, in_a_line};
 
 /// The most the files of one mail may weigh together, in bytes. The framework's own limit for a
 /// mail it writes itself, which a service that is handed the files one by one is held to here.
@@ -22,6 +26,8 @@ pub struct Letter<'a> {
     from: Address,
     files: OnceCell<Vec<File>>,
     mime: OnceCell<Vec<u8>>,
+    is_out: AtomicBool,
+    left_out: Mutex<Vec<String>>,
 }
 
 /// A file that goes with a mail, read and ready to be handed over.
@@ -33,6 +39,15 @@ pub struct File {
 }
 
 impl File {
+    fn of(attachment: &Attachment, data: Vec<u8>) -> Self {
+        Self {
+            name: attachment.file_name().to_owned(),
+            mime_type: attachment.mime_type().to_owned(),
+            content_id: attachment.content_id().map(ToOwned::to_owned),
+            data,
+        }
+    }
+
     /// The file's name, as the reader of the mail sees it.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -83,7 +98,41 @@ impl<'a> Letter<'a> {
             from,
             files: OnceCell::new(),
             mime: OnceCell::new(),
+            is_out: AtomicBool::new(false),
+            left_out: Mutex::default(),
         }
+    }
+
+    /// Says that the mail itself goes out to the service from here on. Until then a service that takes
+    /// too long is given up. From then on nobody can call the mail back, and to give it to the backup
+    /// as well would bring it twice: so the answer to an ordinary mail is waited for longer.
+    pub fn handing_over(&self) {
+        self.is_out.store(true, Ordering::Release);
+    }
+
+    /// Says that the service took the mail for the others and not for `address`, and `why`, in words as for
+    /// [`Failure::refused`]. The email log names it. When nobody gets the mail, fail instead.
+    pub fn left_out(&self, address: &str, why: &str) {
+        let line = format!("Not to {}: {}", in_a_line(address), in_a_line(why));
+        self.left_out.lock().unwrap_or_else(PoisonError::into_inner).push(line);
+    }
+
+    /// Whom the service that had its turn left out, in a line for people.
+    pub(crate) fn whom_left_out(&self) -> Option<String> {
+        let lines = std::mem::take(&mut *self.left_out.lock().unwrap_or_else(PoisonError::into_inner));
+
+        (!lines.is_empty()).then(|| lines.join(" "))
+    }
+
+    /// Whether the service that has its turn was handed the mail.
+    pub(crate) fn is_out(&self) -> bool {
+        self.is_out.load(Ordering::Acquire)
+    }
+
+    /// The next service has its turn.
+    pub(crate) fn is_back(&self) {
+        self.is_out.store(false, Ordering::Release);
+        self.whom_left_out();
     }
 
     /// The mail's own id. It is the same each time the queue tries this mail again, so a service
@@ -159,6 +208,14 @@ impl<'a> Letter<'a> {
         self.email.tags()
     }
 
+    /// The files as the application named them, unread: by their content, or by an address on the web
+    /// ([`Attachment::url`]). For a service that fetches such an address by itself; every other one
+    /// uses [`files`](Self::files).
+    #[must_use]
+    pub fn attachments(&self) -> &[Attachment] {
+        self.email.attachments()
+    }
+
     /// What the application wrote on it for one kind of service, such as Resend's
     /// [topic](laravel::mail::resend::Topic). One that can't be read is a failure, since the
     /// application asked for something that would silently not happen.
@@ -173,7 +230,10 @@ impl<'a> Letter<'a> {
     }
 
     /// The files that go with it, read. One the application named by an address on the web is
-    /// fetched from there.
+    /// fetched from there, as [`http::client_to`](crate::http::client_to) allows: from the public
+    /// internet, and from no server inside the application's network but those its environment names.
+    ///
+    /// A service that fetches files by itself is given their addresses: [`attachments`](Self::attachments).
     ///
     /// # Errors
     ///
@@ -183,32 +243,37 @@ impl<'a> Letter<'a> {
             let mut files = Vec::with_capacity(self.email.attachments().len());
             let mut weight = 0;
             for attachment in self.email.attachments() {
-                // The error names a path or an address inside the application: it is said in
-                // the application's log by whoever sends, and not in the words for people.
-                let data = attachment.bytes().await.map_err(|error| {
-                    tracing::error!(
-                        mail = self.id(),
-                        error = format!("{error:#}"),
-                        "Email: a mail's file couldn't be read"
-                    );
-                    Failure::not_now("A file that goes with the mail couldn't be read.")
-                })?;
+                let data = match attachment.url() {
+                    Some(url) => http::file(url, MOST_FILES - weight).await?.ok_or_else(too_large)?,
+                    None => self.read(attachment).await?,
+                };
                 weight += data.len();
                 if weight > MOST_FILES {
                     return Err(too_large());
                 }
-                files.push(File {
-                    name: attachment.file_name().to_owned(),
-                    mime_type: attachment.mime_type().to_owned(),
-                    content_id: attachment.content_id().map(ToOwned::to_owned),
-                    data: data.to_vec(),
-                });
+                files.push(File::of(attachment, data));
             }
 
             Ok(files)
         };
 
         self.files.get_or_try_init(read).await.map(Vec::as_slice)
+    }
+
+    /// The bytes of a file that isn't on the web.
+    pub(crate) async fn read(&self, file: &Attachment) -> Result<Vec<u8>, Failure> {
+        // The error names a path inside the application: it is said in the application's log, and not
+        // in the words for people.
+        let data = file.bytes().await.map_err(|error| {
+            tracing::error!(
+                mail = self.id(),
+                error = format!("{error:#}"),
+                "Email: a mail's file couldn't be read"
+            );
+            Failure::not_now("A file that goes with the mail couldn't be read.")
+        })?;
+
+        Ok(data.to_vec())
     }
 
     /// The whole mail as one text of the internet's own form (RFC 5322), with its files in it and
@@ -219,7 +284,12 @@ impl<'a> Letter<'a> {
     /// Fails when a file can't be read, and when they weigh more than 25 MB together.
     pub async fn to_mime(&self) -> Result<&[u8], Failure> {
         let write = async || {
-            let mime = self.email.to_mime().await.map_err(|error| {
+            let read = if self.email.attachments().iter().any(|one| one.url().is_some()) {
+                Some(self.with_files_read().await?)
+            } else {
+                None
+            };
+            let mut mime = read.as_ref().unwrap_or(self.email).to_mime().await.map_err(|error| {
                 tracing::error!(
                     mail = self.id(),
                     error = format!("{error:#}"),
@@ -227,15 +297,49 @@ impl<'a> Letter<'a> {
                 );
                 Failure::not_now("The mail couldn't be written out: one of its files can't be read, or is too large.")
             })?;
-            if self.from == *self.email.from() {
-                return Ok(mime);
+            if self.from != *self.email.from() {
+                mime = from_another(&mime, &self.from)
+                    .ok_or_else(|| Failure::refused("The sender can't be written into the mail."))?;
+            }
+            // It stays the same however often the mail is tried, and it names the domain the mail is from.
+            if read.is_some() || domain(&self.from) != domain(self.email.from()) {
+                let id = format!("Message-ID: <{}@{}>\r\n", self.id(), domain(&self.from));
+                mime = with_line(&mime, "message-id:", id.as_bytes()).unwrap_or(mime);
             }
 
-            from_another(&mime, &self.from)
-                .ok_or_else(|| Failure::refused("The sender can't be written into the mail."))
+            Ok(mime)
         };
 
         self.mime.get_or_try_init(write).await.map(Vec::as_slice)
+    }
+
+    /// The mail with every file in it, for the framework to write out: left to itself it fetches those on
+    /// the web, from wherever their addresses lead.
+    async fn with_files_read(&self) -> Result<Email, Failure> {
+        let mut message = Message::new()
+            .from(self.email.from().clone())
+            .reply_to(self.reply_to().to_vec())
+            .to(self.to().to_vec())
+            .cc(self.cc().to_vec())
+            .subject(self.subject());
+        if let Some(html) = self.html() {
+            message = message.html(html.to_owned());
+        }
+        if let Some(text) = self.text() {
+            message = message.text(text.to_owned());
+        }
+        for (name, value) in self.headers() {
+            message = message.header(name, value);
+        }
+        for file in self.files().await? {
+            let read = Attachment::from_bytes(file.data.clone(), &file.name).content_type(&file.mime_type);
+            message = match file.content_id() {
+                Some(id) => message.embed(id, read),
+                None => message.attach(read),
+            };
+        }
+
+        laravel::mail::render(message).map_err(|_| Failure::refused("The mail can't be written out."))
     }
 
     /// About how much there is to send, in bytes. A file on the web counts as nothing: its
@@ -266,9 +370,23 @@ fn from_another(mime: &[u8], from: &Address) -> Option<Vec<u8>> {
         .text_body("")
         .write_to_vec()
         .ok()?;
-    let line = &head[senders_line(&head)?];
-    let old = senders_line(mime)?;
 
+    with_line(mime, SENDER, &head[line_of(&head, SENDER)?])
+}
+
+const SENDER: &str = "from:";
+
+/// The domain of an address.
+fn domain(address: &Address) -> &str {
+    address
+        .email()
+        .rsplit_once('@')
+        .map_or("localhost", |(_, domain)| domain)
+}
+
+/// `mime` with `line` in the place of the line of its head called `name`.
+fn with_line(mime: &[u8], name: &str, line: &[u8]) -> Option<Vec<u8>> {
+    let old = line_of(mime, name)?;
     let mut written = Vec::with_capacity(mime.len() + line.len());
     written.extend_from_slice(&mime[..old.start]);
     written.extend_from_slice(line);
@@ -277,10 +395,10 @@ fn from_another(mime: &[u8], from: &Address) -> Option<Vec<u8>> {
     Some(written)
 }
 
-/// Where the `From:` line of a mail begins and ends, the lines it was folded into and its line
-/// end included. A line that goes on with the one before begins with a space, so nothing a
-/// header holds can look like the beginning of another.
-fn senders_line(mime: &[u8]) -> Option<std::ops::Range<usize>> {
+/// Where the line of a mail's head called `name`, in small letters and with its colon, begins and ends,
+/// the lines it was folded into and its line end included. A line that goes on with the one before
+/// begins with a space, so nothing a header holds can look like the beginning of another.
+fn line_of(mime: &[u8], name: &str) -> Option<std::ops::Range<usize>> {
     let mut start = 0;
     let mut found = None;
     for line in mime.split_inclusive(|byte| *byte == b'\n') {
@@ -289,7 +407,9 @@ fn senders_line(mime: &[u8]) -> Option<std::ops::Range<usize>> {
         match found {
             Some(from) if !goes_on => return Some(from..start),
             None if line == b"\r\n" => return None,
-            None if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"from:") => found = Some(start),
+            None if line.len() >= name.len() && line[..name.len()].eq_ignore_ascii_case(name.as_bytes()) => {
+                found = Some(start);
+            }
             _ => {}
         }
         start = end;
@@ -341,8 +461,8 @@ mod tests {
 
     #[test]
     fn a_text_without_a_sender_has_no_senders_line() {
-        assert!(senders_line(b"Subject: one\r\n\r\nFrom: body\r\n").is_none());
-        assert!(senders_line(b"").is_none());
-        assert_eq!(senders_line(b"From: a\r\nTo: b\r\n\r\n"), Some(0..9));
+        assert!(line_of(b"Subject: one\r\n\r\nFrom: body\r\n", SENDER).is_none());
+        assert!(line_of(b"", SENDER).is_none());
+        assert_eq!(line_of(b"From: a\r\nTo: b\r\n\r\n", SENDER), Some(0..9));
     }
 }

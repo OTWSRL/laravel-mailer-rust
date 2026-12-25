@@ -186,7 +186,7 @@ impl<U: AdminUser> Log<U> {
         let Some(entry) = found(&choices, id, Sight::of(&access).await?).await? else {
             laravel::abort!(404);
         };
-        if mailer_reaches_people(MAILER).await == Reach::Nobody {
+        if choices.stopped || mailer_reaches_people(MAILER).await == Reach::Nobody {
             return refused(
                 "This site's email reaches nobody now. Look at Email, Settings, then send it again.".to_owned(),
             );

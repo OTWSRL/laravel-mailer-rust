@@ -79,6 +79,7 @@ impl Service for Mailgun {
             let attachment = Attachment::from_data(file.data().to_vec(), name).mime(file.mime_type());
             request = request.attach(field, attachment);
         }
+        letter.handing_over();
         let answer = http::ask(LABEL, request)
             .await?
             .accepted(|said| text_of(said, "message"))?;

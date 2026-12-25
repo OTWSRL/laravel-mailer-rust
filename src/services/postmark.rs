@@ -9,11 +9,15 @@ use serde_json::{Map, Value, json};
 use super::{key_field, written};
 use crate::http::{self, text_of};
 use crate::letter::Letter;
-use crate::service::{Failure, Service, Settings};
+use crate::service::{End, Failure, Service, Settings};
 
 const LABEL: &str = "Postmark";
 /// The stream a new Postmark server sends single mails through.
 const STREAM: &str = "outbound";
+
+/// The numbers of a no that isn't about the mail: the service is being worked on, the sender isn't
+/// confirmed, the account has no credit left, waits for its approval or may not send.
+const NOT_THIS_MAIL: [u64; 6] = [100, 400, 401, 405, 412, 413];
 
 pub(super) struct Postmark;
 
@@ -50,9 +54,25 @@ impl Service for Postmark {
             .accept_json()
             .header("X-Postmark-Server-Token", settings.get("token"))
             .json(body(settings.get("stream"), letter).await?);
-        let answer = http::ask(LABEL, request)
-            .await?
-            .accepted(|said| text_of(said, "Message"))?;
+        letter.handing_over();
+        let answer = http::ask(LABEL, request).await?;
+        let status = answer.status();
+        // It says every no with one status, and which it is with a number in the answer.
+        let mut code = 0;
+        let said = answer.accepted(|said| {
+            code = said["ErrorCode"].as_u64().unwrap_or_default();
+            text_of(said, "Message")
+        });
+        let answer = match said {
+            Err(failure) if failure.end() == End::Refused && NOT_THIS_MAIL.contains(&code) => {
+                let words = failure.words().unwrap_or_default().to_owned();
+                return Err(Failure::not_now(format!(
+                    "{LABEL} takes no mail from this account or this sender right now (HTTP {status}, error {code})."
+                ))
+                .said(words));
+            }
+            said => said?,
+        };
 
         Ok(text_of(&answer, "MessageID").map_or_else(SentMessage::default, SentMessage::new))
     }

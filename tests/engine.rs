@@ -100,13 +100,14 @@ async fn a_failing_connection_never_hands_a_mail_to_the_applications_own_mailer(
                 .await?;
             choose(Some(other), None).await?;
             assert!(send("Lost").await.is_err());
-            assert_eq!(reaches_people().await, Reach::Nobody);
+            // A "nobody" would let in whoever needs a code and gets none.
+            assert_eq!(reaches_people().await, Reach::CantTell);
             db::table("mailer_connections")
                 .filter(col("id").eq(other))
                 .delete()
                 .await?;
             assert!(send("Lost").await.is_err());
-            assert_eq!(reaches_people().await, Reach::Nobody);
+            assert_eq!(reaches_people().await, Reach::CantTell);
         }
         assert_eq!(world.asked(), 0);
 
@@ -135,10 +136,16 @@ async fn a_mail_nobody_can_place_is_not_sent_the_old_way_either() -> laravel::Re
         assert_eq!(world.asked(), 0);
         assert_eq!(reaches_people().await, Reach::CantTell);
 
-        // The package is there and its tables aren't yet: nothing can have been set up.
+        // Some databases show nobody a table they have no right to, and then it looks as if there were none.
         for table in ["mailer_settings", "mailer_connections"] {
             db::default_connection()?.schema().drop(table).await?;
         }
+        assert!(send("Code 123456").await.is_err());
+        assert_eq!(world.asked(), 0);
+        assert_eq!(reaches_people().await, Reach::CantTell);
+
+        // The package is there and its migrations haven't run: nothing can have been set up.
+        forget_the_migration().await?;
         send("Before the migrations").await?;
         assert_eq!(world.brought_by(), ["own"]);
         assert_eq!(reaches_people().await, Reach::People);
@@ -214,7 +221,11 @@ async fn nothing_goes_while_the_settings_say_so() -> laravel::Result<()> {
         mail::to("ada@example.test").queue(note("Queued")).await?;
 
         assert_eq!(world.asked(), 0);
-        assert_eq!(reaches_people().await, Reach::Nobody);
+        // Somebody whose second step goes by email is still asked for it.
+        assert_eq!(reaches_people().await, Reach::CantTell);
+        choose(None, None).await?;
+        assert_eq!(reaches_people().await, Reach::CantTell);
+        choose(Some(coop), Some(coop)).await?;
         settings(values! { stopped: false }).await?;
         assert_eq!(reaches_people().await, Reach::People);
 
@@ -258,6 +269,7 @@ async fn a_mail_inside_a_transaction_goes_and_leaves_the_transaction_whole() -> 
             return Ok(());
         }
         db::default_connection()?.schema().drop("mailer_settings").await?;
+        forget_the_migration().await?;
         db::transaction(async |_| {
             send("The old way").await?;
             db::table("mailer_presses")

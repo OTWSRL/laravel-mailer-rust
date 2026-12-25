@@ -15,6 +15,7 @@ use otwdesign_admin::{Access, Admin, AdminUser, Card, Notice, Person};
 
 use crate::config;
 use crate::names::{MAILER, MANAGE_MAIL};
+use crate::service::Mailer;
 use crate::store::State;
 
 /// Where the menu's item leads, and what stands under it.
@@ -97,11 +98,11 @@ async fn standing(state: &State) -> laravel::Result<Standing> {
     let Some(main) = choices.main else {
         let own = config::own();
         let reaches = match &own {
-            Some(own) => mailer_reaches_people(own).await,
+            Some(own) => mailer_reaches_people(&own.name).await,
             None => Reach::Nobody,
         };
 
-        return Ok(match (own, reaches) {
+        return Ok(match (own.map(|own| own.called), reaches) {
             (Some(own), Reach::Nobody) => Standing::warning(format!(
                 "No connection is chosen yet, and this site's own mailer \u{201c}{own}\u{201d} reaches nobody. Add a connection, send a \
                  test email through it, then choose it under Email, Settings."
@@ -125,14 +126,18 @@ async fn standing(state: &State) -> laravel::Result<Standing> {
         words.push_str(&format!(" What that doesn't take goes through {}.", named(backup)));
     }
 
-    Ok(match mailer_reaches_people(MAILER).await {
-        Reach::People => Standing::fine(words),
-        Reach::Nobody => Standing::warning(format!(
+    let mailer = laravel::resolve::<Mailer>().await?;
+    let is_ready = [Some(main), choices.backup]
+        .into_iter()
+        .filter_map(|id| state.connection(id))
+        .any(|connection| connection.ready(&mailer).is_ok());
+
+    Ok(if is_ready {
+        Standing::fine(words)
+    } else {
+        Standing::warning(format!(
             "{words} That can't send anything as it is set up now, so no email leaves this site."
-        )),
-        Reach::CantTell => Standing::warning(format!(
-            "{words} Whether that works can't be told now. The application's log says why."
-        )),
+        ))
     })
 }
 

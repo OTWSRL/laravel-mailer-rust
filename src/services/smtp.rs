@@ -10,20 +10,26 @@ use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, TlsParameters};
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
+use lettre::transport::smtp::response::Response;
 use otwdesign_admin::Field;
 use tracing::instrument::WithSubscriber;
 use tracing::subscriber::NoSubscriber;
 
 use crate::config::{self, MailerConfig};
+use crate::gate::MOST_PLACES;
 use crate::host::{self, Inside};
 use crate::letter::Letter;
-use crate::service::{Failure, Problem, Service, Settings};
+use crate::service::{End, Failure, Problem, Service, Settings};
 
 /// How long one of a server's addresses may take to answer a call.
 const CONNECT: Duration = Duration::from_secs(3);
 
 /// How many of a server's addresses are called, one after the other.
 const MOST_CALLS: usize = 2;
+
+/// How many mails a server is given at once by each copy of the application, unless the connection says
+/// otherwise. Microsoft 365 takes three from one mailbox, and is the narrowest of those people use.
+const AT_ONCE: usize = 3;
 
 /// How long a goodbye is waited for, once the mail is taken.
 const GOODBYE: Duration = Duration::from_millis(500);
@@ -70,10 +76,30 @@ impl Service for Smtp {
                 .optional()
                 .max(500)
                 .help("For a mailbox with two-step sign-in, an app password made for it."),
+            Field::text("at_once", "Emails at once").max(3).help(
+                "How many the server is given at the same time by each copy of this site. Empty means 3, which every \
+                 server takes. More of them wait for a moment, and one place is kept for sign-in codes.",
+            ),
         ]
     }
 
+    /// It says nothing of where the password goes.
+    fn free(&self) -> &[&str] {
+        &["at_once"]
+    }
+
+    fn at_once(&self, settings: &Settings) -> usize {
+        at_once(settings).unwrap_or(AT_ONCE)
+    }
+
     async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Problem>> {
+        if at_once(settings).is_none() {
+            return Ok(Err(Problem::field(
+                "at_once",
+                format!("Enter a number from 1 to {MOST_PLACES}, or leave it empty."),
+            )));
+        }
+
         Ok(match Server::read(settings, &config::inside()) {
             Ok(_) => Ok(()),
             Err((field, why)) => Err(Problem::field(field, why)),
@@ -94,6 +120,14 @@ impl Service for Smtp {
         deliver(&server, &addresses[..addresses.len().min(MOST_CALLS)], &mail)
             .with_subscriber(NoSubscriber::default())
             .await
+    }
+}
+
+/// How many mails at once the connection says, or `None` when that can't be read.
+fn at_once(settings: &Settings) -> Option<usize> {
+    match settings.get("at_once").trim() {
+        "" => Some(AT_ONCE),
+        typed => typed.parse().ok().filter(|places| (1..=MOST_PLACES).contains(places)),
     }
 }
 
@@ -228,13 +262,14 @@ async fn own_certificates() -> Result<Option<Certificate>, Failure> {
 
 /// A mail as a mail server is given it.
 struct Outgoing<'a> {
+    letter: &'a Letter<'a>,
     from: Address,
     to: Vec<Address>,
     mime: &'a [u8],
 }
 
 impl<'a> Outgoing<'a> {
-    async fn of(letter: &'a Letter<'_>) -> Result<Self, Failure> {
+    async fn of(letter: &'a Letter<'a>) -> Result<Self, Failure> {
         let read = |address: &laravel::mail::Address| {
             address
                 .email()
@@ -243,6 +278,7 @@ impl<'a> Outgoing<'a> {
         };
 
         Ok(Self {
+            letter,
             from: read(letter.from())?,
             to: letter.recipients().map(read).collect::<Result<_, _>>()?,
             mime: letter.to_mime().await?,
@@ -304,36 +340,165 @@ async fn deliver(
     if !mail.mime.is_ascii() && smtp.server_info().supports_feature(Extension::EightBitMime) {
         options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
     }
-    smtp.command(Mail::new(Some(mail.from.clone()), options))
-        .await
-        .map_err(|error| before_the_mail(&error))?;
-    for address in &mail.to {
-        // One that is refused refuses the mail: who would have got it and who not would be known
-        // to nobody.
-        if let Err(error) = smtp.command(Rcpt::new(address.clone(), Vec::new())).await {
-            smtp.abort().await;
-            return Err(before_the_mail(&error));
+
+    let mut rest: &[Address] = &mail.to;
+    let mut left_out = Vec::new();
+    let mut is_sent = false;
+    // One round for most mails. A server that takes only so many recipients at a time is given the
+    // same mail again for the others.
+    while !rest.is_empty() {
+        match a_round(&mut smtp, mail, &options, rest, &mut left_out).await {
+            Ok(asked) => {
+                is_sent |= asked.is_taken;
+                rest = &rest[asked.recipients..];
+            }
+            // Some have it already, and must not get it from the backup as well.
+            Err(failure) if is_sent => {
+                left_out.extend(rest.iter().map(|address| (address.clone(), failure.clone())));
+                break;
+            }
+            Err(failure) => return Err(failure),
         }
     }
-    smtp.command(Data).await.map_err(|error| before_the_mail(&error))?;
+    // What becomes of the goodbye is nobody's concern.
+    let _ = tokio::time::timeout(GOODBYE, smtp.quit()).await;
+    if !is_sent {
+        return Err(nobody_taken(left_out));
+    }
+    for (address, why) in &left_out {
+        mail.letter.left_out(address.as_ref(), why.why());
+    }
 
-    let taken = smtp.message(mail.mime).await.map_err(|error| after_the_mail(&error))?;
-    if !taken.has_code(250) {
+    Ok(SentMessage::default())
+}
+
+/// What came of one round.
+struct Round {
+    /// How many of the recipients the server was asked about.
+    recipients: usize,
+    /// Whether it took the mail for one of them.
+    is_taken: bool,
+}
+
+/// Hands the server the mail for as many of `recipients` as it takes at a time, one after the other.
+/// Those it doesn't take go into `left_out` with the reason: whoever writes a wrong address into a form
+/// must not keep the mail from everybody else it goes to.
+async fn a_round(
+    smtp: &mut AsyncSmtpConnection,
+    mail: &Outgoing<'_>,
+    options: &[MailParameter],
+    recipients: &[Address],
+    left_out: &mut Vec<(Address, Failure)>,
+) -> Result<Round, Failure> {
+    let from = Mail::new(Some(mail.from.clone()), options.to_vec());
+    let answer = smtp.command(from).await.map_err(|error| before_the_mail(&error))?;
+    if !is_yes(&answer) {
+        return Err(out_of_turn(smtp).await);
+    }
+
+    let mut asked = 0;
+    let mut taken = 0;
+    for address in recipients {
+        match smtp.command(Rcpt::new(address.clone(), Vec::new())).await {
+            Ok(answer) if is_yes(&answer) => taken += 1,
+            Ok(_) => return Err(out_of_turn(smtp).await),
+            Err(error) if error.status().is_none() => return Err(before_the_mail(&error)),
+            // It takes no more of them at a time.
+            Err(error) if taken > 0 && error.status().map(u16::from) == Some(452) => break,
+            Err(error) => left_out.push((address.clone(), at_an_address(&error))),
+        }
+        asked += 1;
+    }
+    let round = Round {
+        recipients: asked,
+        is_taken: taken > 0,
+    };
+    if taken == 0 {
+        return Ok(round);
+    }
+
+    let go = smtp.command(Data).await.map_err(|error| before_the_mail(&error))?;
+    if !go.has_code(354) {
+        return Err(out_of_turn(smtp).await);
+    }
+    mail.letter.handing_over();
+    let answer = smtp.message(mail.mime).await.map_err(|error| after_the_mail(&error))?;
+    if !answer.has_code(250) {
         return Err(Failure::not_known(
             "The mail server answered something else than a yes or a no, so the mail may have gone.",
         ));
     }
-    // It has the mail. What becomes of the goodbye is nobody's concern.
-    let _ = tokio::time::timeout(GOODBYE, smtp.quit()).await;
 
-    Ok(SentMessage::default())
+    Ok(round)
+}
+
+/// Whether the server took the sender or a recipient.
+fn is_yes(answer: &Response) -> bool {
+    matches!(u16::from(answer.code()), 250..=252)
+}
+
+/// The server's answers don't belong to what it was asked. It would read the mail as commands, on the
+/// connection this site signed in to, and they would be whatever a stranger wrote into the mail. So
+/// nothing more is said to it.
+async fn out_of_turn(smtp: &mut AsyncSmtpConnection) -> Failure {
+    smtp.abort().await;
+
+    Failure::not_now("The mail server answered out of turn, so the mail wasn't handed to it.")
+}
+
+/// Why the mail went to nobody. It is refused for good only when each address was.
+fn nobody_taken(left_out: Vec<(Address, Failure)>) -> Failure {
+    let mut left_out = left_out.into_iter().map(|(_, failure)| failure);
+    let first = left_out
+        .next()
+        .unwrap_or_else(|| Failure::refused("The mail goes to nobody."));
+
+    if first.end() == End::Refused {
+        left_out.find(|failure| failure.end() != End::Refused).unwrap_or(first)
+    } else {
+        first
+    }
+}
+
+/// The number a server gives beside its answer, such as 5.1.1 (RFC 3463): it says what the answer is
+/// about, where the answer's own number says only yes or no.
+fn about(error: &Error) -> Option<(u8, u16, u16)> {
+    let words = causes(error).last()?.to_string();
+    let mut parts = words.split_whitespace().next()?.split('.');
+    let mut number = || parts.next()?.parse::<u16>().ok();
+    let (class, subject, detail) = (number()?, number()?, number()?);
+    let class = u8::try_from(class).ok().filter(|class| matches!(class, 2 | 4 | 5))?;
+
+    parts.next().is_none().then_some((class, subject, detail))
+}
+
+/// What a server's no to one address means. For good is only that there is no such address: a server
+/// that takes nothing from this site, or not today, says so here too.
+fn at_an_address(error: &Error) -> Failure {
+    let failure = match (error.status().map(u16::from), about(error)) {
+        // 5.1.7 and 5.1.8 are about the sender's address.
+        (Some(code @ 500..), Some((5, 1, detail))) if !matches!(detail, 7 | 8) => Failure::refused(format!(
+            "The mail server doesn't take this address (SMTP {code}, 5.1.{detail})."
+        )),
+        (Some(code @ 500..), _) => {
+            Failure::not_now(format!("The mail server doesn't take this address (SMTP {code})."))
+        }
+        _ => return before_the_mail(error),
+    };
+
+    with_words(failure, error)
 }
 
 /// What a failure means while the mail's text is still here.
 fn before_the_mail(error: &Error) -> Failure {
     let failure = match error.status().map(u16::from) {
         Some(530) => Failure::not_now("The mail server asks for a user name and a password (SMTP 530)."),
-        Some(code @ 500..) => Failure::refused(format!("The mail server refused the mail (SMTP {code}).")),
+        // It is about this site, its address or what it may send today, and not about the mail, which the
+        // server hasn't seen.
+        Some(code @ 500..) => Failure::not_now(format!("The mail server takes no mail from this site (SMTP {code}).")),
+        Some(code @ (421 | 432)) => Failure::busy(format!(
+            "The mail server has too many calls and can't take the mail right now (SMTP {code})."
+        )),
         Some(code) => Failure::not_now(format!("The mail server can't take the mail right now (SMTP {code}).")),
         None if is_about_encryption(error) => Failure::not_now(
             "No encrypted connection came about: the port and the encryption may not belong together, or the server's \
@@ -379,14 +544,16 @@ fn at_sign_in(error: &Error) -> Failure {
 
 /// What a failure means once the mail's text was handed over.
 fn after_the_mail(error: &Error) -> Failure {
-    if error.status().is_some() {
-        return before_the_mail(error);
-    }
+    let failure = match (error.status().map(u16::from), about(error)) {
+        // 5.4 is about the way there and what may be sent in a day, 5.7 about who may send.
+        (Some(500..), Some((_, 4 | 7, _))) | (Some(..500), _) => return before_the_mail(error),
+        (Some(code), _) => Failure::refused(format!("The mail server refused the mail (SMTP {code}).")),
+        (None, _) => {
+            Failure::not_known("The connection to the mail server broke before it answered, so the mail may have gone.")
+        }
+    };
 
-    with_words(
-        Failure::not_known("The connection to the mail server broke before it answered, so the mail may have gone."),
-        error,
-    )
+    with_words(failure, error)
 }
 
 /// What the server said, or the system under it.

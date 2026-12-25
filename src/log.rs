@@ -5,16 +5,18 @@
 //! that carries what lets its reader in.
 
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::time::Duration;
 
 use laravel::db::{self, Builder, col, values};
 use laravel::mail::{Address, Email, Message, SentMessage};
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::Private;
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 use crate::engine::Repeats;
 use crate::names::MAILER;
-use crate::service::{cleaned, in_a_line};
+use crate::service::{Mailer, cleaned, in_a_line};
 use crate::sight::Sight;
 use crate::store::{self, Choices, now};
 use crate::{sweep, token};
@@ -28,13 +30,12 @@ const MOST_NAMED: usize = 100;
 /// The most a kept content weighs, in bytes, with its headers and addresses.
 const MOST_KEPT: usize = 200_000;
 
-/// How long a mail waits for its entry to be written, in seconds. Whoever waits for a sign-in code
-/// waits for this too, on top of the time the connections have.
-const WRITING: i64 = 2;
+/// How long a mail waits for its entry to be written. Whoever waits for a sign-in code waits for this
+/// too, on top of the time the connections have.
+const WRITING: Duration = Duration::from_secs(2);
 
-/// How long an entry may take that nobody waits for, in seconds: the caller's transaction, which on
-/// SQLite holds the whole database, has to end first.
-const WRITING_BEHIND: i64 = 15;
+/// How long an entry may take that nobody waits for.
+const WRITING_BEHIND: Duration = Duration::from_secs(15);
 
 /// How much of a subject is read, in characters. More than the four hundred or so a column and a
 /// code across its end need, and little enough to be read in no time, whoever wrote it.
@@ -228,28 +229,75 @@ struct Entry {
     repeats: Option<i64>,
 }
 
-/// Writes down what came of a mail.
+/// Where a mail is sent from, as far as the database goes.
+#[derive(Debug, Default)]
+pub(crate) struct Place {
+    in_transaction: bool,
+    /// Tells when that transaction has ended, on a database that lets nobody else write before.
+    ended: Option<oneshot::Receiver<()>>,
+}
+
+impl Place {
+    pub(crate) async fn of_this_task() -> laravel::Result<Self> {
+        if !db::in_transaction()? {
+            return Ok(Self::default());
+        }
+        let mut ended = None;
+        if db::default_connection()?.driver() == db::Driver::Sqlite {
+            let (tell, told) = oneshot::channel();
+            // It is told either way: work that waits for a transaction which is undone is let go of.
+            db::after_commit(async move || {
+                let _ = tell.send(());
+                Ok(())
+            })
+            .await?;
+            ended = Some(told);
+        }
+
+        Ok(Self {
+            in_transaction: true,
+            ended,
+        })
+    }
+
+    pub(crate) const fn is_in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
+    /// Whether the settings are read on the caller's own connection. On SQLite nobody else can have
+    /// changed them since the transaction began, and there may be no other connection. Elsewhere the
+    /// transaction may see them as they were when it began.
+    pub(crate) const fn is_asked_here(&self) -> bool {
+        self.ended.is_some()
+    }
+}
+
+/// Writes down what came of a mail, and says whether it is a mail that may have gone before, by an
+/// earlier try of the queue's, and has one entry for both.
 ///
 /// It never fails a mail: one that went out went out. Inside a transaction of the caller's the
 /// entry is written beside it, on a connection of its own: the mail is out whether or not the
 /// caller's work is kept, and a statement that fails must not take that work with it.
-pub(crate) async fn write(email: &Email, choices: &Choices, outcome: Outcome) {
+pub(crate) async fn write(email: &Email, choices: &Choices, outcome: Outcome, place: Place) -> bool {
     if !choices.keeps_log {
-        return;
+        return false;
     }
     let entry = Entry::of(email, choices, outcome);
-    if db::in_transaction().unwrap_or(false) {
-        let begun = laravel::task::background(async move {
-            store(entry, WRITING_BEHIND).await;
-            Ok(())
-        });
-        if let Err(error) = begun {
-            unwritten(&error);
+    if !place.in_transaction {
+        return store(entry, WRITING).await;
+    }
+    let begun = laravel::task::background(async move {
+        if let Some(ended) = place.ended {
+            let _ = ended.await;
         }
-        return;
+        store(entry, WRITING_BEHIND).await;
+        Ok(())
+    });
+    if let Err(error) = begun {
+        unwritten(&error);
     }
 
-    store(entry, WRITING).await;
+    false
 }
 
 /// The error is the database's own and may quote the row, so its kind is said and no more.
@@ -260,13 +308,32 @@ fn unwritten(error: &laravel::Error) {
     );
 }
 
-async fn store(entry: Entry, seconds: i64) {
-    let written = laravel::task::timeout(seconds.seconds(), entry.store()).await;
-    match written.and_then(std::convert::identity) {
-        Ok(true) if by_chance(SWEEPS_ONE_IN) => sweep::in_the_background(),
-        Ok(_) => {}
-        Err(error) => unwritten(&error),
+async fn store(entry: Entry, within: Duration) -> bool {
+    let written = match laravel::resolve::<Mailer>().await {
+        Ok(mailer) => mailer.lanes().entries.ask(within, entry.store()).await,
+        Err(error) => Some(Err(error)),
+    };
+    match written {
+        Some(Ok(Written::New)) if by_chance(SWEEPS_ONE_IN) => sweep::in_the_background(),
+        Some(Ok(Written::New)) => {}
+        Some(Ok(Written::Again { was_unsure })) => return was_unsure,
+        Some(Err(error)) => unwritten(&error),
+        None => tracing::error!(
+            "Email: a mail wasn't written into the email log in {} seconds. The mail itself is not touched by it",
+            within.as_secs()
+        ),
     }
+
+    false
+}
+
+/// What became of an entry.
+enum Written {
+    New,
+    /// It is there since an earlier try, which may have ended with nobody knowing whether it went.
+    Again {
+        was_unsure: bool,
+    },
 }
 
 /// True once in `one_in` times or so. The standard library gives each of these keys of its own.
@@ -321,9 +388,8 @@ impl Entry {
         }
     }
 
-    /// Writes the entry, or what came of this try into the one that is there. It says whether the
-    /// entry is a new one.
-    async fn store(self) -> laravel::Result<bool> {
+    /// Writes the entry, or what came of this try into the one that is there.
+    async fn store(self) -> laravel::Result<Written> {
         let at = now();
         let service_id = self.outcome.service_id.as_deref().map(cleaned);
         let problem: Option<String> = self
@@ -371,7 +437,7 @@ impl Entry {
             }
         };
         let error = match written {
-            Ok(()) => return Ok(true),
+            Ok(()) => return Ok(Written::New),
             Err(error) => error,
         };
         if !db::is_unique_violation(&error) {
@@ -380,6 +446,13 @@ impl Entry {
 
         // The queue tried it again. What went out before stays so, whatever this try says.
         let entry = db::table(LOG).filter(col("mail").eq(self.mail));
+        let was_unsure = self.outcome.status == Status::Unsure
+            && entry
+                .clone()
+                .filter(col("status").eq(Status::Unsure.key()))
+                .use_write_connection()
+                .exists()
+                .await?;
         entry.clone().increment("tries", 1).await?;
         entry
             .filter(col("status").ne(Status::Sent.key()))
@@ -392,7 +465,7 @@ impl Entry {
             })
             .await?;
 
-        Ok(false)
+        Ok(Written::Again { was_unsure })
     }
 }
 

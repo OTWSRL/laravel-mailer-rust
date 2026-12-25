@@ -2,28 +2,41 @@
 
 use std::fmt;
 use std::panic::AssertUnwindSafe;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use laravel::mail::{Address, Email, SentMessage, Transport, TransportOption};
 use laravel_queue::queue::delivery::Refused;
+use otwdesign_admin::mail::Private;
 use serde::{Deserialize, Serialize};
 
 use crate::letter::Letter;
 use crate::log::{self, Outcome, Status};
 use crate::own;
-use crate::service::{End, Failure, Mailer};
+use crate::service::{End, Failure, Mailer, Offered, Settings};
 use crate::store::{self, Choices, Connection, State};
+use crate::work;
 
 /// How long there is for a small mail, for the main connection and its backup together. Whoever
 /// waits for a sign-in code is given fifteen seconds for the whole of it, and the entry in the
 /// log is written in them too. A connection without a backup behind it has them alone.
 const TRIES: Duration = Duration::from_secs(12);
 
+/// How long the settings are waited for, out of the same time.
+const READING: Duration = Duration::from_secs(3);
+
+/// How long a mail that is sent inside a transaction waits for a connection of its own to read them. It
+/// is there at once, unless every connection is in a transaction that sends a mail.
+const READING_ASIDE: Duration = Duration::from_millis(500);
+
+/// How long a private mail waits before it asks a service again that has too much to do.
+const PAUSE: Duration = Duration::from_millis(500);
+
 /// How much longer a connection has for each of so many bytes: a line that carries 12 megabits a second.
 const FOR_A_SECOND: usize = 1_500_000;
 
-/// The most it has for a mail with large files: a queue's worker gives a mail a minute.
+/// The most it has for a mail with large files, and for the answer to an ordinary one that is out of the
+/// house: a queue's worker gives a mail a minute.
 const LONGEST_TRY: Duration = Duration::from_secs(25);
 
 /// The driver, which holds nothing: what is set up is read with every mail, so a change counts
@@ -69,43 +82,111 @@ pub(crate) async fn as_before<T>(before: State, sending: impl Future<Output = T>
 
 async fn send(email: &Email) -> laravel::Result<SentMessage> {
     let test: Option<Test> = email.option()?;
-    let state = match BEFORE.try_with(Clone::clone) {
-        Ok(before) => Ok(before),
-        Err(_) => store::state(test.map(|test| test.connection)).await,
+    let also = test.map(|test| test.connection);
+    let place = log::Place::of_this_task().await?;
+    let mut known = match BEFORE.try_with(Clone::clone) {
+        Ok(before) => Some(Ok(Some(before))),
+        Err(_) if place.is_asked_here() => Some(store::settled(also).await),
+        Err(_) => None,
     };
-    let state = match state {
-        Ok(state) => state,
-        // The package was put online and its migrations haven't run: the application's mail goes
-        // as it went before. Any other failure is one: to hand the mail to the application's own
-        // mailer then could write a sign-in code into the log.
-        Err(error) => {
-            if test.is_none() && matches!(store::is_installed().await, Ok(false)) {
+    let mut place = Some(place);
+    let begun = Instant::now();
+    loop {
+        let delivery = Delivery {
+            email: email.clone(),
+            test,
+            known: known.take(),
+            in_transaction: place.as_ref().is_some_and(log::Place::is_in_transaction),
+            begun,
+        };
+        match work::to_its_end(delivery.run(place.take())).await? {
+            Next::Ended(ended) => return ended,
+            // In this task, where the application's own code is asked as it was before.
+            Next::Own => return own::send(email).await,
+            Next::AskHere(back) => {
+                place = back;
+                known = Some(store::settled(also).await);
+            }
+        }
+    }
+}
+
+/// What a mail needs to go its way without whoever sent it.
+struct Delivery {
+    email: Email,
+    test: Option<Test>,
+    /// The settings and connections, when they are known already: see [`store::settled`].
+    known: Option<laravel::Result<Option<State>>>,
+    in_transaction: bool,
+    begun: Instant,
+}
+
+/// How it goes on with a mail.
+enum Next {
+    /// It went, or it didn't.
+    Ended(laravel::Result<SentMessage>),
+    /// No connection is chosen: it is the application's own mailer's.
+    Own,
+    /// There was no connection to the database but the caller's to ask how mail goes.
+    AskHere(Option<log::Place>),
+}
+
+impl Delivery {
+    async fn run(self, place: Option<log::Place>) -> Next {
+        let mailer = match laravel::resolve::<Mailer>().await {
+            Ok(mailer) => mailer,
+            Err(error) => return Next::Ended(Err(error)),
+        };
+        let also = self.test.map(|test| test.connection);
+        let state = match self.known {
+            Some(known) => known,
+            None => {
+                let within = if self.in_transaction { READING_ASIDE } else { READING };
+                match mailer.lanes().settings.ask(within, store::settled(also)).await {
+                    Some(state) => state,
+                    None if self.in_transaction => return Next::AskHere(place),
+                    None => Err(laravel::Error::msg("the database didn't answer in time")),
+                }
+            }
+        };
+        let state = match state {
+            Ok(Some(state)) => state,
+            // No connection can be tried where there are no tables for one.
+            Ok(None) if self.test.is_some() => {
+                return Next::Ended(Err(laravel::Error::msg("the tables of the email package aren't there")));
+            }
+            Ok(None) => {
                 tracing::warn!(
                     "Email: the tables of the email package aren't there yet. Run the application's `migrate`"
                 );
-                return own::send(email).await;
+                return Next::Own;
             }
-            return Err(error.context("the mail settings can't be read, so the mail wasn't sent"));
+            Err(error) => {
+                return Next::Ended(Err(
+                    error.context("the mail settings can't be read, so the mail wasn't sent")
+                ));
+            }
+        };
+        let (email, choices) = (&self.email, &state.choices);
+        let place = place.unwrap_or_default();
+
+        let mut named = Vec::with_capacity(2);
+        if let Some(test) = self.test {
+            named.push(Named::of(&state, Some(test.connection)));
+        } else if choices.stopped {
+            log::write(email, choices, Outcome::of(Status::Stopped), place).await;
+            return Next::Ended(Ok(SentMessage::default()));
+        } else if choices.main.is_none() {
+            return Next::Own;
+        } else {
+            named.push(Named::of(&state, choices.main));
+            if choices.backup.is_some() && choices.backup != choices.main {
+                named.push(Named::of(&state, choices.backup));
+            }
         }
-    };
 
-    if let Some(test) = test {
-        let named = Named::of(&state, Some(test.connection));
-        return through(email, &state.choices, &[named]).await;
+        Next::Ended(through(&mailer, email, choices, &named, place, self.begun).await)
     }
-    if state.choices.stopped {
-        log::write(email, &state.choices, Outcome::of(Status::Stopped)).await;
-        return Ok(SentMessage::default());
-    }
-    if state.choices.main.is_none() {
-        return own::send(email).await;
-    }
-    let mut named = vec![Named::of(&state, state.choices.main)];
-    if state.choices.backup.is_some() && state.choices.backup != state.choices.main {
-        named.push(Named::of(&state, state.choices.backup));
-    }
-
-    through(email, &state.choices, &named).await
 }
 
 /// A connection the settings name, which may be gone.
@@ -133,22 +214,37 @@ impl<'a> Named<'a> {
 
 /// Gives the mail to one connection after the other until one takes it, and writes down what
 /// came of it.
-async fn through(email: &Email, choices: &Choices, named: &[Named<'_>]) -> laravel::Result<SentMessage> {
+async fn through(
+    mailer: &Mailer,
+    email: &Email,
+    choices: &Choices,
+    named: &[Named<'_>],
+    place: log::Place,
+    begun: Instant,
+) -> laravel::Result<SentMessage> {
     let letter = Letter::new(email, sender(choices, email.from(), &laravel::config().mail.from));
-    let mailer = laravel::resolve::<Mailer>().await?;
-    let patience = patience(letter.weight().await, named.len());
+    let turn = Turn {
+        patience: patience(letter.weight().await, named.len(), begun.elapsed()),
+        is_first: Private::marks(email) || email.option::<Test>().is_ok_and(|test| test.is_some()),
+    };
 
     let mut tried = Vec::with_capacity(named.len());
     for one in named {
-        match attempt(&mailer, one, &letter, patience).await {
+        letter.is_back();
+        match attempt(mailer, one, &letter, turn).await {
             Ok(sent) => {
+                let problem = [
+                    (!tried.is_empty()).then(|| told(&tried)),
+                    letter.whom_left_out().map(|whom| format!("{}: {whom}", one.name())),
+                ];
+                let problem = problem.into_iter().flatten().collect::<Vec<_>>().join(" ");
                 let outcome = Outcome {
                     connection: one.id,
                     service_id: sent.id().map(ToOwned::to_owned),
-                    problem: (!tried.is_empty()).then(|| told(&tried)),
+                    problem: (!problem.is_empty()).then_some(problem),
                     ..Outcome::of(Status::Sent)
                 };
-                log::write(email, choices, outcome).await;
+                log::write(email, choices, outcome, place).await;
                 return Ok(sent);
             }
             Err(failure) => {
@@ -170,27 +266,79 @@ async fn through(email: &Email, choices: &Choices, named: &[Named<'_>]) -> larav
         problem: Some(told(&tried)),
         ..Outcome::of(if unsure { Status::Unsure } else { Status::Failed })
     };
-    log::write(email, choices, outcome).await;
+    let was_unsure = log::write(email, choices, outcome, place).await;
 
-    Err(Unsent::of(tried))
+    Err(Unsent::of(tried, unsure && was_unsure))
+}
+
+/// How a mail has its turn at a connection.
+#[derive(Debug, Clone, Copy)]
+struct Turn {
+    /// How long there is for it.
+    patience: Duration,
+    /// Whether it goes before the ordinary mails: a private one, which somebody waits for, and a test
+    /// email, with which a connection is mended.
+    is_first: bool,
 }
 
 /// One connection's turn. Its service is another's code: it may fail, take for ever or panic, and
 /// each of them is a failure to go on from.
-async fn attempt(
-    mailer: &Mailer,
-    named: &Named<'_>,
-    letter: &Letter<'_>,
-    patience: Duration,
-) -> Result<SentMessage, Failure> {
+async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: Turn) -> Result<SentMessage, Failure> {
     let connection = named
         .connection
         .ok_or_else(|| Failure::not_now("The connection the mail settings name isn't there any more."))?;
     let (service, settings) = connection.ready(mailer).map_err(|why| Failure::not_now(why.said()))?;
+    let end = tokio::time::Instant::now() + turn.patience;
+    let _place = mailer
+        .gates()
+        .place(
+            connection.id,
+            service.at_once(&settings),
+            turn.is_first,
+            turn.patience / 2,
+        )
+        .await
+        .ok_or_else(|| {
+            Failure::busy(format!(
+                "{} sends as many emails as it takes at once, and this one waited in vain.",
+                service.label
+            ))
+        })?;
 
-    let sending = AssertUnwindSafe(async { service.send(&settings, letter).await }).catch_unwind();
-    match tokio::time::timeout(patience, sending).await {
-        Ok(Ok(ended)) => ended.map_err(|failure| failure.without(letter.subject())),
+    loop {
+        let failure = match once(&service, &settings, letter, turn, end).await {
+            Ok(sent) => return Ok(sent),
+            Err(failure) => failure,
+        };
+        if !(failure.is_busy() && turn.is_first) || tokio::time::Instant::now() + PAUSE * 2 > end {
+            return Err(failure
+                .without(letter.subject())
+                .without_secrets(service.secrets().map(|field| settings.get(&field.key))));
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+}
+
+/// Asks the service once, and waits for it until `end`.
+async fn once(
+    service: &Offered,
+    settings: &Settings,
+    letter: &Letter<'_>,
+    turn: Turn,
+    end: tokio::time::Instant,
+) -> Result<SentMessage, Failure> {
+    let begun = tokio::time::Instant::now();
+    let sending = AssertUnwindSafe(async { service.send(settings, letter).await }).catch_unwind();
+    let mut sending = std::pin::pin!(sending);
+    let mut ended = tokio::time::timeout_at(end, &mut sending).await;
+    if ended.is_err() && letter.is_out() && !turn.is_first {
+        // The service has the mail and says nothing. Whoever waits for a code gets it from the backup
+        // now, though it may come twice. For any other mail the answer is worth more.
+        ended = tokio::time::timeout_at(begun + LONGEST_TRY, &mut sending).await;
+    }
+
+    match ended {
+        Ok(Ok(ended)) => ended,
         Ok(Err(_)) => Err(Failure::not_known(format!(
             "{} broke down while it was sending, so the mail may have gone.",
             service.label
@@ -198,15 +346,15 @@ async fn attempt(
         Err(_) => Err(Failure::not_known(format!(
             "{} didn't answer in {} seconds, so the mail may have gone.",
             service.label,
-            patience.as_secs()
+            begun.elapsed().as_secs()
         ))),
     }
 }
 
-/// How long each of `connections` has for a mail of `weight` bytes.
-fn patience(weight: usize, connections: usize) -> Duration {
+/// How long each of `connections` has for a mail of `weight` bytes, when so much of the time is `gone`.
+fn patience(weight: usize, connections: usize, gone: Duration) -> Duration {
     let more = u64::try_from(weight / FOR_A_SECOND).unwrap_or(u64::MAX);
-    let each = if connections > 1 { TRIES / 2 } else { TRIES };
+    let each = TRIES.saturating_sub(gone) / u32::try_from(connections.max(1)).unwrap_or(1);
 
     each.saturating_add(Duration::from_secs(more)).min(LONGEST_TRY)
 }
@@ -250,20 +398,27 @@ fn told(tried: &[(String, Failure)]) -> String {
 /// writes it into its log. The services' own words are in none of that.
 pub(crate) struct Unsent {
     tried: Vec<(String, Failure)>,
-    /// There when every connection refused this mail for good. The framework's queue looks for it
-    /// among an error's causes, and tries no more.
+    /// There when every connection refused this mail for good, and when it was tried often enough. The
+    /// framework's queue looks for it among an error's causes, and tries no more.
     refused: Option<Refused>,
 }
 
 impl Unsent {
-    pub(crate) fn of(tried: Vec<(String, Failure)>) -> laravel::Error {
+    /// `is_enough` is for a mail that may have gone twice already: the queue asks no third time.
+    fn of(tried: Vec<(String, Failure)>, is_enough: bool) -> laravel::Error {
         let refused = !tried.is_empty() && tried.iter().all(|(_, failure)| failure.end() == End::Refused);
 
         laravel::Error::new(
             500,
             Self {
                 tried,
-                refused: refused.then(|| Refused("no connection takes this mail".to_owned())),
+                refused: if refused {
+                    Some(Refused("no connection takes this mail".to_owned()))
+                } else if is_enough {
+                    Some(Refused("the mail may have gone, twice already".to_owned()))
+                } else {
+                    None
+                },
             },
         )
     }
@@ -308,10 +463,16 @@ mod tests {
 
     #[test]
     fn main_and_backup_fit_into_what_somebody_waits_for_a_code() {
-        assert_eq!((patience(0, 1), patience(0, 2)), (TRIES, TRIES / 2));
-        assert!(patience(100_000, 2) * 2 + Duration::from_secs(2) < Duration::from_secs(15));
-        assert_eq!(patience(6_000_000, 2), Duration::from_secs(10));
-        assert_eq!(patience(usize::MAX, 1), LONGEST_TRY);
+        let none = Duration::ZERO;
+        assert_eq!((patience(0, 1, none), patience(0, 2, none)), (TRIES, TRIES / 2));
+        assert!(patience(100_000, 2, none) * 2 + Duration::from_secs(2) < Duration::from_secs(15));
+        assert_eq!(patience(6_000_000, 2, none), Duration::from_secs(10));
+        assert_eq!(patience(usize::MAX, 1, none), LONGEST_TRY);
+        assert_eq!(
+            patience(0, 2, READING) * 2 + READING,
+            TRIES,
+            "the reading is part of it"
+        );
         assert!(LONGEST_TRY * 2 < Duration::from_secs(60));
     }
 
@@ -353,7 +514,8 @@ mod tests {
     #[test]
     fn only_a_mail_every_connection_refused_is_given_up() {
         let named = |failure: Failure| ("One".to_owned(), failure);
-        let is_final = |tried: Vec<(String, Failure)>| laravel_queue::queue::delivery::refused(&Unsent::of(tried));
+        let is_final =
+            |tried: Vec<(String, Failure)>| laravel_queue::queue::delivery::refused(&Unsent::of(tried, false));
 
         assert!(is_final(vec![
             named(Failure::refused("no")),
@@ -368,14 +530,22 @@ mod tests {
             named(Failure::refused("no"))
         ]));
         assert!(!is_final(vec![]));
+        let twice = Unsent::of(vec![named(Failure::not_known("?"))], true);
+        assert!(
+            laravel_queue::queue::delivery::refused(&twice),
+            "it may have gone twice"
+        );
     }
 
     #[test]
     fn a_failure_names_the_connections_and_repeats_no_service() {
-        let error = Unsent::of(vec![(
-            "Main".to_owned(),
-            Failure::refused("It refused the mail (HTTP 422).").said("the key s3cret is wrong"),
-        )]);
+        let error = Unsent::of(
+            vec![(
+                "Main".to_owned(),
+                Failure::refused("It refused the mail (HTTP 422).").said("the key s3cret is wrong"),
+            )],
+            false,
+        );
 
         for printed in [format!("{error}"), format!("{error:#}"), format!("{error:?}")] {
             assert!(printed.contains("HTTP 422") && printed.contains("Main"), "{printed}");

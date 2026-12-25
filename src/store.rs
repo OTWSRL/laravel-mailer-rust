@@ -382,13 +382,59 @@ pub(crate) async fn delete(ids: &[i64]) -> laravel::Result<u64> {
     rows().filter(col("id").is_in(ids.to_vec())).delete().await
 }
 
-/// Whether this package's tables are there at all. An application that was put online with the
-/// package and hasn't run its migrations yet has nothing set up, which is something else than a
-/// database that doesn't answer.
+/// Whether this package's tables were ever made. An application that was put online with the package
+/// and hasn't run its migrations yet has nothing set up, which is something else than a database that
+/// doesn't answer.
+///
+/// That the settings' table isn't seen doesn't tell: some databases show nobody a table they have no
+/// right to. So a table that isn't seen was never made only when the application's own list of the
+/// migrations that ran can be read, and this package's isn't in it.
 pub(crate) async fn is_installed() -> laravel::Result<bool> {
-    db::default_connection()?.schema().has_table(SETTINGS).await
+    if db::default_connection()?.schema().has_table(SETTINGS).await? {
+        return Ok(true);
+    }
+
+    db::table("migrations")
+        .filter(col("migration").eq(MIGRATION))
+        .use_write_connection()
+        .exists()
+        .await
+}
+
+/// The first of this package's migrations, by its name in the application's list.
+const MIGRATION: &str = "2026_12_25_000000_create_mailer_tables";
+
+/// The same as [`state`], or `None` when nothing can be set up yet, because the tables aren't there: the
+/// application's mail goes as it went before. Any other failure is one. To hand the mail to the
+/// application's own mailer then could write a sign-in code into the log.
+pub(crate) async fn settled(also: Option<i64>) -> laravel::Result<Option<State>> {
+    let failed = match state(also).await {
+        Ok(state) => return Ok(Some(state)),
+        Err(error) => error,
+    };
+    let looked = if db::in_transaction()? {
+        db::transaction(async |_| is_installed().await).await
+    } else {
+        is_installed().await
+    };
+
+    match looked {
+        Ok(false) => Ok(None),
+        Ok(true) | Err(_) => Err(failed),
+    }
 }
 
 pub(crate) fn settings_row() -> Builder {
     db::table(SETTINGS).filter(col("id").eq(ROW)).use_write_connection()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_migration_is_called_as_it_is_looked_for() {
+        let file = format!("{}/database/migrations/{MIGRATION}.rs", env!("CARGO_MANIFEST_DIR"));
+        assert!(std::path::Path::new(&file).exists(), "{file}");
+    }
 }

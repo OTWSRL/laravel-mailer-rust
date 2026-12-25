@@ -293,11 +293,13 @@ async fn a_service_that_can_not_judge_stops_the_save_and_nothing_else() -> larav
         for (mood, told) in [
             (Mood::Later, "couldn't be checked now, so nothing was saved"),
             (Mood::Hangs, "couldn't be checked now, so nothing was saved"),
+            (Mood::Blocks, "couldn't be checked now, so nothing was saved"),
             (Mood::Panics, "couldn't be checked now, so nothing was saved"),
             (Mood::Refuses, "The pigeons are on strike."),
             (Mood::Unsure, "What is this?"),
         ] {
             world.state().judging = mood;
+            let began = std::time::Instant::now();
             {
                 world.state().judged = Default::default();
                 let saving = browser.save(NEW, PASSWORD, &COOP);
@@ -326,6 +328,7 @@ async fn a_service_that_can_not_judge_stops_the_save_and_nothing_else() -> larav
                 }
                 saving.await;
             }
+            assert!(began.elapsed().as_secs() < 7, "{mood:?}: {:?}", began.elapsed());
             assert!(
                 said(browser.last()).contains(told),
                 "{mood:?}: {}",
@@ -348,7 +351,7 @@ async fn a_service_that_can_not_judge_stops_the_save_and_nothing_else() -> larav
         );
 
         let lines = logged("couldn't judge");
-        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines.len(), 4, "{lines:?}");
         for line in lines {
             assert!(line.contains("pigeons") && !line.contains("whistle of"), "{line}");
         }
@@ -640,7 +643,8 @@ async fn a_test_email_says_what_went_wrong_and_goes_to_one_address() -> laravel:
         for (mood, words) in [
             (
                 Mood::Refuses,
-                "The pigeons refused the mail (feather 5). It answered: not Test email from",
+                "The pigeons refused the mail (feather 5). It answered: words that repeat the password or key, so they \
+                 aren't shown.",
             ),
             (Mood::Later, "The pigeons are asleep."),
             (Mood::Panics, "broke down while it was sending"),

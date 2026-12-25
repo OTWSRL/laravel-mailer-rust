@@ -14,24 +14,86 @@
 //! Ok(SentMessage::new(answer["bird"].as_str().unwrap_or_default()))
 //! ```
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use laravel::http::client::{Client, Error, PendingRequest, reqwest};
 use laravel::time::ToSpan;
 use serde_json::Value;
 
+use crate::config;
+use crate::host::{self, Inside, Names};
 use crate::service::Failure;
 
 /// The most of an answer that is read, in bytes. A service answers with an id or a sentence.
 const MOST: usize = 64 * 1024;
 
-static CLIENT: LazyLock<Client> = LazyLock::new(|| Client::for_provider().connect_timeout(4.seconds()));
+/// How long the rest of an answer is waited for, once its status is there. The status says whether the
+/// mail was taken, and a service that lets its sentence drip must not bring the mail a second time.
+const REST: Duration = Duration::from_secs(2);
+
+static CLIENT: LazyLock<Client> = LazyLock::new(|| of(Names::Known));
+
+/// The client for addresses that somebody names, for each list of servers that are one's own. An
+/// application has one list for as long as it runs.
+static TO_NAMED: Mutex<Vec<(Inside, Client)>> = Mutex::new(Vec::new());
+
+fn of(names: Names) -> Client {
+    let names = Arc::new(names);
+
+    Client::for_provider()
+        .connect_timeout(4.seconds())
+        .configure_transport(move |transport| transport.dns_resolver(Arc::clone(&names)))
+}
+
+/// Without the proxy an application may have in its environment: that one would look the name up itself,
+/// and might be led elsewhere than where this side looked.
+fn to_named(inside: Inside) -> Client {
+    let mut clients = TO_NAMED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, client)) = clients.iter().find(|(of, _)| *of == inside) {
+        return client.clone();
+    }
+    let client = of(Names::Named(inside.clone())).configure_transport(reqwest::ClientBuilder::no_proxy);
+    clients.push((inside, client.clone()));
+
+    client
+}
 
 /// The client to ask a service with: it follows no redirect and tries nothing again.
+///
+/// It is for a service whose address you wrote into your code. For one that a person types see
+/// [`client_to`].
 #[must_use]
 pub fn client() -> &'static Client {
     &CLIENT
+}
+
+/// The client to ask `url` with, when a person or a mail named it.
+///
+/// Whoever may name an address could aim this server at its own machine and at the network behind it.
+/// So this one connects only to the public internet, at exactly the addresses the name was judged by,
+/// and to the servers that whoever runs the application named in `MAILER_HOSTS_INSIDE`. It follows no
+/// redirect: judge the address it leads to by asking here again.
+///
+/// # Errors
+///
+/// Fails when `url` isn't an address on the web, or names a server that may not be asked. Which names
+/// lead where inside is said in the application's log and not in the failure.
+pub fn client_to(url: &str) -> Result<Client, Failure> {
+    let inside = config::inside();
+    let parsed = reqwest::Url::parse(url).ok();
+    let may_be_asked = parsed.is_some_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url
+                .host_str()
+                .zip(url.port_or_known_default())
+                .is_some_and(|(host, port)| host::may_be_asked(host, port, &inside))
+    });
+
+    may_be_asked
+        .then(|| to_named(inside))
+        .ok_or_else(|| Failure::not_now("The address that is to be asked leads nowhere this site may go."))
 }
 
 /// What a service answered.
@@ -68,13 +130,16 @@ pub async fn ask(service: &str, request: PendingRequest) -> Result<Answer, Failu
     let headers = answer.headers().clone();
     let mut body = Vec::new();
     let mut chunks = answer.chunks();
-    while body.len() < MOST {
-        match chunks.next().await {
-            Some(Ok(chunk)) => body.extend_from_slice(&chunk[..chunk.len().min(MOST - body.len())]),
-            // The status has been read, and it says whether the mail was taken.
-            Some(Err(_)) | None => break,
+    let read = async {
+        while body.len() < MOST {
+            match chunks.next().await {
+                Some(Ok(chunk)) => body.extend_from_slice(&chunk[..chunk.len().min(MOST - body.len())]),
+                Some(Err(_)) | None => break,
+            }
         }
-    }
+    };
+    // With an error or without one, whole or not: what was read is enough.
+    let _ = tokio::time::timeout(REST, read).await;
 
     Ok(Answer {
         service: service.to_owned(),
@@ -125,7 +190,7 @@ impl Answer {
     /// # Errors
     ///
     /// Fails when the service didn't take the mail, and says how that ended by the status: a
-    /// key it doesn't accept, a wish to wait and a redirect are for now; a service that failed
+    /// key it doesn't accept, an account that isn't paid for, a wish to wait and a redirect are for now; a service that failed
     /// (500, 502, 504) may have taken it; anything else is a refusal of this mail.
     pub fn accepted(self, words: impl FnOnce(&Value) -> Option<String>) -> Result<Value, Failure> {
         let said: Value = serde_json::from_slice(&self.body).unwrap_or_default();
@@ -141,7 +206,13 @@ impl Answer {
             401 | 403 => Failure::not_now(format!(
                 "{service} didn't accept the key, or the key may not send this mail (HTTP {status})."
             )),
-            408 | 409 | 425 | 429 | 503 => {
+            402 => Failure::not_now(format!(
+                "{service} takes no mail from this account until it is paid for (HTTP {status})."
+            )),
+            429 => Failure::busy(format!(
+                "{service} was asked too often and can't take the mail right now (HTTP {status})."
+            )),
+            408 | 409 | 425 | 503 => {
                 Failure::not_now(format!("{service} can't take the mail right now (HTTP {status})."))
             }
             500.. => Failure::not_known(format!(
@@ -155,6 +226,47 @@ impl Answer {
             None => failure,
         })
     }
+}
+
+/// The most redirects of a file's address that are followed.
+const MOST_MOVES: usize = 3;
+
+/// The file at `url`, which came with a mail, or `None` when it weighs more than `most` bytes.
+///
+/// Whoever wrote the mail may have let a stranger name the address. So each address it leads to is
+/// judged like one that a person types.
+pub(crate) async fn file(url: &str, most: usize) -> Result<Option<Vec<u8>>, Failure> {
+    let unread = || Failure::not_now("A file that goes with the mail couldn't be fetched from its address.");
+    let mut url = reqwest::Url::parse(url).map_err(|_| unread())?;
+    for _ in 0..=MOST_MOVES {
+        let answer = client_to(url.as_str())?
+            .get(url.as_str())
+            .redact_url()
+            .stream()
+            .await
+            .map_err(|_| unread())?;
+        if answer.status().is_redirection() {
+            let next = answer.header("location").and_then(|to| url.join(to).ok());
+            url = next.filter(|next| next.scheme() == "https").ok_or_else(unread)?;
+            continue;
+        }
+        if !answer.status().is_success() {
+            return Err(unread());
+        }
+        let mut data = Vec::new();
+        let mut chunks = answer.chunks();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|_| unread())?;
+            if data.len() + chunk.len() > most {
+                return Ok(None);
+            }
+            data.extend_from_slice(&chunk);
+        }
+
+        return Ok(Some(data));
+    }
+
+    Err(unread())
 }
 
 /// The text under `key` of a service's answer.
