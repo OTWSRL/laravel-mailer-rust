@@ -51,6 +51,9 @@ const CHANGES: &str = "mailer_changes";
 /// What stands in the place of an address when a change was made by a command. It has no `@`.
 const ON_THE_SERVER: &str = "somebody on the server, with the command mailer:own";
 
+/// Stands at a change for whoever made it, once their address is to be forgotten.
+const SOMEBODY: &str = "somebody whose address was deleted from this site's email since";
+
 /// How long somebody who manages users no more is still told, in days.
 const KNOWN_FOR: i64 = 30;
 
@@ -276,19 +279,47 @@ pub(crate) async fn look<U: AdminUser>() -> laravel::Result<()> {
         // Behind the same row as a change, so that neither waits for the other in a circle.
         let owed: Option<Option<i64>> = store::settings_row().lock_for_update().value("owed").await?;
         // Whoever is new has heard of nothing, and is owed nothing: they came after the change.
-        let newest: Option<i64> = match owed.flatten() {
+        let owed = owed.flatten();
+        let_go(owed).await?;
+        let newest: Option<i64> = match owed {
             Some(owed) => Some(owed),
-            None => {
-                let old = now() - SETTLED.hours();
-                db::table(CHANGES).filter(col("created_at").lt(old)).delete().await?;
-                db::table(CHANGES).use_write_connection().max("id").await?
-            }
+            None => db::table(CHANGES).use_write_connection().max("id").await?,
         };
         remember(people, newest.unwrap_or(0)).await
     })
     .await?;
     db::table(MANAGERS)
         .filter(col("seen_at").le(forgotten()))
+        .delete()
+        .await?;
+
+    Ok(())
+}
+
+/// Deletes the changes that everybody heard of, or that were given up, and that no word needs any more: one goes the
+/// way of a day before the first change it is about.
+async fn let_go(owed: Option<i64>) -> laravel::Result<()> {
+    let heard: Option<i64> = match owed {
+        Some(newest) => owing(newest).min("told").await?,
+        None => None,
+    };
+    let Some(heard) = heard else {
+        let old = now() - SETTLED.hours();
+        db::table(CHANGES).filter(col("created_at").lt(old)).delete().await?;
+        return Ok(());
+    };
+    let first: Option<Timestamp> = db::table(CHANGES)
+        .filter(col("id").gt(heard))
+        .use_write_connection()
+        .order_by(col("id").asc())
+        .limit(1)
+        .value("created_at")
+        .await?;
+    let old = first.unwrap_or_else(now) - SETTLED.hours();
+    db::table(CHANGES)
+        // Whatever the clocks of two copies say.
+        .filter(col("id").le(heard))
+        .filter(col("created_at").lt(old))
         .delete()
         .await?;
 
@@ -303,9 +334,22 @@ fn forgotten() -> Timestamp {
 /// Forgets these addresses.
 pub(crate) async fn forget(addresses: impl Iterator<Item = &str>) -> laravel::Result<()> {
     let marks: Vec<String> = addresses.map(mark).collect();
-    if !marks.is_empty() {
-        db::table(MANAGERS).filter(col("mark").is_in(marks)).delete().await?;
+    if marks.is_empty() {
+        return Ok(());
     }
+    // Compared here: databases don't agree on which letters are the same.
+    let by: Vec<String> = db::table(CHANGES)
+        .use_write_connection()
+        .distinct()
+        .pluck("by_address")
+        .await?;
+    for by in by.iter().filter(|by| marks.contains(&mark(by))) {
+        db::table(CHANGES)
+            .filter(col("by_address").eq(by.as_str()))
+            .update(values! { by_address: SOMEBODY })
+            .await?;
+    }
+    db::table(MANAGERS).filter(col("mark").is_in(marks)).delete().await?;
 
     Ok(())
 }

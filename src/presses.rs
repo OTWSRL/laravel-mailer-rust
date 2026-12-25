@@ -1,6 +1,6 @@
 //! How often one person may do what reaches other people or takes something away: send a test
 //! email, send a logged one again, delete from the log. The count is in the database, so it holds
-//! for every copy of the application, and nobody's presses count for anybody else.
+//! for every copy of the application. An address has the same limits, whoever writes to it.
 
 use laravel::db::{self, Condition, col, values};
 use laravel::time::ToSpan;

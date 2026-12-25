@@ -285,6 +285,104 @@ async fn a_way_that_is_gone_for_good_hides_no_later_change() -> laravel::Result<
     .await
 }
 
+/// Somebody whose mailbox takes nothing any more is owed a word again and again. What everybody else heard of long ago
+/// goes all the same, with the keys of the connections before.
+#[laravel::test]
+async fn what_everybody_heard_of_is_let_go_while_somebody_is_owed_the_next_word() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        for name in ["Coop", "Barn"] {
+            world.loft(name, Mood::Refuses);
+        }
+        for day in 0..12 {
+            let to = if day % 2 == 0 { barn } else { coop };
+            let mut browser = Browser::of(&app, &ada).await;
+            browser.save(SETTINGS, PASSWORD, &[("main", &to.to_string())]).await;
+            assert_eq!(said(browser.last()), "");
+            for _ in 0..3 {
+                clean(&app).await;
+                app.travel(8.hours());
+            }
+            assert_eq!(owed().await?, 1);
+        }
+        clean(&app).await;
+        let kept = rows("mailer_changes").await?;
+        assert!((3..=5).contains(&kept), "a change a day: {kept}");
+
+        // The next way that takes mail brings all of it that isn't given up.
+        for name in ["Coop", "Barn"] {
+            world.loft(name, Mood::Well);
+        }
+        app.travel(8.hours());
+        world.arrived();
+        clean(&app).await;
+        assert_eq!((words(&world).is_empty(), owed().await?), (false, 0));
+        app.travel(25.hours());
+        clean(&app).await;
+        assert_eq!(rows("mailer_changes").await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// An address that is to be forgotten isn't told on either.
+#[laravel::test]
+async fn a_forgotten_address_stands_at_no_change() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        account("Bo", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        for name in ["Coop", "Barn"] {
+            world.loft(name, Mood::Later);
+        }
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        assert_eq!(at_rest(&world).await, 4);
+        app.command("mailer:forget ADA@example.test").await.assert_successful();
+        for table in ["mailer_changes", "mailer_managers"] {
+            let named = if table == "mailer_changes" {
+                "by_address"
+            } else {
+                "address"
+            };
+            let kept: Vec<String> = db::table(table).pluck(named).await?;
+            assert!(
+                !kept.is_empty() && kept.iter().all(|one| !one.to_lowercase().contains("ada@")),
+                "{table}: {kept:?}"
+            );
+        }
+
+        // The others hear of the change none the less.
+        for name in ["Coop", "Barn"] {
+            world.loft(name, Mood::Well);
+        }
+        app.travel(2.minutes());
+        world.arrived();
+        clean(&app).await;
+        let arrived = world.arrived();
+        let bos = arrived
+            .iter()
+            .find(|one| one.to == ["bo@example.test"])
+            .expect("Bo hears of it");
+        assert!(
+            bos.text.contains("- the main connection\n") && bos.text.contains("- somebody whose address was deleted"),
+            "{}",
+            bos.text
+        );
+
+        Ok(())
+    })
+    .await
+}
+
 /// Two copies of one application have one key.
 fn with_the_key(site: laravel::foundation::ApplicationBuilder) -> laravel::foundation::ApplicationBuilder {
     site.with_env("APP_KEY", "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=")

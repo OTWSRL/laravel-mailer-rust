@@ -37,7 +37,7 @@ Register the provider after the admin's own, naming the same user type:
 ```
 
 ```sh
-cargo run -- migrate          # the six mailer_ tables
+cargo run -- migrate          # the eight mailer_ tables
 cargo run -- admin:install    # the capabilities manage_mail and read_mail_log, for administrators
 ```
 
@@ -213,8 +213,9 @@ to themselves, but not without the others hearing of it:
   was changed more than once since then, the mail also goes the way it went before the latest news, and may come twice.
 - **Whoever managed users until lately is told too,** for a month, by the address they had then: somebody could change the
   others' addresses or roles first, or delete them. They read that something was changed, and not by whom or what.
-  `mailer:forget` lets such an address go. The managers are written down every night and with each change, and every ten
-  minutes while mail goes: one who was made after that and is gone before the change isn't known.
+  `mailer:forget` lets such an address go, also where it stands at a change. The managers are written down every night and
+  with each change, and every ten minutes while mail goes: one who was made after that and is gone before the change isn't
+  known.
 - **It holds no name that somebody chose.** A connection stands there by its number and its service, and whoever changed it
   by their email address.
 - **The changes of five minutes come in one mail,** so nobody's mailbox is filled with them.
@@ -291,10 +292,10 @@ Whoever chooses the connection receives every link to a new password. So connect
 change everybody's password anyway, and each change takes their password again and asks once more who they are before it is
 written.
 
-One person sends 20 test emails an hour, sends 60 logged emails again, and deletes from the log 60 times. The counts are in
-the database, for all copies of the application together, and nobody's count is filled by somebody else. A test email always
-says the same, so nobody can write to strangers with it. An email is sent again only to those it went to, and once in half a
-minute.
+One person sends 20 test emails an hour, sends 60 logged emails again, and deletes from the log 60 times. An address gets
+as many of the first two in an hour as one person may send, whoever sends them. The counts are in the database, for all copies
+of the application together. A test email always says the same, so nobody can write to strangers with it. An email is sent
+again only to those it went to, and once in half a minute.
 
 ## When mail doesn't go out
 
@@ -437,7 +438,7 @@ Eight tables:
 | `mailer_contents` | What emails said, where that is kept |
 | `mailer_presses` | Who sent a test email, sent one again or deleted from the log, for the limits, until the first clean-up after two hours |
 | `mailer_managers` | The addresses of those who manage users, and for a month of those who did |
-| `mailer_changes` | Who changed where mail goes, and the connections before it, with their encrypted keys, for a day, or until everybody was told: four days at most |
+| `mailer_changes` | Who changed where mail goes, and the connections before it, with their encrypted keys, until a day after everybody was told: five days at most |
 | `mailer_forget` | The addresses of deleted users until their entries are gone: about ten minutes, for the emails that were on their way |
 
 People are named by the user's key, and in the log and the last three by their email address.

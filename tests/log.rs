@@ -479,6 +479,29 @@ async fn old_entries_end_with_what_their_mails_said() -> laravel::Result<()> {
     .await
 }
 
+/// The clean-up does other things beside. One of them that fails is said, and keeps nothing that has to go.
+#[laravel::test]
+async fn old_entries_end_also_when_nobody_can_say_who_manages_users() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "no_roles", |builder| builder).await;
+    app.scope(async || {
+        account("Ada", "administrator").await?;
+        settings(values! { days: 7 }).await?;
+        aged(3, 8, false).await?;
+        db::default_connection()?.schema().drop("model_has_roles").await?;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.command("mailer:clean").await.assert_failed();
+    app.scope(async || {
+        assert_eq!(rows("mailer_log").await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
 /// By chance and not by the entry's number: two masters give each other's numbers a wide berth, and
 /// none of these ends in two noughts.
 #[laravel::test]

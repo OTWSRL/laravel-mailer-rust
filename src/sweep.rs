@@ -116,8 +116,12 @@ pub(crate) fn in_the_background() {
 
 /// Deletes what has to go, and says how many entries that were.
 pub(crate) async fn sweep() -> laravel::Result<u64> {
-    presses::sweep().await?;
-    laravel::resolve::<Mailer>().await?.looks().await?;
+    // What fails here is said in the end, and keeps nothing that has to go.
+    let beside = async {
+        presses::sweep().await?;
+        laravel::resolve::<Mailer>().await?.looks().await
+    }
+    .await;
     let forgotten = forget_all().await?;
     let choices = store::state(None).await?.choices;
     let old = now() - (choices.days.clamp(1, store::MOST_DAYS) * 24).hours();
@@ -139,6 +143,7 @@ pub(crate) async fn sweep() -> laravel::Result<u64> {
     }
     // Last, for a mail server may keep it waiting.
     notice::tell_all().await?;
+    beside?;
 
     Ok(forgotten + gone)
 }
