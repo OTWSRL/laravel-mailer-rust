@@ -74,6 +74,35 @@ const TELLING: [&str; 32] = [
     "verification",
 ];
 
+/// Words of a place in an address that lets somebody in: whatever stands behind it counts as a token.
+const DOORS: [&str; 19] = [
+    "activate",
+    "activation",
+    "auth",
+    "confirm",
+    "invitation",
+    "invite",
+    "join",
+    "login",
+    "magic",
+    "onboarding",
+    "password",
+    "recover",
+    "reset",
+    "sign-in",
+    "signin",
+    "token",
+    "unlock",
+    "verification",
+    "verify",
+];
+
+/// What in HTML leads somewhere: an address stands behind it, however short.
+const LEADS: [&str; 5] = ["href", "src", "action", "formaction", "url"];
+
+/// Files a page is made of. Their addresses often end in the time they were last changed, `?v=1613724589`.
+const PARTS_OF_A_PAGE: [&str; 7] = [".css", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"];
+
 /// What an address in a mail ends at, beside a space.
 const ENDS: [char; 10] = ['"', '\'', '<', '>', '(', ')', '`', '{', '}', ';'];
 
@@ -96,9 +125,10 @@ pub(crate) fn is_in(content: &str, own: &str) -> bool {
 }
 
 /// The pieces of the mail that can lead somewhere: what looks like an address, and what stands in
-/// the place of one, `href="k3j9x2q7"`.
+/// the place of one, `href="k3j9x2q7"`, with quotes and spaces or without.
 fn links(content: &str) -> impl Iterator<Item = &str> {
-    let mut is_named = false;
+    let leads = |name: &str| LEADS.iter().any(|one| name.eq_ignore_ascii_case(one));
+    let (mut is_named, mut is_name) = (false, false);
 
     content
         .split(|letter: char| letter.is_whitespace() || ENDS.contains(&letter))
@@ -107,13 +137,17 @@ fn links(content: &str) -> impl Iterator<Item = &str> {
                 return false;
             }
             let was_named = is_named;
-            is_named = chunk.strip_suffix('=').is_some_and(|name| {
-                ["href", "src", "action"]
-                    .iter()
-                    .any(|one| name.eq_ignore_ascii_case(one))
-            });
+            is_named = match chunk.strip_suffix('=') {
+                Some("") => is_name,
+                Some(name) => leads(name),
+                None => false,
+            };
+            let in_one = chunk
+                .split_once('=')
+                .is_some_and(|(name, value)| !value.is_empty() && (leads(name) || (name.is_empty() && is_name)));
+            is_name = leads(chunk);
 
-            was_named || is_link(chunk)
+            was_named || in_one || is_link(chunk)
         })
 }
 
@@ -294,6 +328,13 @@ fn is_link(chunk: &str) -> bool {
 }
 
 fn carries(chunk: &str, own: &str) -> bool {
+    // A number to call is known to whoever has it.
+    if let Some(number) = chunk.strip_prefix("tel:")
+        && number.len() <= 24
+        && !number.contains(|letter: char| !(letter.is_ascii_digit() || matches!(letter, '+' | '-' | '.')))
+    {
+        return false;
+    }
     let (place, rest) = match chunk.split_once("//") {
         Some((before, after)) => {
             // An address that carries another one: what stands in front of that is read as well. The
@@ -316,7 +357,24 @@ fn carries(chunk: &str, own: &str) -> bool {
         return true;
     }
 
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let is_part_of_a_page = PARTS_OF_A_PAGE.iter().any(|end| path.ends_with(end));
+    let mut steps = path.split(['/', '\\']).filter(|step| !step.is_empty());
+    let mut was_door = false;
+    if steps.any(|step| {
+        let is_door = is_door(step);
+        let is_behind = was_door && !is_door;
+        was_door = is_door;
+
+        is_behind
+    }) {
+        return true;
+    }
+
     rest.split(['/', '\\', '?', '&', '#', ',', '|']).any(|part| {
+        if is_part_of_a_page && is_version(part) {
+            return false;
+        }
         let telling = part
             .split_once(['=', ':'])
             .is_some_and(|(name, value)| !value.is_empty() && is_telling(name));
@@ -326,6 +384,22 @@ fn carries(chunk: &str, own: &str) -> bool {
             || !part
                 .split(|letter: char| !letter.is_alphanumeric())
                 .all(|word| is_plain(word) || is_length(word))
+    })
+}
+
+/// Whether `step`, one of the names between the strokes of an address, is a door: `login`, `reset-password`.
+fn is_door(step: &str) -> bool {
+    let step = step.to_ascii_lowercase();
+
+    DOORS.contains(&step.as_str()) || step.split(['-', '_', '.']).any(|word| DOORS.contains(&word))
+}
+
+/// Whether `part` is when a file was changed last, or its number: `v=1613724589`.
+fn is_version(part: &str) -> bool {
+    part.split_once('=').is_some_and(|(name, value)| {
+        ["v", "ver", "version"].contains(&name)
+            && value.len() <= 10
+            && value.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
     })
 }
 
@@ -572,14 +646,32 @@ fn is_long_number(number: &str) -> bool {
     groups.iter().sum::<usize>() >= 6 && !matches!(groups[..], [4, 1..=2, 1..=2] | [1..=2, 1..=2, 4] | [4, 1..=2])
 }
 
+/// Whether the digits `number` are a date without anything between its parts: `20261225`.
+fn is_date(number: &str) -> bool {
+    let is_in = |part: Option<&str>, among: std::ops::RangeInclusive<u32>| {
+        part.and_then(|part| part.parse().ok())
+            .is_some_and(|part: u32| among.contains(&part))
+    };
+
+    number.len() == 8
+        && is_in(number.get(..4), 1900..=2099)
+        && is_in(number.get(4..6), 1..=12)
+        && is_in(number.get(6..), 1..=31)
+}
+
 /// Whether `word`, letters and digits with nothing between them, says nothing: a word in small or
-/// capital letters or with a capital in front, or a short number.
+/// capital letters or with a capital in front, a short number or a date, or a word with a year behind it.
 fn is_plain(word: &str) -> bool {
+    let name = word.trim_end_matches(|letter: char| letter.is_ascii_digit());
+    let year = &word[name.len()..];
+    if !name.is_empty() && year.len() == 4 && (year.starts_with("19") || year.starts_with("20")) {
+        return is_plain(name);
+    }
     if word.is_empty() || word.chars().all(|letter| !letter.is_ascii()) {
         return true;
     }
     if word.bytes().all(|byte| byte.is_ascii_digit()) {
-        return word.len() <= LONGEST_NUMBER;
+        return word.len() <= LONGEST_NUMBER || is_date(word);
     }
     if word.chars().count() > LONGEST_WORD || !word.chars().all(char::is_alphabetic) {
         return false;
@@ -604,6 +696,11 @@ fn is_plain_label(label: &str) -> bool {
 }
 
 fn is_length(word: &str) -> bool {
+    // `logo@2x.png` is a picture for a fine screen.
+    if matches!(word, "2x" | "3x") {
+        return true;
+    }
+
     UNITS.iter().any(|unit| {
         word.strip_suffix(unit)
             .is_some_and(|number| (1..=4).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit()))
@@ -666,6 +763,25 @@ mod tests {
             "<a href=\"k3j9x2q7\">".to_owned(),
             "<a HREF='#login=welcome'>".to_owned(),
             "https://example.com/in?passcode=48213".to_owned(),
+            // Behind a door everything is a key, also a word or a short number.
+            "https://example.com/login/48213".to_owned(),
+            "https://example.com/login/4821/9081".to_owned(),
+            "https://example.com/en/reset-password/welcome".to_owned(),
+            "https://example.com/Invite/QWKZPLMTXV?lang=en".to_owned(),
+            "/verify/20261225".to_owned(),
+            // In every way HTML has to name an address.
+            "<a href=k3j9x2q7>".to_owned(),
+            "<a href = \"k3j9x2q7\">".to_owned(),
+            "<a href =k3j9x2q7>".to_owned(),
+            "<a href= 'k3j9x2q7'>".to_owned(),
+            "<button formaction=\"k3j9x2q7\">".to_owned(),
+            "<meta http-equiv=refresh content=\"0; URL=k3j9x2q7\">".to_owned(),
+            // What looks like the parts of a page and is none.
+            "https://example.com/in?v=1613724589".to_owned(),
+            "https://example.com/logo.png?v=k3j9x2".to_owned(),
+            "https://example.com/qr/k3j9x2.png".to_owned(),
+            "https://example.com/i/20261399".to_owned(),
+            "tel:k3j9x2/7".to_owned(),
         ] {
             assert!(is_in(&mail, "example.com"), "{mail}");
         }
@@ -695,6 +811,11 @@ mod tests {
             "https://example.com/בלוג/שלום",
             "http://127.0.0.1:8000/admin/mail-log",
             "Your code is 123456.",
+            "<img src=\"https://pictures.example.com/shop/logo@2x.png?v=1613724589\" style=\"width:120px\">",
+            "<img src=\"https://pictures.example.com/IMG_20261225.jpg\">",
+            "https://example.com/sale?utm_source=newsletter&utm_medium=email&utm_campaign=winter2026",
+            "<a href=\"tel:+44-20-7946-0958\">Call us</a>",
+            "Sign in at https://example.com/auth/login or https://example.com/login?lang=en",
         ] {
             assert!(!is_in(mail, "127.0.0.1"), "{mail}");
         }

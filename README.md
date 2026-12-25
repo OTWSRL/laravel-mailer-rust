@@ -243,16 +243,22 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   link or a long run of letters that looks like it lets its reader in, and a subject that holds one isn't. The
   framework's own mails to choose a new password and to confirm an address are such mails. In a subject a number of six
   digits or more stands as `…`, however it is spaced, and so does a word like `A1B2C3`. Nobody can list what a secret looks
-  like, so the rule is the other way round: what is plainly a word, a short number, a date or a price is plain, and
-  everything else counts as a secret. So some harmless mails aren't kept, one with a tracking number in a link, say.
-- **That wall has holes:** "Your code is 123456" in the text of a mail that nobody marked is kept where keeping is switched
-  on, and people who manage users can read it. Look at what your packages send, and ask their authors for the mark.
+  like, so the rule is the other way round: a link may hold words, numbers of up to five digits and dates, and with anything
+  else in it, or with anything at all behind a step like `/login/` or `/invite/`, it counts as one that lets its reader in.
+  So harmless mails aren't kept either: one with a tracking number in a link, a video's link, or an account number.
+- **That wall has holes:** in the text of a mail that nobody marked, "Your code is 123456" is kept where keeping is switched
+  on, and so is a link whose secret looks like a word or a short number, `/go/kqzvxjwbplmr` or `?k=48213`. People who manage
+  users can read it. Look at what your packages send, and ask their authors for the mark.
+- **At a browser that was left open nobody reads a subject or a text.** Whoever manages users is shown them for fifteen
+  minutes after they typed their password, as with the admin's own form of a user, and presses "Show" and types it again
+  after that. `ADMIN_CONFIRM_PASSWORD=false` switches off both questions.
 - **Entries end** after the days in the settings, once a night by the application's scheduler
   (`cargo run -- schedule:work`) and with about one mail in a hundred. "Delete all" takes them from everybody's sight at
   once, and the rows go in the background.
 - **When a user is deleted,** every entry of an email to their address goes with them, also one that went to others as well,
   with what it said. That holds when the application deletes them as a model, as the Users screen does; a mass deletion by
-  a query tells nobody. For those, and for anybody else who asks: `cargo run -- mailer:forget ada@example.com`.
+  a query tells nobody. For those, and for anybody else who asks: `cargo run -- mailer:forget ada@example.com`. An email
+  that is on its way at that moment still gets its entry, and the first clean-up after ten minutes takes it.
 - **What stays then until its days are over:** an email to an address they had before, unless you name that one too; an
   email to somebody else that speaks of them, or that names them as its sender or for the answer; and one that is sent to
   them after the deletion.
@@ -261,17 +267,18 @@ the service or the server took the email. Whether it reached the inbox isn't kno
 - **What an email looked like** is drawn when somebody presses for it, by the admin's `Card::html`: nothing in it runs or is
   fetched, and no link in it leads anywhere.
 - **Searching a large log is work for the whole database,** and so is a page more than a thousand emails back. Each copy of
-  the application does two of these at once, and one at once for the same person. The others wait up to ten seconds for their
-  turn and are then told to try again.
+  the application does two of these at once, and one at once for the same person. Of all other pages of the log it reads
+  three at once, since each counts the emails there are. The others wait up to ten seconds for their turn and are then told
+  to try again.
 
 ## Who may do what
 
 | | |
 | --- | --- |
 | `read_mail_log` | See the log: who, when, through which connection, whether it went |
-| `read_mail_log`, for somebody who manages users too | The subjects, and what emails say where that is kept |
-| `manage_mail` | Send logged emails again, delete from the log |
-| `manage_mail`, for somebody who manages users too | Connections, settings and test emails. Nobody else sees them |
+| `read_mail_log`, for somebody who manages users too | The subjects, and what emails say where that is kept, a while after typing their password |
+| `manage_mail` | Delete from the log |
+| `manage_mail`, for somebody who manages users too | Send logged emails again. Connections, settings and test emails, which nobody else sees |
 
 Whoever chooses the connection receives every link to a new password. So connections and settings are for people who could
 change everybody's password anyway, and each change takes their password again and asks once more who they are before it is
@@ -405,11 +412,20 @@ The example site adds one (`site/src/postbox.rs`).
 
 ## What is stored
 
-Six tables: `mailer_connections` (passwords and keys encrypted with `APP_KEY`, together with what they were typed for),
-`mailer_settings` (one row), `mailer_log`, `mailer_contents` (what emails said, where that is kept), `mailer_presses` (who
-sent a test email, sent one again or deleted from the log, for the limits, until the first clean-up after two hours) and
-`mailer_forget` (addresses of deleted users until their entries are gone, a moment later). People are named by the user's
-key, and in the log by their email address.
+Eight tables:
+
+| | |
+| --- | --- |
+| `mailer_connections` | Passwords and keys encrypted with `APP_KEY`, together with what they were typed for |
+| `mailer_settings` | One row |
+| `mailer_log` | The entries, for the days in the settings |
+| `mailer_contents` | What emails said, where that is kept |
+| `mailer_presses` | Who sent a test email, sent one again or deleted from the log, for the limits, until the first clean-up after two hours |
+| `mailer_managers` | The addresses of those who manage users, and for a month of those who did |
+| `mailer_changes` | Who changed where mail goes, and the connections before it, for three days at most, until everybody was told |
+| `mailer_forget` | The addresses of deleted users until their entries are gone: about ten minutes, for the emails that were on their way |
+
+People are named by the user's key, and in the log and the last three by their email address.
 
 ## What it costs
 
