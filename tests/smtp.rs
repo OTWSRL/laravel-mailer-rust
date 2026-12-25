@@ -405,9 +405,14 @@ async fn whom_a_server_takes_nothing_for_yet_is_asked_for_again() -> laravel::Re
             assert_eq!(whom(&office), some(11), "{no}");
             assert_eq!(entries().await?.pop().unwrap().problem, None);
         }
+        // One that ends the call at an address has had too many calls, and says nothing of that address.
+        office.state().answers = [("RCPT", "421 4.7.0 enough")].into();
+        let why = mail::to(some(3)).send(note("To many")).await.unwrap_err().to_string();
+        assert!(why.contains("has too many calls") && !why.contains("broke"), "{why}");
 
         {
             let mut state = office.state();
+            state.answers.clear();
             (state.most, state.in_a_call) = (None, None);
             state.not_yet = [("00@example.test", 1), ("02@example.test", 9)].into();
         }

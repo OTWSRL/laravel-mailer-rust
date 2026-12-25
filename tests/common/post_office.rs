@@ -254,7 +254,7 @@ impl Talk {
                     self.from = between(&line);
                     let in_a_call = held(&self.office).in_a_call;
                     match in_a_call.filter(|(most, _)| self.so_far >= *most) {
-                        Some((_, no)) => self.says(&mut stream, "ENOUGH", no).await && !no.starts_with("421"),
+                        Some((_, no)) => self.says(&mut stream, "ENOUGH", no).await,
                         None => self.says(&mut stream, "MAIL", "250 ok").await,
                     }
                 }
@@ -359,7 +359,10 @@ impl Talk {
             "" => false,
             "..." => std::future::pending().await,
             answer => {
-                stream.write_all(format!("{answer}\r\n").as_bytes()).await.is_ok() && stream.flush().await.is_ok()
+                let is_heard =
+                    stream.write_all(format!("{answer}\r\n").as_bytes()).await.is_ok() && stream.flush().await.is_ok();
+                // Whoever says that hangs up.
+                is_heard && !answer.starts_with("421")
             }
         }
     }
