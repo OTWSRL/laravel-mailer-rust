@@ -89,9 +89,20 @@ impl Inside {
             .map(Self)
     }
 
-    /// Whether one of them is called `host`, on whatever port.
+    /// Whether one of them is called `host`, on whatever port: see [`at`](Self::at).
     fn names(&self, host: &str) -> bool {
         self.0.iter().any(|(name, _)| name == host)
+    }
+
+    /// The list for a call to `host` on `port`, without that server when it was named with other ports
+    /// only: a look-up is asked for a name and doesn't say what for.
+    pub(crate) fn at(mut self, host: &str, port: u16) -> Self {
+        let host = host.to_ascii_lowercase();
+        if !self.holds(&host, port) {
+            self.0.retain(|(name, _)| *name != host);
+        }
+
+        self
     }
 
     /// Whether the server `host` on `port` is one of them.
@@ -210,21 +221,23 @@ impl Drop for Ended {
 pub(crate) enum Names {
     /// Those of the email services, which this package's own code names.
     Known,
-    /// Those that a person or a mail names: they are judged as a mail server's is, with the servers
-    /// that whoever runs the application named as their own.
+    /// Those that a person names: they are judged as a mail server's is, with the servers that whoever
+    /// runs the application named as their own ([`Inside::at`] the port that is called).
     Named(Inside),
+    /// The same for one that came with a mail. They have a few places of their own, so that nobody's
+    /// mail keeps a person's server from being looked up.
+    Strange(Inside),
 }
 
 impl Resolve for Names {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_ascii_lowercase();
-        // Which port is asked is judged with the address itself: see `may_be_asked`.
-        let own = match self {
-            Self::Known => None,
-            Self::Named(inside) => Some(inside.names(&host)),
+        let (own, places) = match self {
+            Self::Known => (None, None),
+            Self::Named(inside) => (Some(inside.names(&host)), None),
+            Self::Strange(inside) => (Some(inside.names(&host)), Some(&*STRANGE)),
         };
         Box::pin(async move {
-            let places = own.is_some().then(|| &*STRANGE);
             let found = found(&host, places).await;
             let judged = match own {
                 None if found.is_empty() => Err("its name could not be looked up"),
@@ -564,7 +577,31 @@ mod tests {
             1,
             "this package's own code named it"
         );
+        let inside = Inside::read(&format!("{name}:587,{name}:80,mail.corp:25")).unwrap();
+        assert!(resolve(Names::Named(inside.clone().at(name, 80))).await.is_ok());
+        assert!(
+            resolve(Names::Named(inside.at("Leads-Inside.example.test", 443)))
+                .await
+                .is_err(),
+            "it was named for other ports"
+        );
         drop(Ended(name.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_a_person_names_is_looked_up_beside_any_number_of_strange_ones() {
+        let resolve = async |names: Names| {
+            // No other test looks this one up.
+            let found = names.resolve("127.0.0.8".parse().unwrap()).await;
+            found.is_ok()
+        };
+        let inside = || Inside::read("127.0.0.8:80").unwrap();
+        let _held = Arc::clone(&STRANGE)
+            .acquire_many_owned(u32::try_from(MOST_STRANGE).unwrap())
+            .await
+            .unwrap();
+        assert!(!resolve(Names::Strange(inside())).await, "there is no place");
+        assert!(resolve(Names::Named(inside())).await);
     }
 
     #[tokio::test]

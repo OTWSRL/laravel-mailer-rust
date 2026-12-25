@@ -30,6 +30,10 @@ impl Service for Resend {
         vec![key_field("key", "API key", "In your Resend account, under API Keys.")]
     }
 
+    fn fetches_files(&self) -> bool {
+        true
+    }
+
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
         send(ENDPOINT, settings.get("key"), letter).await
     }
@@ -38,6 +42,7 @@ impl Service for Resend {
 /// Sends `letter` with `key`. The application's own Resend mailer, which this package stands in
 /// front of, goes this way too, to the address its configuration names.
 pub(crate) async fn send(endpoint: &str, key: &str, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+    letter.says_when();
     let request = http::client()
         .post(format!("{}/emails", endpoint.trim_end_matches('/')))
         .token(key)

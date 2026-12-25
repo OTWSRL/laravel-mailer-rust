@@ -1,12 +1,13 @@
 //! A mail as a service is handed it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use laravel::mail::{Address, Attachment, Email, Message, TransportOption};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as Written;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::http;
 use crate::service::{Failure, cleaned, in_a_line};
@@ -27,7 +28,12 @@ pub struct Letter<'a> {
     files: OnceCell<Vec<File>>,
     mime: OnceCell<Vec<u8>>,
     is_out: AtomicBool,
+    says_when: AtomicBool,
     left_out: Mutex<Vec<(String, String)>>,
+    /// Whom the mail isn't with yet, once it is with others.
+    others: Mutex<Option<Vec<String>>>,
+    /// The place for the files on the web, for as long as they are kept.
+    fetching: OnceCell<OwnedSemaphorePermit>,
 }
 
 /// A file that goes with a mail, read and ready to be handed over.
@@ -99,7 +105,10 @@ impl<'a> Letter<'a> {
             files: OnceCell::new(),
             mime: OnceCell::new(),
             is_out: AtomicBool::new(false),
+            says_when: AtomicBool::new(false),
             left_out: Mutex::default(),
+            others: Mutex::default(),
+            fetching: OnceCell::new(),
         }
     }
 
@@ -108,6 +117,30 @@ impl<'a> Letter<'a> {
     /// as well would bring it twice: so the answer to an ordinary mail is waited for longer.
     pub fn handing_over(&self) {
         self.is_out.store(true, Ordering::Release);
+    }
+
+    /// Promises that [`handing_over`](Self::handing_over) will be said before anything of the mail leaves. So
+    /// when the service's time is over without it, or it breaks down, nothing has gone, and the queue tries
+    /// the mail again as often as it does. Without the promise it counts as a mail that may have gone.
+    pub fn says_when(&self) {
+        self.says_when.store(true, Ordering::Release);
+    }
+
+    /// Says that the service has the mail for everybody but `others`, when it takes it for a few at a time.
+    /// Should its time be over before it has it for them, they are left out, and nobody gets it twice.
+    pub fn went_to_all_but<'b>(&self, others: impl IntoIterator<Item = &'b str>) {
+        let others = others.into_iter().map(in_a_line).collect();
+        *self.others.lock().unwrap_or_else(PoisonError::into_inner) = Some(others);
+    }
+
+    /// Whom the mail isn't with, when it is with some.
+    pub(crate) fn others(&self) -> Option<Vec<String>> {
+        self.others.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Whether nothing of the mail has left, for certain.
+    pub(crate) fn is_here(&self) -> bool {
+        self.says_when.load(Ordering::Acquire) && !self.is_out()
     }
 
     /// Says that the service took the mail for the others and not for `address`, and `why`, in words as for
@@ -127,10 +160,12 @@ impl<'a> Letter<'a> {
         self.is_out.load(Ordering::Acquire)
     }
 
-    /// The next service has its turn.
+    /// The next try begins, with this service or another.
     pub(crate) fn is_back(&self) {
         self.is_out.store(false, Ordering::Release);
+        self.says_when.store(false, Ordering::Release);
         self.whom_left_out();
+        self.others();
     }
 
     /// The mail's own id. It is the same each time the queue tries this mail again, so a service
@@ -231,7 +266,8 @@ impl<'a> Letter<'a> {
     /// fetched from there, as [`http::client_to`](crate::http::client_to) allows: from the public
     /// internet, and from no server inside the application's network but those its environment names.
     ///
-    /// A service that fetches files by itself is given their addresses: [`attachments`](Self::attachments).
+    /// A service that fetches files by itself is given their addresses, [`attachments`](Self::attachments),
+    /// and says so: [`Service::fetches_files`](crate::Service::fetches_files).
     ///
     /// # Errors
     ///
@@ -256,6 +292,28 @@ impl<'a> Letter<'a> {
         };
 
         self.files.get_or_try_init(read).await.map(Vec::as_slice)
+    }
+
+    /// Fetches the files that are on the web, `within` the time and with one of `places`, which is held for
+    /// as long as the letter is there: whoever may name a file's address may name one that never answers,
+    /// and one that is large.
+    pub(crate) async fn fetch(&self, places: &Arc<Semaphore>, within: Duration) -> Result<(), Failure> {
+        if !self.attachments().iter().any(|file| file.url().is_some()) {
+            return Ok(());
+        }
+        let place = async || Arc::clone(places).acquire_owned().await;
+        let fetching = async {
+            let place = self.fetching.get_or_try_init(place).await;
+            place.map_err(|_| Failure::not_now("The mail's files can't be fetched while this site stops."))?;
+            self.files().await
+        };
+
+        match tokio::time::timeout(within, fetching).await {
+            Ok(fetched) => fetched.map(drop),
+            Err(_) => Err(Failure::not_now(
+                "A file that goes with the mail didn't come from its address in time.",
+            )),
+        }
     }
 
     /// The bytes of a file that isn't on the web.

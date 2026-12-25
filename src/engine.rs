@@ -78,6 +78,8 @@ impl TransportOption for Repeats {
 
 tokio::task_local! {
     static BEFORE: State;
+    /// There while a connection's service has a mail.
+    static WITH_A_SERVICE: ();
 }
 
 /// Runs `sending` with the settings and connections as they were in `before`, whatever they are now:
@@ -87,6 +89,12 @@ pub(crate) async fn as_before<T>(before: State, sending: impl Future<Output = T>
 }
 
 async fn send(email: &Email) -> laravel::Result<SentMessage> {
+    if WITH_A_SERVICE.try_with(|()| ()).is_ok() {
+        return Err(laravel::Error::msg(
+            "a connection's service sent this mail with the application's mail, which goes through the connections \
+             again, so it was not sent",
+        ));
+    }
     let test: Option<Test> = email.option()?;
     let also = test.map(|test| test.connection);
     let place = log::Place::of_this_task().await?;
@@ -261,7 +269,6 @@ async fn through(
 
     let mut tried = Vec::with_capacity(named.len());
     for one in named {
-        letter.is_back();
         match attempt(mailer, one, &letter, turn).await {
             Ok(Taken { sent, left_out }) => {
                 if !left_out.is_empty() {
@@ -356,13 +363,18 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
         .connection
         .ok_or_else(|| Failure::not_now("The connection the mail settings name isn't there any more."))?;
     let (service, settings) = connection.ready(mailer).map_err(|why| Failure::not_now(why.said()))?;
-    let end = tokio::time::Instant::now() + turn.patience;
-    let _place = if turn.rank == Rank::Word {
+    let now = tokio::time::Instant::now;
+    let end = now() + turn.patience;
+    if !service.fetches_files {
+        letter.fetch(&mailer.lanes().files, turn.patience / 2).await?;
+    }
+    let place = if turn.rank == Rank::Word {
         None
     } else {
         let places = service.at_once(&settings)?;
         let is_first = turn.rank == Rank::First;
-        let place = mailer.gates().place(connection.id, places, is_first, turn.patience / 2);
+        let within = end.saturating_duration_since(now()) / 2;
+        let place = mailer.gates().place(connection.id, places, is_first, within);
 
         Some(place.await.ok_or_else(|| {
             Failure::busy(format!(
@@ -377,7 +389,10 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
             Ok(sent) => return Ok(taken(sent, letter, &service, &settings)),
             Err(failure) => failure,
         };
-        if !(failure.is_busy() && turn.rank != Rank::Ordinary) || tokio::time::Instant::now() + PAUSE * 2 > end {
+        if let Some(place) = place.as_ref().filter(|_| failure.is_busy()) {
+            place.rest();
+        }
+        if !(failure.is_busy() && turn.rank != Rank::Ordinary) || now() + PAUSE * 2 > end {
             return Err(failure
                 .without(letter.subject())
                 .without_secrets(service.secrets_in(&settings)));
@@ -415,8 +430,10 @@ async fn once(
     turn: Turn,
     end: tokio::time::Instant,
 ) -> Result<SentMessage, Failure> {
+    letter.is_back();
     let begun = tokio::time::Instant::now();
-    let sending = AssertUnwindSafe(async { service.send(settings, letter).await }).catch_unwind();
+    let sending = AssertUnwindSafe(WITH_A_SERVICE.scope((), async { service.send(settings, letter).await }));
+    let sending = sending.catch_unwind();
     let mut sending = std::pin::pin!(sending);
     let mut ended = tokio::time::timeout_at(end, &mut sending).await;
     if ended.is_err() && letter.is_out() && turn.rank != Rank::First {
@@ -425,18 +442,34 @@ async fn once(
         ended = tokio::time::timeout_at(begun + LONGEST_TRY, &mut sending).await;
     }
 
-    match ended {
-        Ok(Ok(ended)) => ended,
-        Ok(Err(_)) => Err(Failure::not_known(format!(
-            "{} broke down while it was sending, so the mail may have gone.",
-            service.label
-        ))),
-        Err(_) => Err(Failure::not_known(format!(
-            "{} didn't answer in {} seconds, so the mail may have gone.",
-            service.label,
-            begun.elapsed().as_secs()
-        ))),
+    let took = begun.elapsed().as_secs();
+    let label = &service.label;
+    let is_over = ended.is_err();
+    if let Ok(Ok(ended)) = ended {
+        return ended;
     }
+    if let Some(others) = letter.others() {
+        for address in others {
+            letter.left_out(
+                &address,
+                "There was no time left for this address, so it may not have got the mail.",
+            );
+        }
+        return Ok(SentMessage::default());
+    }
+
+    Err(match (is_over, letter.is_here()) {
+        (true, true) => Failure::not_now(format!(
+            "{label} didn't answer in {took} seconds, and the mail wasn't handed to it."
+        )),
+        (true, false) => Failure::not_known(format!(
+            "{label} didn't answer in {took} seconds, so the mail may have gone."
+        )),
+        (false, true) => Failure::not_now(format!("{label} broke down before the mail was handed to it.")),
+        (false, false) => Failure::not_known(format!(
+            "{label} broke down while it was sending, so the mail may have gone."
+        )),
+    })
 }
 
 /// How long each of `connections` has for a mail of `weight` bytes, when so much of the time is `gone`.

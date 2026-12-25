@@ -4,13 +4,18 @@
 //! can make the application send mail, by its contact form, say, could fill that room, and nobody's
 //! sign-in code would leave. Here each connection has as many places as its server takes, in each
 //! copy of the application, and all of them but one are for ordinary mails: a private mail, which is
-//! a code or a link somebody waits for, never stands behind more than the mail that is under way.
+//! a code or a link somebody waits for, stands behind no ordinary one. Where a connection has a single
+//! place, a private mail goes beside the one that has it: a server that takes no second call says so.
+//!
+//! Some services count by the second instead, and say so when they are asked too often. Then the
+//! ordinary mails rest for a second, and what the service takes next is for a private one.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 /// The most places a connection can have.
 pub(crate) const MOST_PLACES: usize = 100;
@@ -23,6 +28,9 @@ const MOST_WAITING: usize = 200;
 #[derive(Default)]
 pub(crate) struct Gates(Mutex<HashMap<i64, Arc<Gate>>>);
 
+/// How long the ordinary mails rest after the service was asked too often.
+const REST: Duration = Duration::from_secs(1);
+
 struct Gate {
     places: usize,
     all: Arc<Semaphore>,
@@ -30,25 +38,53 @@ struct Gate {
     /// in front of every ordinary one that comes after it.
     ordinary: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
+    /// Until when the ordinary mails rest.
+    rests: Mutex<Option<Instant>>,
 }
 
 /// A place at a connection, for as long as it is held.
 pub(crate) struct Place {
+    gate: Arc<Gate>,
     _of_all: OwnedSemaphorePermit,
     _of_ordinary: Option<OwnedSemaphorePermit>,
 }
 
+impl Place {
+    /// The service was asked too often.
+    pub(crate) fn rest(&self) {
+        *self.gate.rests() = Some(Instant::now() + REST);
+    }
+}
+
 impl Gate {
     fn new(places: usize) -> Self {
+        let all = places.max(2);
+
         Self {
             places,
-            all: Arc::new(Semaphore::new(places)),
-            ordinary: Arc::new(Semaphore::new(places.saturating_sub(1).max(1))),
+            all: Arc::new(Semaphore::new(all)),
+            ordinary: Arc::new(Semaphore::new(all - 1)),
             waiting: Arc::new(Semaphore::new(MOST_WAITING)),
+            rests: Mutex::default(),
         }
     }
 
-    async fn place(&self, is_first: bool) -> Option<Place> {
+    fn rests(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.rests.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until the ordinary mails have rested. One that is under way may make it longer.
+    async fn rested(&self) {
+        loop {
+            let until = *self.rests();
+            match until.filter(|until| *until > Instant::now()) {
+                Some(until) => tokio::time::sleep_until(until).await,
+                None => return,
+            }
+        }
+    }
+
+    async fn place(self: Arc<Self>, is_first: bool) -> Option<Place> {
         let of_ordinary = if is_first {
             None
         } else {
@@ -56,8 +92,14 @@ impl Gate {
             Some(Arc::clone(&self.ordinary).acquire_owned().await.ok()?)
         };
 
+        let of_all = Arc::clone(&self.all).acquire_owned().await.ok()?;
+        if !is_first {
+            self.rested().await;
+        }
+
         Some(Place {
-            _of_all: Arc::clone(&self.all).acquire_owned().await.ok()?,
+            gate: self,
+            _of_all: of_all,
             _of_ordinary: of_ordinary,
         })
     }
@@ -113,26 +155,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn at_a_connection_with_one_place_a_private_mail_is_next() {
-        let gates = Arc::new(Gates::default());
+    async fn at_a_connection_with_one_place_a_private_mail_goes_beside_the_others() {
+        let gates = Gates::default();
         let under_way = gates.place(1, 1, false, SOON).await.unwrap();
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let mut waiting = Vec::new();
-        for (name, is_first) in [("one", false), ("two", false), ("code", true)] {
-            let (gates, order) = (Arc::clone(&gates), Arc::clone(&order));
-            waiting.push(tokio::spawn(async move {
-                let place = gates.place(1, 1, is_first, Duration::from_secs(5)).await;
-                assert!(place.is_some());
-                order.lock().unwrap().push(name);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }));
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        assert!(gates.place(1, 1, false, SOON).await.is_none(), "one after the other");
+        let private = gates.place(1, 1, true, SOON).await;
+        assert!(private.is_some());
+        assert!(gates.place(1, 1, true, SOON).await.is_none(), "there is one beside it");
         drop(under_way);
-        for one in waiting {
-            one.await.unwrap();
-        }
-        assert_eq!(*order.lock().unwrap(), ["code", "one", "two"]);
+        assert!(gates.place(1, 1, false, SOON).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_service_that_was_asked_too_often_gets_private_mails_for_a_second() {
+        let gates = Gates::default();
+        let place = gates.place(1, 5, false, SOON).await.unwrap();
+        place.rest();
+        assert!(gates.place(1, 5, false, SOON).await.is_none());
+        assert!(gates.place(1, 5, true, SOON).await.is_some());
+        assert!(gates.place(2, 5, false, SOON).await.is_some(), "it is this one's alone");
+        assert!(gates.place(1, 5, false, REST * 2).await.is_some());
     }
 
     #[tokio::test]

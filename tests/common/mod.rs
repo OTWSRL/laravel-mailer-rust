@@ -88,6 +88,8 @@ pub enum Mood {
     Later,
     /// It took it, and nobody knows whether it went.
     Unsure,
+    /// It sends it on with the application's own mail.
+    GoesRound,
     /// It took it for the others and not for the first, and says why with the mail's own words and its key.
     LeavesOut,
     /// It will never take this mail, and says so with the mail's own words.
@@ -143,6 +145,9 @@ pub struct Outside {
     pub out: (usize, usize),
     /// A sender the pigeons carry nothing for.
     pub unwanted: Option<String>,
+    /// How many they carry in a second, and how many they were given since when.
+    pub in_a_second: Option<usize>,
+    pub given: Option<(std::time::Instant, usize)>,
     /// Whether they break down when they are asked how many they carry at once.
     pub cant_count: bool,
     /// How many judge what was typed at the moment, and the most there were.
@@ -294,7 +299,7 @@ impl Service for Pigeons {
                 Ok(Err(Problem::field("loft", "No pigeon knows that loft.")))
             }
             Mood::Well => Ok(Ok(())),
-            Mood::Refuses | Mood::LeavesOut => Ok(Err(Problem::form("The pigeons are on strike."))),
+            Mood::Refuses | Mood::LeavesOut | Mood::GoesRound => Ok(Err(Problem::form("The pigeons are on strike."))),
             Mood::Quotes => Ok(Err(Problem::field(
                 "whistle",
                 format!("Nobody hears {whistle} up here."),
@@ -339,8 +344,25 @@ impl Service for Pigeons {
         if self.world.state().unwanted.as_deref() == Some(letter.from().email()) {
             return Err(Failure::not_now("The pigeons don't know this sender."));
         }
+        {
+            let mut state = self.world.state();
+            if let Some(most) = state.in_a_second {
+                let (since, given) = match state.given {
+                    Some((since, given)) if since.elapsed() < Duration::from_secs(1) => (since, given + 1),
+                    _ => (std::time::Instant::now(), 1),
+                };
+                state.given = Some((since, given));
+                if given > most {
+                    return Err(Failure::busy("The pigeons carried enough for this second."));
+                }
+            }
+        }
         match mood {
             Mood::Well => {}
+            Mood::GoesRound => {
+                let sent = laravel::mail::to("ada@example.test").send(note("Round")).await;
+                return sent.map_err(|_| Failure::not_now("The pigeons flew in a circle."));
+            }
             Mood::LeavesOut => {
                 let first = letter
                     .to()
@@ -535,6 +557,13 @@ pub fn with_office(world: &World, office: &PostOffice) -> ApplicationBuilder {
         .with_env("MAILER_CA_FILE", office.authority.display().to_string())
 }
 
+/// The same with two, who speak without encryption.
+pub fn with_offices(world: &World, [one, other]: [&PostOffice; 2]) -> ApplicationBuilder {
+    let inside = format!("localhost:{},localhost:{}", one.port, other.port);
+
+    with(world).with_env("MAILER_HOSTS_INSIDE", inside)
+}
+
 // ── What is set up ──────────────────────────────────────────────────────────────────────────
 
 /// Stores a connection as the screen would, without its rules, and gives its id.
@@ -574,13 +603,17 @@ pub async fn loft(loft: &str) -> laravel::Result<i64> {
 
 /// A connection to the mail server `office` with `more` settings.
 pub async fn smtp(office: &PostOffice, more: Value, password: &str) -> laravel::Result<i64> {
+    smtp_called("Office", office, more, password).await
+}
+
+pub async fn smtp_called(name: &str, office: &PostOffice, more: Value, password: &str) -> laravel::Result<i64> {
     let mut settings =
         json!({ "host": "localhost", "port": office.port.to_string(), "encryption": "none", "user": "" });
     for (key, value) in more.as_object().unwrap() {
         settings[key] = value.clone();
     }
 
-    connection("Office", "smtp", settings, json!({ "password": password })).await
+    connection(name, "smtp", settings, json!({ "password": password })).await
 }
 
 /// Stores the settings as the screen would, without its rules.

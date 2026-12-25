@@ -55,6 +55,7 @@ impl Service for Mailgun {
     }
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+        letter.says_when();
         let domain = settings.get("domain");
         if !host::is_public_name(domain) {
             return Err(Failure::not_now(

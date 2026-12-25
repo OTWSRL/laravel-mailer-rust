@@ -375,6 +375,155 @@ async fn an_address_nobody_has_is_left_out_and_the_others_get_the_mail() -> lara
     .await
 }
 
+/// Whom a mail went to, each time it was taken, in the order of their names.
+fn whom(office: &PostOffice) -> Vec<String> {
+    let mut whom: Vec<String> = office.taken().into_iter().flat_map(|one| one.to).collect();
+    whom.sort();
+
+    whom
+}
+
+fn some(many: usize) -> Vec<String> {
+    (0..many).map(|nth| format!("{nth:02}@example.test")).collect()
+}
+
+/// Some servers take a few mails in one call, or tell one of the recipients to wait. Those who have the mail
+/// already must not get it twice, so nobody sends it again for the others.
+#[laravel::test]
+async fn whom_a_server_takes_nothing_for_yet_is_asked_for_again() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        for no in ["451 4.3.2 enough for one call", "421 4.7.0 enough for one call"] {
+            {
+                let mut state = office.state();
+                (state.most, state.in_a_call) = (Some(2), Some((4, no)));
+            }
+            mail::to(some(11)).send(note("To many")).await?;
+            assert_eq!(whom(&office), some(11), "{no}");
+            assert_eq!(entries().await?.pop().unwrap().problem, None);
+        }
+
+        {
+            let mut state = office.state();
+            (state.most, state.in_a_call) = (None, None);
+            state.not_yet = [("00@example.test", 1), ("02@example.test", 9)].into();
+        }
+        mail::to(some(4)).send(note("Some wait")).await?;
+        assert_eq!(whom(&office), ["00@example.test", "01@example.test", "03@example.test"]);
+        let problem = entries().await?.pop().unwrap().problem.unwrap_or_default();
+        assert!(
+            problem.contains("Not to 02@example.test: ") && problem.contains("SMTP 451"),
+            "{problem}"
+        );
+        assert_eq!(problem.matches("Not to").count(), 1, "{problem}");
+        let said = logged("some of its recipients");
+        assert!(said.iter().any(|line| line.contains("left_out=1")), "{said:?}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A mail to many takes its time. When there is no more, those who have it don't get it from the backup.
+#[laravel::test]
+async fn a_mail_that_went_to_some_in_time_goes_to_nobody_twice() -> laravel::Result<()> {
+    let world = World::default();
+    let (slow, other) = (PostOffice::open().await, PostOffice::open().await);
+    let app = with_offices(&world, [&slow, &other]).create();
+    app.scope(async || {
+        choose(
+            Some(smtp(&slow, json!({}), "").await?),
+            Some(smtp_called("Other", &other, json!({}), "").await?),
+        )
+        .await?;
+        {
+            let mut state = slow.state();
+            (state.most, state.pace) = (Some(1), Duration::from_millis(1_700));
+        }
+        // A private one isn't waited for longer than six seconds.
+        let code = note("To many").with(otwdesign_admin::mail::Private);
+        mail::to(some(6)).send(code).await?;
+        sleep(Duration::from_secs(2)).await;
+        let whom = whom(&slow);
+        assert!((3..=4).contains(&whom.len()), "{whom:?}");
+        assert_eq!(other.taken().len(), 0);
+        let entry = entries().await?.pop().unwrap();
+        let problem = entry.problem.unwrap_or_default();
+        assert_eq!(entry.status, "sent");
+        assert!(
+            problem.contains("05@example.test: ") && !problem.contains("01@example.test"),
+            "{problem}"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Nothing of the mail has left then, so it comes from the backup once, and the queue may try it again.
+#[laravel::test]
+async fn a_server_that_never_speaks_has_no_mail() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        let id = smtp(&office, json!({}), "").await?;
+        choose(Some(id), None).await?;
+        for step in ["GREETING", "DATA"] {
+            office.state().answers = [(step, "...")].into();
+            let code = note("Your code").with(otwdesign_admin::mail::Private);
+            let error = mail::to("ada@example.test").send(code).await.unwrap_err().to_string();
+            assert!(!error.contains("may have gone"), "{step}: {error}");
+            let entry = entries().await?.pop().unwrap();
+            assert_eq!(entry.status, "failed", "{step}");
+        }
+
+        // It says no, and never answers the goodbye.
+        let began = Instant::now();
+        office.state().answers = [("MAIL", "354 go on"), ("QUIT", "...")].into();
+        let error = send("Hello").await.unwrap_err().to_string();
+        assert!(
+            error.contains("out of turn") && began.elapsed() < Duration::from_secs(3),
+            "{error}"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// One customer's address in other letters keeps the mail from nobody but that customer.
+#[laravel::test]
+async fn an_address_in_letters_the_server_takes_none_of_is_left_out() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        mail::to("j\u{f6}rg@example.test")
+            .bcc("ada@example.test")
+            .send(note("Order"))
+            .await?;
+        assert_eq!(whom(&office), ["ada@example.test"]);
+        let problem = entries().await?.pop().unwrap().problem.unwrap_or_default();
+        assert!(
+            problem.contains("Not to j\u{f6}rg@example.test: ") && problem.contains("plain letters"),
+            "{problem}"
+        );
+        let error = mail::to("j\u{f6}rg@example.test")
+            .send(note("Order"))
+            .await
+            .unwrap_err();
+        assert!(laravel_queue::queue::delivery::refused(&error), "{error}");
+
+        Ok(())
+    })
+    .await
+}
+
 /// A mail server takes a few calls at once and turns the others away. A contact form, say, could take
 /// them all.
 #[laravel::test]
@@ -410,6 +559,69 @@ async fn a_flood_of_mails_never_takes_a_servers_every_call() -> laravel::Result<
         let (ordinary, private, ()) = tokio::join!(send("Contact"), private, theirs);
         assert!(ordinary.unwrap_err().to_string().contains("too many calls"));
         private?;
+
+        Ok(())
+    })
+    .await
+}
+
+/// One place is for ordinary mails then, and a slow server is no reason to leave a code behind it.
+#[laravel::test]
+async fn where_mails_go_one_at_a_time_a_code_goes_beside_them() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({ "at_once": "1" }), "").await?), None).await?;
+        office.state().pace = Duration::from_secs(3);
+        let code = async {
+            sleep(Duration::from_millis(300)).await;
+            let began = Instant::now();
+            let code = note("Your code").with(otwdesign_admin::mail::Private);
+            mail::to("ada@example.test").send(code).await.map(|_| began.elapsed())
+        };
+        let (one, two, code) = tokio::join!(send("One"), send("Two"), code);
+        assert!(code? < Duration::from_secs(4));
+        one?;
+        two?;
+        assert_eq!(office.state().here.1, 2, "ordinary ones go one after the other");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever may name a file's address may name one that never answers.
+#[laravel::test]
+async fn a_file_that_never_comes_keeps_no_other_mail_waiting() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let inside = format!("localhost:{},localhost:{port}", office.port);
+    let app = with(&world).with_env("MAILER_HOSTS_INSIDE", inside).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        let flood = futures_util::future::join_all((0..12).map(|_| async move {
+            let file = Attachment::from_url(format!("https://localhost:{port}/file.txt"));
+            mail::to("ada@example.test")
+                .send(note("Your export").attach(file))
+                .await
+        }));
+        let others = async {
+            sleep(Duration::from_millis(300)).await;
+            let began = Instant::now();
+            for _ in 0..5 {
+                send("Contact").await?;
+            }
+            Ok::<_, laravel::Error>(began.elapsed())
+        };
+        let (flood, others) = tokio::join!(flood, others);
+        assert!(others? < Duration::from_secs(2));
+        for sent in flood {
+            let why = sent.unwrap_err().to_string();
+            assert!(why.contains("file") && !why.contains("may have gone"), "{why}");
+        }
 
         Ok(())
     })

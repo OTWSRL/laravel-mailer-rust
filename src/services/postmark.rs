@@ -49,6 +49,7 @@ impl Service for Postmark {
     }
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+        letter.says_when();
         let request = http::client()
             .post("https://api.postmarkapp.com/email")
             .accept_json()

@@ -34,6 +34,7 @@ impl Service for Brevo {
     }
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+        letter.says_when();
         let request = http::client()
             .post("https://api.brevo.com/v3/smtp/email")
             .accept_json()

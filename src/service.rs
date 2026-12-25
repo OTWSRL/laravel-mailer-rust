@@ -38,6 +38,10 @@ const LANE: usize = 3;
 /// How long a service has to judge what was typed. Somebody waits for the form.
 const JUDGING: Duration = Duration::from_secs(5);
 
+/// How many mails with files on the web are under way at once, in each copy of the application. Each keeps up
+/// to 25 megabytes in memory until it is sent.
+const FETCHING: usize = 4;
+
 /// How many judgements of one service are under way at once, with those that nobody waits for any more. One
 /// that blocks its thread can't be ended, and the threads are those that passwords are hashed on.
 const JUDGES: usize = 4;
@@ -126,13 +130,23 @@ pub trait Service: Send + Sync + 'static {
         AT_ONCE
     }
 
+    /// Whether the service is given the addresses of a mail's files on the web and fetches them by itself, from
+    /// [`Letter::attachments`]. For every other one they are fetched before its turn.
+    fn fetches_files(&self) -> bool {
+        false
+    }
+
     /// Sends one mail.
     ///
     /// It has a few seconds, more for a mail with large files, and is dropped after that: the
     /// backup connection has to have its turn while somebody still waits. Say
     /// [`Letter::handing_over`] right before the mail itself leaves: an answer to a mail that is out
-    /// of the house is waited for longer. Nothing is held while it works, and one that panics is a
+    /// of the house is waited for longer. Say [`Letter::says_when`] first of all, so that a mail which never
+    /// left counts as one. Nothing is held while it works, and one that panics is a
     /// failure like another. Wait, never block the thread: it is everybody's.
+    ///
+    /// Send it yourself. A mail that you send with the application's mail comes round to the connections, and
+    /// they refuse it.
     ///
     /// Say how a failure ended with [`Failure::refused`], [`Failure::not_now`], [`Failure::busy`] or
     /// [`Failure::not_known`]. Don't write the mail or the settings into a log.
@@ -471,6 +485,7 @@ pub(crate) struct Offered {
     pub(crate) label: String,
     pub(crate) fields: Vec<Field>,
     pub(crate) free: Vec<String>,
+    pub(crate) fetches_files: bool,
     works: Box<dyn Works>,
     judges: Arc<Semaphore>,
 }
@@ -482,6 +497,7 @@ impl Offered {
             label: service.label().to_owned(),
             fields: service.fields(),
             free: service.free().iter().map(|key| (*key).to_owned()).collect(),
+            fetches_files: service.fetches_files(),
             works: Box::new(service),
             judges: Arc::new(Semaphore::new(JUDGES)),
         }
@@ -593,6 +609,8 @@ pub(crate) struct Lanes {
     pub(crate) settings: Lane,
     /// The entries of the log.
     pub(crate) entries: Lane,
+    /// Not of the database: the mails whose files are fetched from the web.
+    pub(crate) files: Arc<Semaphore>,
 }
 
 impl Default for Lanes {
@@ -600,6 +618,7 @@ impl Default for Lanes {
         Self {
             settings: Lane::new(LANE),
             entries: Lane::new(LANE),
+            files: Arc::new(Semaphore::new(FETCHING)),
         }
     }
 }

@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::post_office::PostOffice;
 use common::*;
@@ -433,6 +433,54 @@ async fn an_own_mailer_that_comes_round_to_the_connections_ends() -> laravel::Re
         send("Round").await?;
         assert_eq!(world.brought_by(), ["own"], "its other members have their turn");
         assert_ne!(reaches_people().await, Reach::People);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A service may send with the application's mail, which is these connections.
+#[laravel::test]
+async fn a_service_that_sends_through_the_connections_itself_is_told_no() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), Some(loft("Barn").await?)).await?;
+        world.loft("Coop", Mood::GoesRound);
+        let began = Instant::now();
+        send("Round").await?;
+        assert_eq!((world.brought_by(), world.asked()), (vec!["Barn".to_owned()], 2));
+        assert!(began.elapsed() < Duration::from_secs(1));
+
+        Ok(())
+    })
+    .await
+}
+
+/// Some services count what they take in a second, and a flood takes all of it.
+#[laravel::test]
+async fn a_code_gets_through_a_flood_at_a_service_that_counts_by_the_second() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        world.state().in_a_second = Some(2);
+        let flood = futures_util::future::join_all((0..200).map(|nth| async move {
+            tokio::time::sleep(Duration::from_millis(50 * nth)).await;
+            send("Contact").await.is_ok()
+        }));
+        let codes = futures_util::future::join_all((1..8).map(|nth| async move {
+            tokio::time::sleep(Duration::from_millis(1_130 * nth)).await;
+            let began = Instant::now();
+            let sent = mail::to("ada@example.test").send(note("Your code").with(Private)).await;
+
+            (sent.is_ok(), began.elapsed())
+        }));
+        let (flood, codes) = tokio::join!(flood, codes);
+        for (is_sent, after) in &codes {
+            assert!(*is_sent && *after < Duration::from_secs(4), "{codes:?}");
+        }
+        assert!(flood.iter().filter(|is_sent| **is_sent).count() > 5, "the others go on");
 
         Ok(())
     })

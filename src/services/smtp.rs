@@ -34,6 +34,9 @@ const AT_ONCE: usize = 3;
 /// How long a goodbye is waited for, once the mail is taken.
 const GOODBYE: Duration = Duration::from_millis(500);
 
+/// How long a server is left alone before it is called again for the rest of a mail's recipients.
+const BETWEEN_CALLS: Duration = Duration::from_millis(500);
+
 pub(super) struct Smtp;
 
 impl Service for Smtp {
@@ -78,7 +81,8 @@ impl Service for Smtp {
                 .help("For a mailbox with two-step sign-in, an app password made for it."),
             Field::text("at_once", "Emails at once").max(3).help(
                 "How many the server is given at the same time by each copy of this site. Empty means 3, which every \
-                 server takes. More of them wait for a moment, and one place is kept for sign-in codes.",
+                 server takes. More of them wait for a moment, and one place is kept for sign-in codes. With 1, a code \
+                 goes beside the email that is under way.",
             ),
         ]
     }
@@ -110,6 +114,7 @@ impl Service for Smtp {
         let server = Server::read(settings, &config::inside()).map_err(|_| {
             Failure::not_now("This connection's settings can't be used any more. Open it and save it again.")
         })?;
+        letter.says_when();
         let mail = Outgoing::of(letter).await?;
         let addresses = host::addresses(&server.host, server.port).await.ok_or_else(|| {
             Failure::not_now("The mail server couldn't be reached: its name leads nowhere this site may go.")
@@ -290,37 +295,127 @@ struct Outgoing<'a> {
 
 impl<'a> Outgoing<'a> {
     async fn of(letter: &'a Letter<'a>) -> Result<Self, Failure> {
-        let read = |address: &laravel::mail::Address| {
-            address
-                .email()
-                .parse::<Address>()
-                .map_err(|_| Failure::refused("An address of this mail isn't one a mail server takes."))
-        };
+        let read = |address: &laravel::mail::Address| address.email().parse::<Address>();
+        let from =
+            read(letter.from()).map_err(|_| Failure::refused("The sender's address isn't one a mail server takes."))?;
+        let mut to = Vec::new();
+        for address in letter.recipients() {
+            match read(address) {
+                Ok(address) => to.push(address),
+                Err(_) => letter.left_out(address.email(), "It isn't an address a mail server takes."),
+            }
+        }
+        if to.is_empty() {
+            return Err(Failure::refused("No address of this mail is one a mail server takes."));
+        }
 
         Ok(Self {
             letter,
-            from: read(letter.from())?,
-            to: letter.recipients().map(read).collect::<Result<_, _>>()?,
+            from,
+            to,
             mime: letter.to_mime().await?,
         })
     }
+}
 
-    fn has_other_letters(&self) -> bool {
-        std::iter::once(&self.from)
-            .chain(&self.to)
-            .any(|address| !address.to_string().is_ascii())
+/// Whether an address needs a server that takes others than plain letters and digits.
+fn has_other_letters(address: &Address) -> bool {
+    !address.to_string().is_ascii()
+}
+
+/// How far a mail has come, over all the calls it takes.
+struct Way<'a> {
+    mail: &'a Outgoing<'a>,
+    /// Whom the server wasn't asked about yet.
+    rest: Vec<Address>,
+    /// Whom it took nothing for yet, and why.
+    waiting: Vec<(Address, Failure)>,
+    /// Whom it takes nothing for.
+    left_out: Vec<Failure>,
+    /// How many have the mail.
+    reached: usize,
+}
+
+impl<'a> Way<'a> {
+    fn of(mail: &'a Outgoing<'a>) -> Self {
+        Self {
+            mail,
+            rest: mail.to.clone(),
+            waiting: Vec::new(),
+            left_out: Vec::new(),
+            reached: 0,
+        }
+    }
+
+    /// The server took nothing for `address`. For now, or for as long as this try lasts.
+    fn missed(&mut self, address: Address, why: Failure, is_for_now: bool) {
+        if is_for_now {
+            self.waiting.push((address, why));
+        } else {
+            self.mail.letter.left_out(address.as_ref(), why.why());
+            self.left_out.push(why);
+        }
+    }
+
+    /// The server has the mail for `many` more. From here on nobody may send it to all of them again.
+    fn reached(&mut self, many: usize) {
+        self.reached += many;
+        let others = self.rest.iter().chain(self.waiting.iter().map(|(address, _)| address));
+        self.mail.letter.went_to_all_but(others.map(AsRef::as_ref));
+    }
+
+    /// Nothing more comes of those that aren't through yet.
+    fn end(mut self, why: Option<&Failure>) -> Result<SentMessage, Failure> {
+        for (address, why) in std::mem::take(&mut self.waiting) {
+            self.missed(address, why, false);
+        }
+        if let Some(why) = why {
+            for address in std::mem::take(&mut self.rest) {
+                self.missed(address, why.clone(), false);
+            }
+        }
+
+        if self.reached > 0 {
+            Ok(SentMessage::default())
+        } else {
+            Err(nobody_taken(self.left_out))
+        }
     }
 }
 
-/// Says everything a mail server is told, one thing after the other. Each step says for itself
-/// what it means when it fails: up to the mail's own text nothing was handed over.
+/// Brings a mail to a mail server. One call does for most. A server that takes only so many mails in one,
+/// or that wants to be asked again for one of the recipients, is called again for those, as long as each
+/// call reaches somebody: the others have the mail already, so nobody can send it once more for all.
 async fn deliver(
     server: &Server,
     addresses: &[std::net::SocketAddr],
     mail: &Outgoing<'_>,
 ) -> Result<SentMessage, Failure> {
+    let mut way = Way::of(mail);
+    loop {
+        let before = way.reached;
+        if let Err(failure) = a_call(server, addresses, &mut way).await {
+            if way.reached == 0 {
+                return Err(failure);
+            }
+            if way.reached == before {
+                return way.end(Some(&failure));
+            }
+        }
+        if way.rest.is_empty() && way.waiting.is_empty() || way.reached == before {
+            return way.end(None);
+        }
+        way.rest
+            .extend(std::mem::take(&mut way.waiting).into_iter().map(|(address, _)| address));
+        tokio::time::sleep(BETWEEN_CALLS).await;
+    }
+}
+
+/// Says everything a mail server is told in one call, one thing after the other. Each step says for
+/// itself what it means when it fails: up to the mail's own text nothing was handed over.
+async fn a_call(server: &Server, addresses: &[std::net::SocketAddr], way: &mut Way<'_>) -> Result<(), Failure> {
     // Who is calling, by a name that is this site's own.
-    let hello = ClientId::Domain(mail.from.domain().to_owned());
+    let hello = ClientId::Domain(way.mail.from.domain().to_owned());
     let from_the_start = match server.encryption {
         Encryption::Tls => Some(server.tls().await?),
         _ => None,
@@ -329,9 +424,10 @@ async fn deliver(
         .await
         .map_err(|error| before_the_mail(&error))?;
 
+    // Where a call ends with a failure below, the connection is dropped without a goodbye. One that is
+    // said is waited for, and a server that doesn't answer it would keep the backup waiting.
     if server.encryption == Encryption::StartTls {
         if !smtp.can_starttls() {
-            smtp.abort().await;
             return Err(Failure::not_now(
                 "The mail server offers no encryption on this port, so nothing was sent to it.",
             ));
@@ -347,99 +443,104 @@ async fn deliver(
             .map_err(|error| at_sign_in(&error))?;
     }
 
-    let mut options = Vec::new();
-    if mail.has_other_letters() {
-        if !smtp.server_info().supports_feature(Extension::SmtpUtfEight) {
-            smtp.abort().await;
-            return Err(Failure::refused(
-                "The mail server takes only addresses in plain letters and digits, and this mail has another.",
-            ));
-        }
-        options.push(MailParameter::SmtpUtfEight);
-    }
-    if !mail.mime.is_ascii() && smtp.server_info().supports_feature(Extension::EightBitMime) {
-        options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
-    }
-
-    let mut rest: &[Address] = &mail.to;
-    let mut left_out = Vec::new();
-    let mut is_sent = false;
-    // One round for most mails. A server that takes only so many recipients at a time is given the
-    // same mail again for the others.
-    while !rest.is_empty() {
-        match a_round(&mut smtp, mail, &options, rest, &mut left_out).await {
-            Ok(asked) => {
-                is_sent |= asked.is_taken;
-                rest = &rest[asked.recipients..];
-            }
-            // Some have it already, and must not get it from the backup as well.
-            Err(failure) if is_sent => {
-                left_out.extend(rest.iter().map(|address| (address.clone(), failure.clone())));
-                break;
-            }
-            Err(failure) => return Err(failure),
-        }
+    let options = options(&smtp, way)?;
+    while !way.rest.is_empty() {
+        a_round(&mut smtp, &options, way).await?;
     }
     // What becomes of the goodbye is nobody's concern.
     let _ = tokio::time::timeout(GOODBYE, smtp.quit()).await;
-    if !is_sent {
-        return Err(nobody_taken(left_out));
-    }
-    for (address, why) in &left_out {
-        mail.letter.left_out(address.as_ref(), why.why());
-    }
 
-    Ok(SentMessage::default())
+    Ok(())
 }
 
-/// What came of one round.
-struct Round {
-    /// How many of the recipients the server was asked about.
-    recipients: usize,
-    /// Whether it took the mail for one of them.
-    is_taken: bool,
+/// What is said of the mail before the server takes it. Whoever it can't reach through this server is
+/// left out.
+fn options(smtp: &AsyncSmtpConnection, way: &mut Way<'_>) -> Result<Vec<MailParameter>, Failure> {
+    let mut options = Vec::new();
+    let is_other = has_other_letters(&way.mail.from) || way.rest.iter().any(has_other_letters);
+    if is_other && smtp.server_info().supports_feature(Extension::SmtpUtfEight) {
+        options.push(MailParameter::SmtpUtfEight);
+    } else if is_other {
+        let no = |whose: &str| {
+            Failure::refused(format!(
+                "The mail server takes only addresses in plain letters and digits, and {whose} has another."
+            ))
+        };
+        if has_other_letters(&way.mail.from) {
+            return Err(no("the sender's"));
+        }
+        let (others, plain) = std::mem::take(&mut way.rest).into_iter().partition(has_other_letters);
+        way.rest = plain;
+        for address in others {
+            way.missed(address, no("this one"), false);
+        }
+    }
+    if !way.mail.mime.is_ascii() && smtp.server_info().supports_feature(Extension::EightBitMime) {
+        options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+    }
+
+    Ok(options)
 }
 
-/// Hands the server the mail for as many of `recipients` as it takes at a time, one after the other.
-/// Those it doesn't take go into `left_out` with the reason: whoever writes a wrong address into a form
-/// must not keep the mail from everybody else it goes to.
-async fn a_round(
-    smtp: &mut AsyncSmtpConnection,
-    mail: &Outgoing<'_>,
-    options: &[MailParameter],
-    recipients: &[Address],
-    left_out: &mut Vec<(Address, Failure)>,
-) -> Result<Round, Failure> {
-    let from = Mail::new(Some(mail.from.clone()), options.to_vec());
+/// Hands the server the mail for as many of the rest as it takes at a time, one after the other. Those it
+/// doesn't take are left out with the reason: whoever writes a wrong address into a form must not keep the
+/// mail from everybody else it goes to.
+async fn a_round(smtp: &mut AsyncSmtpConnection, options: &[MailParameter], way: &mut Way<'_>) -> Result<(), Failure> {
+    let from = Mail::new(Some(way.mail.from.clone()), options.to_vec());
     let answer = smtp.command(from).await.map_err(|error| before_the_mail(&error))?;
     if !is_yes(&answer) {
-        return Err(out_of_turn(smtp).await);
+        return Err(out_of_turn());
     }
 
-    let mut asked = 0;
-    let mut taken = 0;
-    for address in recipients {
+    let mut taken = Vec::new();
+    let mut ended = Ok(());
+    while let Some(address) = way.rest.first().cloned() {
         match smtp.command(Rcpt::new(address.clone(), Vec::new())).await {
-            Ok(answer) if is_yes(&answer) => taken += 1,
-            Ok(_) => return Err(out_of_turn(smtp).await),
-            Err(error) if error.status().is_none() => return Err(before_the_mail(&error)),
+            Ok(answer) if is_yes(&answer) => taken.push(address),
+            Ok(_) => ended = Err(out_of_turn()),
+            // Such as a call that ends here. Without a number the connection broke.
+            Err(error) if matches!(error.status().map(u16::from), None | Some(421)) => {
+                ended = Err(before_the_mail(&error));
+            }
             // It takes no more of them at a time.
-            Err(error) if taken > 0 && error.status().map(u16::from) == Some(452) => break,
-            Err(error) => left_out.push((address.clone(), at_an_address(&error))),
+            Err(error) if !taken.is_empty() && error.status().map(u16::from) == Some(452) => break,
+            Err(error) => way.missed(address, at_an_address(&error), error.is_transient()),
         }
-        asked += 1;
+        if ended.is_err() {
+            break;
+        }
+        way.rest.remove(0);
     }
-    let round = Round {
-        recipients: asked,
-        is_taken: taken > 0,
-    };
-    if taken == 0 {
-        return Ok(round);
+    if ended.is_ok() && taken.is_empty() {
+        return Ok(());
     }
 
+    let mail = way.mail;
+    let handed = match ended {
+        Ok(()) => the_text(smtp, mail).await,
+        Err(failure) => Err(failure),
+    };
+    match handed {
+        Ok(()) => {
+            way.reached(taken.len());
+            Ok(())
+        }
+        Err(failure) => {
+            // Whoever may have it isn't sent it again, and a text it refuses is refused for the next, too.
+            let is_for_now = failure.end() == End::NotNow;
+            for address in taken {
+                way.missed(address, failure.clone(), is_for_now);
+            }
+            Err(failure)
+        }
+    }
+}
+
+/// Hands over the mail's own text, for those the server said yes to.
+async fn the_text(smtp: &mut AsyncSmtpConnection, mail: &Outgoing<'_>) -> Result<(), Failure> {
     let go = smtp.command(Data).await.map_err(|error| before_the_mail(&error))?;
     if !go.has_code(354) {
-        return Err(out_of_turn(smtp).await);
+        return Err(out_of_turn());
     }
     mail.letter.handing_over();
     let answer = smtp.message(mail.mime).await.map_err(|error| after_the_mail(&error))?;
@@ -449,7 +550,7 @@ async fn a_round(
         ));
     }
 
-    Ok(round)
+    Ok(())
 }
 
 /// Whether the server took the sender or a recipient.
@@ -460,21 +561,19 @@ fn is_yes(answer: &Response) -> bool {
 /// The server's answers don't belong to what it was asked. It would read the mail as commands, on the
 /// connection this site signed in to, and they would be whatever a stranger wrote into the mail. So
 /// nothing more is said to it.
-async fn out_of_turn(smtp: &mut AsyncSmtpConnection) -> Failure {
-    smtp.abort().await;
-
+fn out_of_turn() -> Failure {
     Failure::not_now("The mail server answered out of turn, so the mail wasn't handed to it.")
 }
 
 /// Why the mail went to nobody. It is refused for good only when each address was.
-fn nobody_taken(left_out: Vec<(Address, Failure)>) -> Failure {
-    let mut left_out = left_out.into_iter().map(|(_, failure)| failure);
-    let first = left_out
+fn nobody_taken(why: Vec<Failure>) -> Failure {
+    let mut why = why.into_iter();
+    let first = why
         .next()
         .unwrap_or_else(|| Failure::refused("The mail goes to nobody."));
 
     if first.end() == End::Refused {
-        left_out.find(|failure| failure.end() != End::Refused).unwrap_or(first)
+        why.find(|failure| failure.end() != End::Refused).unwrap_or(first)
     } else {
         first
     }

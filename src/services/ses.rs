@@ -80,6 +80,7 @@ impl Service for Ses {
     }
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+        letter.says_when();
         let region = settings.get("region");
         if !is_region(region) {
             return Err(Failure::not_now(

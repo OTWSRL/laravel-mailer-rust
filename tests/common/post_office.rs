@@ -58,6 +58,10 @@ pub struct Office {
     pub most: Option<usize>,
     /// The addresses there is nobody at.
     pub nobody: Vec<&'static str>,
+    /// How many recipients it takes in one call, and what it says to a mail after them.
+    pub in_a_call: Option<(usize, &'static str)>,
+    /// The addresses it takes nothing for as often as it says there.
+    pub not_yet: HashMap<&'static str, usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -180,6 +184,8 @@ struct Talk {
     user: Option<String>,
     from: String,
     to: Vec<String>,
+    /// How many recipients it took in this call.
+    so_far: usize,
 }
 
 impl Talk {
@@ -190,6 +196,7 @@ impl Talk {
             user: None,
             from: String::new(),
             to: Vec::new(),
+            so_far: 0,
         }
     }
 
@@ -245,23 +252,32 @@ impl Talk {
                 "AUTH" => self.signs_in(&mut stream, &line).await,
                 "MAIL" => {
                     self.from = between(&line);
-                    self.says(&mut stream, "MAIL", "250 ok").await
+                    let in_a_call = held(&self.office).in_a_call;
+                    match in_a_call.filter(|(most, _)| self.so_far >= *most) {
+                        Some((_, no)) => self.says(&mut stream, "ENOUGH", no).await && !no.starts_with("421"),
+                        None => self.says(&mut stream, "MAIL", "250 ok").await,
+                    }
                 }
                 "RCPT" => {
                     let to = between(&line);
-                    let (is_somebody, is_room) = {
-                        let office = held(&self.office);
+                    let (is_early, is_somebody, is_room) = {
+                        let mut office = held(&self.office);
+                        let not_yet = office.not_yet.get_mut(to.as_str()).filter(|times| **times > 0);
                         (
+                            not_yet.map(|times| *times -= 1).is_some(),
                             !office.nobody.contains(&to.as_str()),
                             office.most.is_none_or(|most| self.to.len() < most),
                         )
                     };
-                    if !is_somebody {
+                    if is_early {
+                        self.says(&mut stream, "EARLY", "451 4.7.1 come back later").await
+                    } else if !is_somebody {
                         self.says(&mut stream, "NOBODY", "550 5.1.1 nobody is there").await
                     } else if !is_room {
                         self.says(&mut stream, "MORE", "452 4.5.3 too many recipients").await
                     } else {
                         self.to.push(to);
+                        self.so_far += 1;
                         self.says(&mut stream, "RCPT", "250 ok").await
                     }
                 }

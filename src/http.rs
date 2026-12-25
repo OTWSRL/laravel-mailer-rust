@@ -35,9 +35,18 @@ const REST: Duration = Duration::from_secs(2);
 
 static CLIENT: LazyLock<Client> = LazyLock::new(|| of(Names::Known));
 
+/// Who named an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// Whoever runs the site, in a connection.
+    Person,
+    /// Whoever wrote the mail.
+    Mail,
+}
+
 /// The client for addresses that somebody names, for each list of servers that are one's own. An
-/// application has one list for as long as it runs.
-static TO_NAMED: Mutex<Vec<(Inside, Client)>> = Mutex::new(Vec::new());
+/// application has one list for as long as it runs, and that list without one of its servers.
+static TO_NAMED: Mutex<Vec<(Inside, By, Client)>> = Mutex::new(Vec::new());
 
 fn of(names: Names) -> Client {
     let names = Arc::new(names);
@@ -49,13 +58,17 @@ fn of(names: Names) -> Client {
 
 /// Without the proxy an application may have in its environment: that one would look the name up itself,
 /// and might be led elsewhere than where this side looked.
-fn to_named(inside: Inside) -> Client {
+fn to_named(inside: Inside, by: By) -> Client {
     let mut clients = TO_NAMED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, client)) = clients.iter().find(|(of, _)| *of == inside) {
+    if let Some((.., client)) = clients.iter().find(|(of, whose, _)| *of == inside && *whose == by) {
         return client.clone();
     }
-    let client = of(Names::Named(inside.clone())).configure_transport(reqwest::ClientBuilder::no_proxy);
-    clients.push((inside, client.clone()));
+    let names = match by {
+        By::Person => Names::Named(inside.clone()),
+        By::Mail => Names::Strange(inside.clone()),
+    };
+    let client = of(names).configure_transport(reqwest::ClientBuilder::no_proxy);
+    clients.push((inside, by, client.clone()));
 
     client
 }
@@ -81,18 +94,19 @@ pub fn client() -> &'static Client {
 /// Fails when `url` isn't an address on the web, or names a server that may not be asked. Which names
 /// lead where inside is said in the application's log and not in the failure.
 pub fn client_to(url: &str) -> Result<Client, Failure> {
-    let inside = config::inside();
-    let parsed = reqwest::Url::parse(url).ok();
-    let may_be_asked = parsed.is_some_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && url
-                .host_str()
-                .zip(url.port_or_known_default())
-                .is_some_and(|(host, port)| host::may_be_asked(host, port, &inside))
-    });
+    client_for(url, By::Person)
+}
 
-    may_be_asked
-        .then(|| to_named(inside))
+fn client_for(url: &str, by: By) -> Result<Client, Failure> {
+    let inside = config::inside();
+    let called = reqwest::Url::parse(url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .and_then(|url| Some((url.host_str()?.to_owned(), url.port_or_known_default()?)))
+        .filter(|(host, port)| host::may_be_asked(host, *port, &inside));
+
+    called
+        .map(|(host, port)| to_named(inside.at(&host, port), by))
         .ok_or_else(|| Failure::not_now("The address that is to be asked leads nowhere this site may go."))
 }
 
@@ -239,7 +253,7 @@ pub(crate) async fn file(url: &str, most: usize) -> Result<Option<Vec<u8>>, Fail
     let unread = || Failure::not_now("A file that goes with the mail couldn't be fetched from its address.");
     let mut url = reqwest::Url::parse(url).map_err(|_| unread())?;
     for _ in 0..=MOST_MOVES {
-        let answer = client_to(url.as_str())?
+        let answer = client_for(url.as_str(), By::Mail)?
             .get(url.as_str())
             .redact_url()
             .stream()
