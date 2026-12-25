@@ -391,6 +391,7 @@ fn some(many: usize) -> Vec<String> {
 /// already must not get it twice, so nobody sends it again for the others.
 #[laravel::test]
 async fn whom_a_server_takes_nothing_for_yet_is_asked_for_again() -> laravel::Result<()> {
+    keep_the_log();
     let world = World::default();
     let office = PostOffice::open().await;
     let app = with_office(&world, &office).create();
@@ -405,6 +406,19 @@ async fn whom_a_server_takes_nothing_for_yet_is_asked_for_again() -> laravel::Re
             assert_eq!(whom(&office), some(11), "{no}");
             assert_eq!(entries().await?.pop().unwrap().problem, None);
         }
+        // Whom it may have taken the mail for is asked for no more, and the others are.
+        {
+            let mut state = office.state();
+            (state.in_a_call, state.silent_at) = (None, Some(2));
+        }
+        mail::to(some(6)).send(note("To many")).await?;
+        assert_eq!(whom(&office), some(6));
+        let problem = entries().await?.pop().unwrap().problem.unwrap_or_default();
+        assert!(
+            problem.contains("Not to 02@example.test, 03@example.test: ") && problem.contains("may have gone"),
+            "{problem}"
+        );
+        office.state().silent_at = None;
         // One that ends the call at an address has had too many calls, and says nothing of that address.
         office.state().answers = [("RCPT", "421 4.7.0 enough")].into();
         let why = mail::to(some(3)).send(note("To many")).await.unwrap_err().to_string();

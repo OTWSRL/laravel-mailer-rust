@@ -62,6 +62,8 @@ pub struct Office {
     pub in_a_call: Option<(usize, &'static str)>,
     /// The addresses it takes nothing for as often as it says there.
     pub not_yet: HashMap<&'static str, usize>,
+    /// The mail it takes and then breaks off without a word, counted from one.
+    pub silent_at: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -322,13 +324,17 @@ impl Talk {
             .get("TEXT")
             .is_some_and(|answer| answer.starts_with(['4', '5']));
         if !refuses {
-            held(&self.office).taken.push(Taken {
+            let mut office = held(&self.office);
+            office.taken.push(Taken {
                 from: self.from.clone(),
                 to: std::mem::take(&mut self.to),
                 mime: String::from_utf8_lossy(&mime).replace("\r\n..", "\r\n."),
                 user: self.user.clone(),
                 encrypted: self.encrypted,
             });
+            if office.silent_at == Some(office.taken.len()) {
+                return false;
+            }
         }
 
         self.says(stream, "TEXT", "250 taken").await
