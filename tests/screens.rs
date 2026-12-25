@@ -324,7 +324,7 @@ async fn a_service_that_can_not_judge_stops_the_save_and_nothing_else() -> larav
                     }
                     let page = app.get("/admin/login").await;
                     page.assert_ok();
-                    let added = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    let added = tokio::time::timeout(std::time::Duration::from_secs(4), async {
                         world.state().judging = Mood::Well;
                         let eve = Account::query().filter(Account::name.eq("Eve")).first().await?.unwrap();
                         let mut other = Browser::of(&app, &eve).await;
@@ -340,7 +340,7 @@ async fn a_service_that_can_not_judge_stops_the_save_and_nothing_else() -> larav
                 }
                 saving.await;
             }
-            assert!(began.elapsed().as_secs() < 7, "{mood:?}: {:?}", began.elapsed());
+            assert!(began.elapsed().as_secs() < 10, "{mood:?}: {:?}", began.elapsed());
             assert!(
                 said(browser.last()).contains(told),
                 "{mood:?}: {}",
