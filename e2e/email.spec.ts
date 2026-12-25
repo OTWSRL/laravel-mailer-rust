@@ -213,8 +213,7 @@ test('a private mail keeps neither its subject nor its text', async ({ page }) =
     });
     expect(answer.ok()).toBe(true);
     await page.goto('/admin/email-log');
-    const first = page.locator('tbody tr').first();
-    await expect(first).toContainText('Private email');
+    const first = page.locator('tbody tr', { hasText: 'Private email' }).first();
     await expect(first).toContainText('guest@example.test');
     await first.getByRole('link', { name: 'Private email' }).click();
     await expect(page.getByText('guest@example.test')).toBeVisible();
@@ -252,7 +251,8 @@ test('nothing leaves the site while "Do not send any email" is on', async ({ pag
     await page.goto('/admin/email-connections');
     await expect(alert(page)).toContainText('no email leaves this site');
     await page.goto('/admin/email-log');
-    await expect(page.locator('tbody tr').first()).toContainText('Not sent on purpose');
+    // The notice about the changed settings may have come in after it.
+    await expect(page.locator('tbody tr', { hasText: subject })).toContainText('Not sent on purpose');
     await settings(page, () => page.getByLabel('Do not send any email').uncheck());
 });
 
