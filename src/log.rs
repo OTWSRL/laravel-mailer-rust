@@ -1,8 +1,43 @@
 //! The email log: who was sent what, and whether it went.
+//!
+//! One row stands for one mail, however often the queue tried it. What the mail said is kept only
+//! when somebody switched that on, in a table of its own, and never for a mail that is private or
+//! that carries what lets its reader in.
 
-use laravel::mail::Email;
+use laravel::db::{self, Builder, col, values};
+use laravel::mail::{Address, Email, Message, SentMessage};
+use laravel::time::ToSpan;
+use otwdesign_admin::mail::Private;
+use serde::{Deserialize, Serialize};
 
-use crate::store::Choices;
+use crate::engine::Repeats;
+use crate::names::MAILER;
+use crate::service::{cleaned, in_a_line};
+use crate::store::{self, Choices, now};
+use crate::{sweep, token};
+
+pub(crate) const LOG: &str = "mailer_log";
+pub(crate) const CONTENTS: &str = "mailer_contents";
+
+/// The most recipients an entry names. A mail with more says how many more there were.
+const MOST_NAMED: usize = 100;
+
+/// The most a kept content weighs, in bytes, with its headers and addresses.
+const MOST_KEPT: usize = 200_000;
+
+/// How long a mail waits for its entry to be written, in seconds. Whoever waits for a sign-in code
+/// waits for this too, on top of the time the connections have.
+const WRITING: i64 = 2;
+
+/// How long an entry may take that nobody waits for, in seconds: the caller's transaction, which on
+/// SQLite holds the whole database, has to end first.
+const WRITING_BEHIND: i64 = 15;
+
+/// Every so many entries the old ones are looked for, for an application that runs no scheduler.
+const SWEEPS_EVERY: i64 = 100;
+
+/// How long after a mail was sent again it can be sent again once more, in seconds.
+const BETWEEN: i64 = 30;
 
 /// How a mail ended, as the log keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +49,93 @@ pub(crate) enum Status {
     Unsure,
     /// The settings say that nothing is sent.
     Stopped,
+}
+
+impl Status {
+    pub(crate) const ALL: [Self; 4] = [Self::Sent, Self::Failed, Self::Unsure, Self::Stopped];
+
+    /// Its name in the database and in an address.
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Failed => "failed",
+            Self::Unsure => "unsure",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// What a person reads.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Sent => "Sent",
+            Self::Failed => "Failed",
+            Self::Unsure => "Not known",
+            Self::Stopped => "Not sent on purpose",
+        }
+    }
+
+    pub(crate) fn of(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|status| status.key() == key)
+    }
+}
+
+/// Whether what a mail said is kept, and why it isn't.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Content {
+    Kept,
+    /// The settings don't ask for it.
+    Off,
+    /// Whoever sent it marked it as private.
+    Private,
+    /// It carries something like a token.
+    Link,
+    Large,
+    /// It went to more people than an entry names.
+    Many,
+}
+
+impl Content {
+    const ALL: [Self; 6] = [
+        Self::Kept,
+        Self::Off,
+        Self::Private,
+        Self::Link,
+        Self::Large,
+        Self::Many,
+    ];
+
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Kept => "kept",
+            Self::Off => "off",
+            Self::Private => "private",
+            Self::Link => "link",
+            Self::Large => "large",
+            Self::Many => "many",
+        }
+    }
+
+    pub(crate) fn of(key: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|content| content.key() == key)
+            .unwrap_or(Self::Off)
+    }
+
+    /// Why there is nothing to show, for the entry's page.
+    pub(crate) const fn why(self) -> &'static str {
+        match self {
+            Self::Kept => "What it said was kept, and has been deleted since.",
+            Self::Off => "What it said wasn't kept: the mail settings didn't ask for it when it was sent.",
+            Self::Private => "This is a private email, such as one with a sign-in code. What it said is never kept.",
+            Self::Link => {
+                "What it said wasn't kept, because it holds a link or a text that looks like it lets its reader in, \
+                 such as a link to choose a new password."
+            }
+            Self::Large => "What it said wasn't kept, because it is too large.",
+            Self::Many => "What it said wasn't kept, because it went to more than a hundred people.",
+        }
+    }
 }
 
 /// What came of one try to send a mail.
@@ -36,4 +158,423 @@ impl Outcome {
     }
 }
 
-pub(crate) async fn write(_email: &Email, _choices: &Choices, _outcome: Outcome) {}
+/// All of a mail but its text and its HTML, to send it again and to show it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Envelope {
+    pub(crate) from: Address,
+    pub(crate) reply_to: Vec<Address>,
+    pub(crate) to: Vec<Address>,
+    pub(crate) cc: Vec<Address>,
+    pub(crate) bcc: Vec<Address>,
+    pub(crate) subject: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) tags: Vec<(String, String)>,
+    /// The names of its files, which are not kept.
+    pub(crate) files: Vec<String>,
+}
+
+/// What a mail said, as it is kept.
+pub(crate) struct Kept {
+    pub(crate) envelope: Envelope,
+    pub(crate) html: Option<String>,
+    pub(crate) text: Option<String>,
+}
+
+/// An entry before it is written.
+struct Entry {
+    mail: String,
+    outcome: Outcome,
+    to_address: String,
+    others: Option<String>,
+    more: i64,
+    subject: Option<String>,
+    content: Content,
+    kept: Option<Kept>,
+    repeats: Option<i64>,
+}
+
+/// Writes down what came of a mail.
+///
+/// It never fails a mail: one that went out went out. Inside a transaction of the caller's the
+/// entry is written beside it, on a connection of its own: the mail is out whether or not the
+/// caller's work is kept, and a statement that fails must not take that work with it.
+pub(crate) async fn write(email: &Email, choices: &Choices, outcome: Outcome) {
+    if !choices.keeps_log {
+        return;
+    }
+    let entry = Entry::of(email, choices, outcome);
+    if db::in_transaction().unwrap_or(false) {
+        let begun = laravel::task::background(async move {
+            store(entry, WRITING_BEHIND).await;
+            Ok(())
+        });
+        if let Err(error) = begun {
+            unwritten(&error);
+        }
+        return;
+    }
+
+    store(entry, WRITING).await;
+}
+
+/// The error is the database's own and may quote the row, so its kind is said and no more.
+fn unwritten(error: &laravel::Error) {
+    tracing::error!(
+        status = error.status().as_u16(),
+        "Email: a mail couldn't be written into the email log. The mail itself is not touched by it"
+    );
+}
+
+async fn store(entry: Entry, seconds: i64) {
+    let written = laravel::task::timeout(seconds.seconds(), entry.store()).await;
+    match written.and_then(std::convert::identity) {
+        Ok(Some(id)) if id % SWEEPS_EVERY == 0 => sweep::in_the_background(),
+        Ok(_) => {}
+        Err(error) => unwritten(&error),
+    }
+}
+
+impl Entry {
+    fn of(email: &Email, choices: &Choices, outcome: Outcome) -> Self {
+        let own = own_host();
+        let everybody = || {
+            let named = |kind: &'static str, addresses: &[Address]| -> Vec<(&'static str, String)> {
+                addresses.iter().map(|one| (kind, lowered(one.email()))).collect()
+            };
+            let mut all = named("to", email.to());
+            all.extend(named("cc", email.cc()));
+            all.extend(named("bcc", email.bcc()));
+            all
+        };
+        let mut everybody = everybody().into_iter();
+        let first = everybody.next().map(|(_, address)| address).unwrap_or_default();
+        let others: Vec<(&str, String)> = everybody.collect();
+        let more = others.len().saturating_sub(MOST_NAMED - 1);
+        // Each line ends, so that an address in it can be looked for whole.
+        let lines: String = others
+            .iter()
+            .take(MOST_NAMED - 1)
+            .map(|(kind, address)| format!("{kind} {address}\n"))
+            .collect();
+
+        let is_private = Private::marks(email);
+        let (content, kept) = if is_private {
+            (Content::Private, None)
+        } else {
+            content(email, choices, more > 0, &own)
+        };
+        let subject = email.subject();
+        let subject = (!is_private && !token::is_in(subject, &own)).then(|| cleaned(subject));
+
+        Self {
+            mail: email.id().chars().take(64).collect(),
+            to_address: first,
+            others: (!lines.is_empty()).then_some(lines),
+            more: i64::try_from(more).unwrap_or(i64::MAX),
+            subject,
+            content,
+            kept,
+            repeats: email.option::<Repeats>().ok().flatten().map(|one| one.entry),
+            outcome,
+        }
+    }
+
+    /// Writes the entry, or what came of this try into the one that is there. It gives the new
+    /// entry's id.
+    async fn store(self) -> laravel::Result<Option<i64>> {
+        let at = now();
+        let row = values! {
+            mail: self.mail.clone(),
+            status: self.outcome.status.key(),
+            connection_id: self.outcome.connection,
+            to_address: self.to_address,
+            others: self.others,
+            more: self.more,
+            subject: self.subject,
+            content: self.content.key(),
+            service_id: self.outcome.service_id.as_deref().map(cleaned),
+            problem: self.outcome.problem.clone(),
+            repeats: self.repeats,
+            created_at: at,
+            updated_at: at,
+        };
+        let written = match self.kept {
+            None => db::table(LOG).insert_get_id(row, "id").await,
+            Some(kept) => {
+                db::transaction(async move |_| {
+                    let id: i64 = db::table(LOG).insert_get_id(row, "id").await?;
+                    db::table(CONTENTS)
+                        .insert(values! {
+                            log_id: id,
+                            envelope: serde_json::to_string(&kept.envelope)?,
+                            html: kept.html,
+                            text: kept.text,
+                        })
+                        .await?;
+
+                    Ok(id)
+                })
+                .await
+            }
+        };
+        let error = match written {
+            Ok(id) => return Ok(Some(id)),
+            Err(error) => error,
+        };
+        if !db::is_unique_violation(&error) {
+            return Err(error);
+        }
+
+        // The queue tried it again. What went out before stays so, whatever this try says.
+        let entry = db::table(LOG).filter(col("mail").eq(self.mail));
+        entry.clone().increment("tries", 1).await?;
+        entry
+            .filter(col("status").ne(Status::Sent.key()))
+            .update(values! {
+                status: self.outcome.status.key(),
+                connection_id: self.outcome.connection,
+                service_id: self.outcome.service_id.as_deref().map(cleaned),
+                problem: self.outcome.problem,
+                updated_at: at,
+            })
+            .await?;
+
+        Ok(None)
+    }
+}
+
+/// The host this site is reached at: its own links are read by what follows it.
+fn own_host() -> String {
+    let url = &laravel::config().app.url;
+
+    url.split_once("://")
+        .map_or(url.as_str(), |(_, rest)| rest)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// What of the mail is kept, and why nothing is.
+fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Content, Option<Kept>) {
+    if !choices.keeps_content {
+        return (Content::Off, None);
+    }
+    if is_many {
+        return (Content::Many, None);
+    }
+    // PostgreSQL's text can't hold the character 0, and no mail shows one.
+    let whole = |part: Option<&str>| part.map(|part| part.replace('\0', ""));
+    let kept = Kept {
+        envelope: Envelope {
+            from: email.from().clone(),
+            reply_to: email.reply_to().to_vec(),
+            to: email.to().to_vec(),
+            cc: email.cc().to_vec(),
+            bcc: email.bcc().to_vec(),
+            subject: email.subject().to_owned(),
+            headers: email.headers().to_vec(),
+            tags: email.tags().to_vec(),
+            files: email
+                .attachments()
+                .iter()
+                .map(|file| file.file_name().to_owned())
+                .collect(),
+        },
+        html: whole(email.html()),
+        text: whole(email.text()),
+    };
+    let parts = || {
+        let envelope = &kept.envelope;
+        [
+            kept.html.as_deref(),
+            kept.text.as_deref(),
+            Some(envelope.subject.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(envelope.headers.iter().map(|(_, value)| value.as_str()))
+        .chain(envelope.tags.iter().map(|(_, value)| value.as_str()))
+        .chain(envelope.files.iter().map(String::as_str))
+    };
+    if parts().map(str::len).sum::<usize>() > MOST_KEPT {
+        return (Content::Large, None);
+    }
+    if parts().any(|part| token::is_in(part, own)) {
+        return (Content::Link, None);
+    }
+
+    (Content::Kept, Some(kept))
+}
+
+/// An address as the log keeps it: in small letters and no longer than its column.
+pub(crate) fn lowered(address: &str) -> String {
+    in_a_line(address).to_lowercase().chars().take(254).collect()
+}
+
+/// An entry, as the list and its page read it.
+#[derive(Debug, Clone, db::FromRow)]
+pub(crate) struct Logged {
+    pub(crate) id: i64,
+    pub(crate) mail: String,
+    pub(crate) status: String,
+    pub(crate) tries: i64,
+    pub(crate) connection_id: Option<i64>,
+    pub(crate) to_address: String,
+    pub(crate) others: Option<String>,
+    pub(crate) more: i64,
+    pub(crate) subject: Option<String>,
+    pub(crate) content: String,
+    pub(crate) service_id: Option<String>,
+    pub(crate) problem: Option<String>,
+    pub(crate) repeats: Option<i64>,
+    pub(crate) created_at: laravel::time::Timestamp,
+    pub(crate) updated_at: laravel::time::Timestamp,
+}
+
+const COLUMNS: [&str; 15] = [
+    "id",
+    "mail",
+    "status",
+    "tries",
+    "connection_id",
+    "to_address",
+    "others",
+    "more",
+    "subject",
+    "content",
+    "service_id",
+    "problem",
+    "repeats",
+    "created_at",
+    "updated_at",
+];
+
+/// The entries that are there for people: those up to the last "Delete all" are on their way out.
+pub(crate) fn entries(choices: &Choices) -> Builder {
+    db::table(LOG).filter(col("id").gt(choices.cleared_to))
+}
+
+pub(crate) async fn find(choices: &Choices, id: i64) -> laravel::Result<Option<Logged>> {
+    entries(choices).filter(col("id").eq(id)).select(COLUMNS).first().await
+}
+
+/// What the mail of the entry `id` said, when it was kept.
+pub(crate) async fn kept(id: i64) -> laravel::Result<Option<Kept>> {
+    #[derive(db::FromRow)]
+    struct Read {
+        envelope: String,
+        html: Option<String>,
+        text: Option<String>,
+    }
+
+    let read: Option<Read> = db::table(CONTENTS)
+        .filter(col("log_id").eq(id))
+        .select(["envelope", "html", "text"])
+        .first()
+        .await?;
+    let Some(read) = read else {
+        return Ok(None);
+    };
+
+    Ok(Some(Kept {
+        envelope: serde_json::from_str(&read.envelope)?,
+        html: read.html,
+        text: read.text,
+    }))
+}
+
+/// Why a logged mail isn't sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Not {
+    /// What it said isn't there.
+    Kept,
+    /// It had files, and they aren't kept: without them it is another mail.
+    Whole,
+    /// Somebody did so a moment ago.
+    Yet,
+}
+
+impl Not {
+    pub(crate) const fn said(self) -> &'static str {
+        match self {
+            Self::Kept => "It can't be sent again, because what it said wasn't kept.",
+            Self::Whole => "It can't be sent again, because it had files with it and files aren't kept.",
+            Self::Yet => "It was sent again a moment ago. Wait half a minute before you send it once more.",
+        }
+    }
+}
+
+/// Sends the mail of the entry `id` again, to the people it went to and to nobody else, as a mail
+/// of its own with an entry of its own.
+pub(crate) async fn again(id: i64) -> laravel::Result<Result<laravel::Result<SentMessage>, Not>> {
+    let Some(kept) = kept(id).await? else {
+        return Ok(Err(Not::Kept));
+    };
+    if !kept.envelope.files.is_empty() {
+        return Ok(Err(Not::Whole));
+    }
+    // One statement, so that of two presses at once one is first.
+    let at = now();
+    let taken = db::table(LOG)
+        .filter(col("id").eq(id))
+        .filter(db::any([
+            col("repeated_at").is_null(),
+            col("repeated_at").lt(at - BETWEEN.seconds()),
+        ]))
+        .update(values! { repeated_at: at })
+        .await?;
+    if taken == 0 {
+        return Ok(Err(Not::Yet));
+    }
+
+    let envelope = kept.envelope;
+    let mut message = Message::new()
+        .from(envelope.from)
+        .reply_to(envelope.reply_to)
+        .subject(envelope.subject)
+        .with(Repeats { entry: id });
+    if let Some(html) = kept.html {
+        message = message.html(html);
+    }
+    if let Some(text) = kept.text {
+        message = message.text(text);
+    }
+    for (name, value) in envelope.headers {
+        message = message.header(&name, value);
+    }
+    for (name, value) in envelope.tags {
+        message = message.tag(&name, value);
+    }
+
+    Ok(Ok(laravel::mail::mailer(MAILER)
+        .to(envelope.to)
+        .cc(envelope.cc)
+        .bcc(envelope.bcc)
+        .send(message)
+        .await))
+}
+
+/// Deletes every entry for whoever looks, at once. The rows go after it, in the background and with
+/// the daily clean-up.
+pub(crate) async fn clear() -> laravel::Result<()> {
+    let newest: Option<i64> = db::table(LOG).max("id").await?;
+    if let Some(newest) = newest {
+        store::settings_row()
+            .filter(col("cleared_to").lt(newest))
+            .update(values! { cleared_to: newest })
+            .await?;
+    }
+
+    Ok(())
+}
+
+/// Deletes the entry `id` and what its mail said.
+pub(crate) async fn delete(id: i64) -> laravel::Result<bool> {
+    db::transaction(async move |_| {
+        db::table(CONTENTS).filter(col("log_id").eq(id)).delete().await?;
+
+        Ok(db::table(LOG).filter(col("id").eq(id)).delete().await? > 0)
+    })
+    .await
+}

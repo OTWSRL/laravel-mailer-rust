@@ -234,13 +234,19 @@ impl fmt::Debug for Failure {
 
 impl std::error::Error for Failure {}
 
-/// `text` in one line of plain letters, no longer than what is kept.
-pub(crate) fn cleaned(text: &str) -> String {
+/// `text` in one line of plain letters.
+pub(crate) fn in_a_line(text: &str) -> String {
     let plain: String = text
         .chars()
         .map(|letter| if is_plain(letter) { letter } else { ' ' })
         .collect();
-    let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text` in one line of plain letters, no longer than what is kept.
+pub(crate) fn cleaned(text: &str) -> String {
+    let words = in_a_line(text);
     if words.chars().count() <= LONGEST {
         return words;
     }

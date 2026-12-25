@@ -41,6 +41,12 @@ pub struct Account {
     pub staff: bool,
 }
 
+impl From<&Account> for laravel::mail::Address {
+    fn from(account: &Account) -> Self {
+        Self::new(&account.email).with_name(&account.name)
+    }
+}
+
 otwdesign_admin::admin_user!(Account, new { staff: false });
 
 /// An account with the role `role`, or with none when `role` is empty.
@@ -392,6 +398,28 @@ pub async fn settings(changes: laravel::db::Values) -> laravel::Result<()> {
 
 pub async fn choose(main: Option<i64>, backup: Option<i64>) -> laravel::Result<()> {
     settings(values! { main_id: main, backup_id: backup }).await
+}
+
+/// The entries of the log, the oldest first: status, tries, who to, the others, the subject and
+/// what is said of the content.
+pub async fn entries() -> laravel::Result<Vec<Entry>> {
+    db::table("mailer_log").order_by(col("id").asc()).get().await
+}
+
+#[derive(Debug, Clone, laravel::db::FromRow)]
+pub struct Entry {
+    pub id: i64,
+    pub mail: String,
+    pub status: String,
+    pub tries: i64,
+    pub connection_id: Option<i64>,
+    pub to_address: String,
+    pub others: Option<String>,
+    pub more: i64,
+    pub subject: Option<String>,
+    pub content: String,
+    pub service_id: Option<String>,
+    pub problem: Option<String>,
 }
 
 /// How many rows of `table` there are.

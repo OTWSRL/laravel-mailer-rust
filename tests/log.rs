@@ -1,0 +1,555 @@
+//! What the email log keeps of a mail, what it never keeps, and how its entries end.
+
+mod common;
+
+use common::*;
+use laravel::auth::{Passwords, ResetPasswordEmail, VerificationEmail};
+use laravel::db::{self, col, values};
+use laravel::mail::{self, Attachment, Message};
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use otwdesign_admin::mail::Private;
+use serde_json::Value;
+
+/// The loft Coop as the main connection.
+async fn coop() -> laravel::Result<i64> {
+    let coop = loft("Coop").await?;
+    choose(Some(coop), None).await?;
+
+    Ok(coop)
+}
+
+#[laravel::test]
+async fn an_entry_says_who_was_sent_what_and_whether_it_went() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let coop = coop().await?;
+        mail::to(("Ada@Example.test", "Ada"))
+            .cc("Bo@example.test")
+            .bcc("cy@example.test")
+            .send(note("Hello\u{202e}  there"))
+            .await?;
+        world.loft("Coop", Mood::Refuses);
+        let _ = send("Refused").await;
+        world.loft("Coop", Mood::Unsure);
+        let _ = send("Unsure").await;
+        settings(values! { stopped: true }).await?;
+        send("Stopped").await?;
+
+        let entries = entries().await?;
+        let one = &entries[0];
+        assert_eq!(
+            (one.status.as_str(), one.tries, one.connection_id),
+            ("sent", 1, Some(coop))
+        );
+        assert_eq!(one.to_address, "ada@example.test");
+        assert_eq!(one.others.as_deref(), Some("cc bo@example.test\nbcc cy@example.test\n"));
+        assert_eq!(
+            one.subject.as_deref(),
+            Some("Hello there"),
+            "in one line of plain letters"
+        );
+        assert_eq!(
+            (one.more, one.content.as_str(), one.problem.as_deref()),
+            (0, "off", None)
+        );
+        assert_eq!(one.service_id, Some(format!("pigeon-{}", one.mail)));
+        assert_eq!(rows("mailer_contents").await?, 0, "nobody asked for it");
+
+        let ends: Vec<(&str, Option<&str>)> = entries[1..]
+            .iter()
+            .map(|one| (one.status.as_str(), one.problem.as_deref()))
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                ("failed", Some("Coop: The pigeons refused the mail (feather 5).")),
+                ("unsure", Some("Coop: The pigeon didn't come back.")),
+                ("stopped", None),
+            ],
+            "in the service's own number and our words"
+        );
+
+        // A mail the backup took says why the main connection didn't.
+        settings(values! { stopped: false }).await?;
+        let backup = loft("Backup").await?;
+        choose(Some(coop), Some(backup)).await?;
+        world.loft("Coop", Mood::Later);
+        send("Backup").await?;
+        let last = common::entries().await?.pop().unwrap();
+        assert_eq!((last.status.as_str(), last.connection_id), ("sent", Some(backup)));
+        assert_eq!(last.problem.as_deref(), Some("Coop: The pigeons are asleep."));
+
+        // Switched off, nothing is written.
+        settings(values! { keeps_log: false }).await?;
+        send("Unseen").await?;
+        assert_eq!(rows("mailer_log").await?, 5);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_private_mail_leaves_who_and_when_and_no_word_of_it() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        for mood in [Mood::Well, Mood::Refuses] {
+            world.loft("Coop", mood);
+            let _ = mail::to("ada@example.test")
+                .send(note("Your code is 482913").with(Private))
+                .await;
+        }
+        for one in entries().await? {
+            assert_eq!((one.subject.as_deref(), one.content.as_str()), (None, "private"));
+            assert_eq!(one.to_address, "ada@example.test");
+            assert!(!format!("{one:?}").contains("482913"), "{one:?}");
+        }
+        assert_eq!(rows("mailer_contents").await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn what_a_mail_said_is_kept_once_somebody_switched_it_on() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        mail::to("ada@example.test")
+            .send(
+                note("Order 10245")
+                    .html("<p>On its\0 way</p>")
+                    .attach(Attachment::from_bytes("x", "bill.txt")),
+            )
+            .await?;
+        assert_eq!(entries().await?[0].content, "kept");
+        let kept: (String, String, String) = db::table("mailer_contents")
+            .select(["envelope", "html", "text"])
+            .first()
+            .await?
+            .unwrap();
+        let envelope: Value = serde_json::from_str(&kept.0)?;
+        assert_eq!(envelope["subject"], "Order 10245");
+        assert_eq!(envelope["files"], serde_json::json!(["bill.txt"]), "their names alone");
+        assert_eq!(
+            (kept.1.as_str(), kept.2.as_str()),
+            ("<p>On its way</p>", "The text of Order 10245.")
+        );
+
+        // Too large, and to too many.
+        mail::to("ada@example.test")
+            .send(note("Large").html("a ".repeat(100_000)))
+            .await?;
+        let many: Vec<String> = (0..120).map(|nth| format!("a{nth}@example.test")).collect();
+        mail::to(many).send(note("Many")).await?;
+        let entries = entries().await?;
+        assert_eq!(
+            (entries[1].content.as_str(), entries[2].content.as_str()),
+            ("large", "many")
+        );
+        assert_eq!(entries[2].more, 20);
+        assert_eq!(entries[2].others.as_ref().unwrap().lines().count(), 99);
+        assert_eq!(rows("mailer_contents").await?, 1);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::auth::page(reset_password)]
+async fn choose_password() -> &'static str {
+    "reset"
+}
+
+async fn verify() -> &'static str {
+    "verify"
+}
+
+async fn forgot(passwords: Passwords<Account>) -> laravel::Result<&'static str> {
+    passwords.send_reset_link("ada@example.test").await?;
+
+    Ok("sent")
+}
+
+/// What the framework sends to an address that isn't verified, with the link it makes for it.
+async fn unverified() -> laravel::Result<&'static str> {
+    let hash = "3f786850e387550fdab836ed7e6dc881de23001b";
+    let url = laravel::url::temporary_signed_route(verify, 60.minutes(), [("id", "7"), ("hash", hash)])?;
+    mail::to("ada@example.test").send(VerificationEmail { url }).await?;
+
+    Ok("sent")
+}
+
+/// The framework's own mails carry no mark, and each lets its reader in.
+#[laravel::test]
+async fn the_frameworks_own_links_are_not_kept_in_any_form_they_can_have() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world)
+        .with_env("CACHE_STORE", "memory")
+        .with_auth(|auth, _| {
+            auth.discover(env!("CARGO_CRATE_NAME"));
+        })
+        .with_routing(|routing, _| {
+            routing.web(|routes| {
+                routes.post("/forgot", forgot);
+                routes.post("/unverified", unverified);
+                routes.get("/reset-password/{token}", choose_password);
+                routes.get("/verify-email/{id}/{hash}", verify);
+            });
+        })
+        .create();
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        account("Ada", "").await
+    })
+    .await?;
+    app.post("/forgot").await.assert_ok();
+    app.post("/unverified").await.assert_ok();
+
+    app.scope(async || {
+        let arrived = world.arrived();
+        assert_eq!(arrived.len(), 2, "both went out");
+        assert!(arrived[0].html.contains("/reset-password/") && arrived[1].html.contains("signature="));
+
+        // The link where an application puts it itself: another path, a query, a fragment, a
+        // page of another host, without a scheme.
+        let token = "dBjftJeZ4CVPmB92K27uhbUJU1p1rwW1gFWFOEjXk8c";
+        for url in [
+            format!("https://app.example.test/reset-password/{token}?email=ada%40example.test"),
+            format!("https://app.example.test/#/reset/{token}"),
+            format!("https://app.example.test/?reset={token}"),
+            format!("app://reset?token={token}"),
+            format!("/reset-password/{token}"),
+            format!("app.example.test/r/{token}"),
+        ] {
+            mail::to("ada@example.test")
+                .send(ResetPasswordEmail {
+                    url,
+                    token: token.to_owned(),
+                })
+                .await?;
+        }
+        // And in a subject.
+        mail::to("ada@example.test")
+            .send(note("https://s.example/x7Kq"))
+            .await?;
+
+        let entries = entries().await?;
+        assert_eq!(entries.len(), 9);
+        for one in &entries {
+            assert_eq!(one.content, "link", "{one:?}");
+        }
+        assert!(entries[0].subject.is_some() && entries[8].subject.is_none());
+        assert_eq!(rows("mailer_contents").await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_mail_the_queue_tries_again_has_one_entry() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    app.scope(async || {
+        coop().await?;
+        world.loft("Coop", Mood::Later);
+        mail::to("ada@example.test").queue(note("Later")).await
+    })
+    .await?;
+    app.command("queue:work --stop-when-empty").await;
+    let first = app.scope(async || entries().await).await?;
+    assert_eq!(
+        (first.len(), first[0].status.as_str(), first[0].tries),
+        (1, "failed", 1)
+    );
+
+    app.travel(11.seconds());
+    world.loft("Coop", Mood::Well);
+    app.command("queue:work --stop-when-empty").await;
+    let then = app.scope(async || entries().await).await?;
+    assert_eq!((then.len(), then[0].status.as_str(), then[0].tries), (1, "sent", 2));
+    assert_eq!(then[0].problem, None);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn what_went_out_stays_sent_whatever_a_later_try_says() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    app.scope(async || {
+        coop().await?;
+        world.loft("Coop", Mood::Later);
+        mail::to("ada@example.test").queue(note("Twice")).await
+    })
+    .await?;
+    app.command("queue:work --stop-when-empty").await;
+    // The first try went out after all, and the worker ended before it could say so to the queue.
+    app.scope(async || db::table("mailer_log").update(values! { status: "sent" }).await)
+        .await?;
+    app.travel(11.seconds());
+    app.command("queue:work --stop-when-empty").await;
+    let then = app.scope(async || entries().await).await?;
+    assert_eq!((then[0].status.as_str(), then[0].tries), ("sent", 2));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_log_that_cannot_be_written_fails_no_mail() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        db::default_connection()?.schema().drop("mailer_log").await?;
+        send("One").await?;
+        assert_eq!(world.brought_by(), ["Coop"]);
+        if ["mysql", "mariadb"].contains(&database().0.as_str()) {
+            return Ok(());
+        }
+        // Nor does it take the caller's work with it.
+        db::transaction(async |_| {
+            send("Two").await?;
+            db::table("mailer_presses")
+                .insert(values! { user_id: 1, what: "x", created_at: laravel::now().timestamp() })
+                .await?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!((world.brought_by().len(), rows("mailer_presses").await?), (1, 1));
+
+        Ok(())
+    })
+    .await
+}
+
+/// `count` entries, of which the first is `days` old and each one after it as old or younger.
+async fn aged(count: i64, days: i64, content: bool) -> laravel::Result<()> {
+    let at = laravel::now().timestamp() - (days * 24).hours();
+    for nth in 0..count {
+        let id: i64 = db::table("mailer_log")
+            .insert_get_id(
+                values! {
+                    mail: format!("old-{days}-{nth}"),
+                    status: "sent",
+                    to_address: "ada@example.test",
+                    content: "kept",
+                    created_at: at,
+                    updated_at: at,
+                },
+                "id",
+            )
+            .await?;
+        if content {
+            db::table("mailer_contents")
+                .insert(values! { log_id: id, envelope: "{}", text: "x" })
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn old_entries_end_with_what_their_mails_said() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        settings(values! { keeps_content: true, days: 7 }).await?;
+        aged(3, 8, true).await?;
+        aged(2, 6, true).await
+    })
+    .await?;
+    let ran = app.command("mailer:clean").await;
+    ran.assert_successful();
+    ran.assert_error_output_contains("Deleted 3 entries");
+    app.scope(async || {
+        assert_eq!((rows("mailer_log").await?, rows("mailer_contents").await?), (2, 2));
+        // Switched off, what is kept goes and the entries stay.
+        settings(values! { keeps_content: false }).await
+    })
+    .await?;
+    app.command("mailer:clean").await.assert_successful();
+    app.scope(async || {
+        assert_eq!((rows("mailer_log").await?, rows("mailer_contents").await?), (2, 0));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_site_without_a_scheduler_is_cleaned_with_its_hundredth_mail() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        aged(1, 40, true).await?;
+        // The next entry gets a number that ends in two noughts.
+        let mut last = 0;
+        while last % 100 != 99 {
+            last = db::table("mailer_log")
+                .insert_get_id(
+                    values! {
+                        mail: format!("filler-{last}"),
+                        status: "sent",
+                        to_address: "bo@example.test",
+                        content: "off",
+                        created_at: laravel::now().timestamp(),
+                        updated_at: laravel::now().timestamp(),
+                    },
+                    "id",
+                )
+                .await?;
+        }
+        let entries = rows("mailer_log").await?;
+        send("The hundredth").await?;
+        for _ in 0..100 {
+            if rows("mailer_contents").await? == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // One more, and the old one less.
+        assert_eq!(
+            (rows("mailer_log").await?, rows("mailer_contents").await?),
+            (entries, 0)
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_deleted_user_takes_every_entry_that_names_them_with_them() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        let ada = account("Ada", "").await?;
+        mail::to("ADA@example.test").send(note("To her")).await?;
+        mail::to("bo@example.test")
+            .cc("ada@example.test")
+            .send(note("A copy"))
+            .await?;
+        mail::to("bo@example.test")
+            .bcc("ada@example.test")
+            .send(note("A hidden copy"))
+            .await?;
+        mail::to("bo@example.test")
+            .cc("dada@example.test")
+            .send(note("Another"))
+            .await?;
+        mail::to("bo@example.test")
+            .cc("ada@example.test.example")
+            .send(note("And another"))
+            .await?;
+
+        // Undone, the deletion takes nothing.
+        let undone = db::transaction(async |_| {
+            ada.clone().delete().await?;
+            Err::<(), _>(laravel::Error::msg("no"))
+        })
+        .await;
+        assert!(undone.is_err());
+        assert_eq!((rows("mailer_forget").await?, rows("mailer_log").await?), (0, 5));
+
+        ada.delete().await?;
+        for _ in 0..100 {
+            if rows("mailer_forget").await? == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let left: Vec<Option<String>> = entries().await?.into_iter().map(|one| one.subject).collect();
+        assert_eq!(left, [Some("Another".to_owned()), Some("And another".to_owned())]);
+        assert_eq!((rows("mailer_contents").await?, rows("mailer_forget").await?), (2, 0));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn the_commands_say_how_mail_stands_and_put_the_own_mailer_back() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    let said = app.command("mailer:status").await;
+    said.assert_successful();
+    said.assert_output_contains("The application's own mailer sends: own");
+    said.assert_output_contains("Mail reaches people");
+
+    app.scope(async || {
+        let (main, backup) = (loft("Coop").await?, loft("Attic").await?);
+        choose(Some(main), Some(backup)).await?;
+        settings(values! { stopped: true }).await?;
+        db::table("mailer_connections")
+            .filter(col("id").eq(backup))
+            .update(values! { secrets: "not a cipher" })
+            .await
+    })
+    .await?;
+    let said = app.command("mailer:status").await;
+    said.assert_error_output_contains("nothing leaves this site");
+    said.assert_output_contains("Main connection: Coop (Pigeon post), ready");
+    said.assert_output_contains("Backup connection: Attic. Its password or key can't be read any more");
+    said.assert_output_contains("Mail reaches nobody.");
+
+    let said = app.command("mailer:own").await;
+    said.assert_successful();
+    said.assert_error_output_contains("Mail goes through the application's own mailer `own` again.");
+    app.scope(async || {
+        send("Again").await?;
+        assert_eq!(world.brought_by(), ["own"]);
+        assert_eq!(rows("mailer_connections").await?, 2, "the connections stay");
+
+        aged(2, 1, true).await
+    })
+    .await?;
+    app.command("mailer:forget nobody").await.assert_failed();
+    let said = app.command("mailer:forget Ada@example.test").await;
+    said.assert_successful();
+    said.assert_error_output_contains("Deleted 2 entries");
+    app.scope(async || {
+        assert_eq!((rows("mailer_log").await?, rows("mailer_contents").await?), (0, 0));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_mail_to_somebody_of_a_message_without_a_name_is_logged() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        // The longest there is of everything.
+        let long = format!(
+            "{}@{}.test",
+            "a".repeat(64),
+            ["b".repeat(60), "c".repeat(60), "d".repeat(60)].join(".")
+        );
+        mail::to(long.as_str())
+            .send(Message::new().subject("s".repeat(100_000)).text("x"))
+            .await?;
+        let one = entries().await?.pop().unwrap();
+        assert_eq!(one.to_address, long);
+        assert!(one.subject.is_none_or(|subject| subject.chars().count() <= 250));
+
+        Ok(())
+    })
+    .await
+}

@@ -20,6 +20,7 @@
 
 mod check;
 mod config;
+mod console;
 mod engine;
 mod host;
 pub mod http;
@@ -27,10 +28,13 @@ mod letter;
 mod log;
 mod names;
 mod own;
+mod presses;
 mod secret;
 mod service;
 mod services;
 mod store;
+mod sweep;
+mod token;
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -75,7 +79,18 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
         app.migrations().add(migrations());
         services::add_to(app.mailer());
         app.mail().extend(MAILER, async |_, _| Ok(engine::Connections));
-        app.admin().mail_driver(MAILER, check::Reaches);
+        let admin = app.admin();
+        admin.mail_driver(MAILER, check::Reaches);
+        admin.capability(MANAGE_MAIL, "Manage email settings");
+        admin.capability(READ_MAIL_LOG, "Read the email log");
+        app.commands()
+            .add::<console::Status>()
+            .add::<console::Own>()
+            .add::<console::Clean>()
+            .add::<console::Forget>();
+        // At an hour of its own, for a site whose other work begins on the hour.
+        app.schedule().command("mailer:clean").daily_at("03:17");
+        app.events().listen_at_dispatch(sweep::goes_with::<U>);
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {

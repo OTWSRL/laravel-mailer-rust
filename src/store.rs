@@ -37,6 +37,8 @@ pub(crate) struct Choices {
 
 /// How long an entry of the log is kept unless the settings say otherwise, in days.
 pub(crate) const DAYS: i64 = 30;
+/// The longest it can be kept, in days.
+pub(crate) const MOST_DAYS: i64 = 365;
 
 impl Default for Choices {
     fn default() -> Self {

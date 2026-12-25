@@ -44,6 +44,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             // The newest entry of the log that somebody deleted with all the others. Nobody is
             // shown one up to it, also while they are still being deleted.
             table.big_integer("cleared_to").default(0);
+            // Moves on with each change, so that a form that was opened before it is told.
+            table.timestamp("changed_at").nullable();
         })
         .await?;
     tx.query("INSERT INTO mailer_settings (id) VALUES (1)").insert().await?;
@@ -61,7 +63,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.big_integer("connection_id").nullable();
             // The first one it is to, in small letters.
             table.string("to_address").length(254);
-            // Everybody else, a line for each: `cc ada@example.com`.
+            // Everybody else, a line for each: `cc ada@example.com`, in small letters.
             table.text("others").nullable();
             table.integer("more").default(0);
             table.string("subject").length(250).nullable();
@@ -72,10 +74,12 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.string("problem").length(600).nullable();
             // The entry of the mail this one repeats.
             table.big_integer("repeats").nullable();
+            // When somebody last sent it again, so that two presses at once send it once.
+            table.timestamp("repeated_at").nullable();
             table.timestamp("created_at");
             table.timestamp("updated_at");
             table.unique(["mail"]);
-            table.index(["to_address"]);
+            table.index(["to_address", "id"]);
             table.index(["created_at"]);
             // The lists by status, the newest first.
             table.index(["status", "id"]);

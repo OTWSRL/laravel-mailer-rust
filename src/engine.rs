@@ -15,11 +15,12 @@ use crate::own;
 use crate::service::{End, Failure, Mailer};
 use crate::store::{self, Choices, Connection, State};
 
-/// How long a connection has for a small mail. Whoever waits for a sign-in code is given fifteen
-/// seconds for the whole of it, and the backup has to have its turn in them.
-const TRY: Duration = Duration::from_secs(7);
+/// How long there is for a small mail, for the main connection and its backup together. Whoever
+/// waits for a sign-in code is given fifteen seconds for the whole of it, and the entry in the
+/// log is written in them too. A connection without a backup behind it has them alone.
+const TRIES: Duration = Duration::from_secs(12);
 
-/// How much longer it has for each of so many bytes: a line that carries 12 megabits a second.
+/// How much longer a connection has for each of so many bytes: a line that carries 12 megabits a second.
 const FOR_A_SECOND: usize = 1_500_000;
 
 /// The most it has for a mail with large files: a queue's worker gives a mail a minute.
@@ -121,7 +122,7 @@ impl<'a> Named<'a> {
 async fn through(email: &Email, choices: &Choices, named: &[Named<'_>]) -> laravel::Result<SentMessage> {
     let letter = Letter::new(email, sender(choices, email.from(), &laravel::config().mail.from));
     let mailer = laravel::resolve::<Mailer>().await?;
-    let patience = patience(letter.weight().await);
+    let patience = patience(letter.weight().await, named.len());
 
     let mut tried = Vec::with_capacity(named.len());
     for one in named {
@@ -188,11 +189,12 @@ async fn attempt(
     }
 }
 
-/// How long one connection has for a mail of `weight` bytes.
-fn patience(weight: usize) -> Duration {
+/// How long each of `connections` has for a mail of `weight` bytes.
+fn patience(weight: usize, connections: usize) -> Duration {
     let more = u64::try_from(weight / FOR_A_SECOND).unwrap_or(u64::MAX);
+    let each = if connections > 1 { TRIES / 2 } else { TRIES };
 
-    TRY.saturating_add(Duration::from_secs(more)).min(LONGEST_TRY)
+    each.saturating_add(Duration::from_secs(more)).min(LONGEST_TRY)
 }
 
 /// Who a mail is from: the sender the settings name, for a mail that carries the application's
@@ -287,10 +289,10 @@ mod tests {
 
     #[test]
     fn main_and_backup_fit_into_what_somebody_waits_for_a_code() {
-        assert_eq!(patience(0), Duration::from_secs(7));
-        assert!(patience(100_000) * 2 < Duration::from_secs(15));
-        assert_eq!(patience(6_000_000), Duration::from_secs(11));
-        assert_eq!(patience(usize::MAX), LONGEST_TRY);
+        assert_eq!((patience(0, 1), patience(0, 2)), (TRIES, TRIES / 2));
+        assert!(patience(100_000, 2) * 2 + Duration::from_secs(2) < Duration::from_secs(15));
+        assert_eq!(patience(6_000_000, 2), Duration::from_secs(10));
+        assert_eq!(patience(usize::MAX, 1), LONGEST_TRY);
         assert!(LONGEST_TRY * 2 < Duration::from_secs(60));
     }
 
