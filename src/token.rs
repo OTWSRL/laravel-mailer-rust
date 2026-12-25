@@ -18,8 +18,10 @@ const LONGEST_WORD: usize = 16;
 /// The longest plain number in a link, in digits: an order's, and no code of six.
 const LONGEST_NUMBER: usize = 5;
 
-/// What a mail's HTML begins with, by the standards. Nothing in them is anybody's.
-const STANDARDS: [&str; 8] = [
+/// What the HTML of many mails holds, by the standards or by habit: how it begins, the head Outlook
+/// asks for, a font of the reader's own machine, and where web fonts come from. Nothing in them is
+/// anybody's.
+const STANDARDS: [&str; 11] = [
     "-//W3C//DTD XHTML 1.0 Transitional//EN",
     "-//W3C//DTD XHTML 1.0 Strict//EN",
     "-//W3C//DTD HTML 4.01 Transitional//EN",
@@ -28,6 +30,9 @@ const STANDARDS: [&str; 8] = [
     "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd",
     "http://www.w3.org/1999/xhtml",
     "http://www.w3.org/TR/html4/loose.dtd",
+    "BlinkMacSystemFont",
+    "OfficeDocumentSettings",
+    "fonts.googleapis.com/css2",
 ];
 
 /// Names in a link whose value counts as a token whatever it looks like.
@@ -83,7 +88,7 @@ pub(crate) fn is_in(content: &str, own: &str) -> bool {
 /// `content` as its reader's program reads it: the letters that HTML and addresses write as
 /// numbers are letters again, and what the standards write is left out.
 fn read(content: &str) -> String {
-    let mut content = Cow::Borrowed(content);
+    let mut content = without_closing_tags(content);
     for standard in STANDARDS {
         if content.contains(standard) {
             content = Cow::Owned(content.replace(standard, " "));
@@ -100,6 +105,34 @@ fn read(content: &str) -> String {
     }
 
     read
+}
+
+/// `content` without the ends of its elements: `</h1>` leads nowhere, and looks like the address
+/// `/h1`, as `<o:AllowPNG/>` does.
+fn without_closing_tags(content: &str) -> Cow<'_, str> {
+    if !content.contains("</") && !content.contains("/>") {
+        return Cow::Borrowed(content);
+    }
+    let content = content.replace("/>", " >");
+    let mut read = String::with_capacity(content.len());
+    let mut rest = content.as_str();
+    while let Some(at) = rest.find("</") {
+        read.push_str(&rest[..at]);
+        rest = &rest[at + 2..];
+        let name = rest
+            .find(|letter: char| !(letter.is_ascii_alphanumeric() || matches!(letter, ':' | '-')))
+            .unwrap_or(rest.len());
+        match rest[name..].trim_start().strip_prefix('>') {
+            Some(after) => {
+                read.push(' ');
+                rest = after;
+            }
+            None => read.push_str("</"),
+        }
+    }
+    read.push_str(rest);
+
+    Cow::Owned(read)
 }
 
 /// `&#x2F;` and `&#47;` as the letter they stand for, `&amp;` as `&`, and any other name as a space.
@@ -332,6 +365,8 @@ mod tests {
             "{\"url\":\"https:\\/\\/example.com\\/r\\/k3j9x2\"}".to_owned(),
             "<base href=\"https://example.com/r/\"><a href=\"#x\">".to_owned(),
             "https://a7k2m9q4.example.com/".to_owned(),
+            "</k3j9x2".to_owned(),
+            "<a href=\"</k3j9x2\">".to_owned(),
         ] {
             assert!(is_in(&mail, "example.com"), "{mail}");
         }
@@ -341,12 +376,15 @@ mod tests {
     fn an_ordinary_mail_is_plain() {
         let page = "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \
                     \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\
-                    <html xmlns=\"http://www.w3.org/1999/xhtml\"><head>\
+                    <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\"><head>\
+                    <!--[if mso]><xml><o:OfficeDocumentSettings><o:AllowPNG/><o:PixelsPerInch>96</o:PixelsPerInch>\
+                    </o:OfficeDocumentSettings></xml><![endif]-->\
+                    <link href=\"https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap\" rel=\"stylesheet\">\
                     <meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\" />\
                     <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\
-                    <style>.button-primary-large { font: 14px/1.5 -apple-system, sans-serif; color: #1a2b3c }</style>\
+                    <style>.button-primary-large { font: 14px/1.5 -apple-system, BlinkMacSystemFont, sans-serif; color: #1a2b3c }</style>\
                     </head><body style=\"margin:0;background-color:#f4f4f7\">\
-                    <table width=\"600\" cellpadding=\"0\" bgcolor=\"#EAEAEC\"><tr><td>\
+                    <table width=\"600\" cellpadding=\"0\" bgcolor=\"#EAEAEC\"><tr><td><h1>Your order</h1 ><hr/>\
                     <a href=\"https://www.example.com/orders/10245\">View your order</a> &nbsp; &copy; 2026 \
                     <img src=\"https://cdn2.example.net/images/logo.png\" alt=\"\" /></td></tr></table></body></html>";
         for mail in [
@@ -367,6 +405,9 @@ mod tests {
     #[test]
     fn half_an_escape_is_read_without_a_fall() {
         for mail in [
+            "</",
+            "</h1",
+            "</é>",
             "&",
             "&#",
             "&#x",

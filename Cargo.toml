@@ -77,4 +77,4 @@ missing_docs = "warn"
 
 # `site` is a small application that hosts the admin and this package: the one `e2e/serve.sh` starts.
 [workspace]
-members = []
+members = ["site"]

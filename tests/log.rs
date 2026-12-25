@@ -116,6 +116,36 @@ async fn a_private_mail_leaves_who_and_when_and_no_word_of_it() -> laravel::Resu
     .await
 }
 
+/// The framework's own layout is what most mails of a site are written in. It has to count as plain,
+/// or keeping what mails say would keep next to nothing.
+#[laravel::test]
+async fn an_ordinary_mail_in_the_frameworks_own_layout_is_kept() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        mail::to("ada@example.test")
+            .send(
+                Message::new()
+                    .subject("Order 10245")
+                    .view(laravel::view::view("laravel::mail.message", ())),
+            )
+            .await?;
+        mail::to("ada@example.test")
+            .send(note("Autumn").html(
+                "<h1>Autumn</h1><h2 class=\"a\">Books</h2><p style=\"color:#a03000\">Twelve<br/>new <b>books</b>.</p>\
+                 <img src=\"https://pictures.example.test/autumn.png\"/>",
+            ))
+            .await?;
+        let content: Vec<String> = entries().await?.into_iter().map(|entry| entry.content).collect();
+        assert_eq!(content, ["kept", "kept"]);
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn what_a_mail_said_is_kept_once_somebody_switched_it_on() -> laravel::Result<()> {
     let world = World::default();

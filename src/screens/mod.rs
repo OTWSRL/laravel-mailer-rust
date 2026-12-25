@@ -51,6 +51,17 @@ fn access(request: &Request) -> laravel::Result<Access> {
     Ok(access)
 }
 
+/// Who is asking, looked at once more right before something is changed or sent: the request may have
+/// been long on its way. It is somebody who may do that still.
+async fn now<U: AdminUser>(request: &Request) -> laravel::Result<Access> {
+    let now = access(request)?.now::<U>().await?;
+    if !now.can(MANAGE_MAIL).await? {
+        laravel::abort!(403);
+    }
+
+    Ok(now)
+}
+
 async fn person<U: AdminUser>(request: &Request) -> laravel::Result<Person> {
     let Some(user) = request.user::<U>().await? else {
         laravel::abort!(403);

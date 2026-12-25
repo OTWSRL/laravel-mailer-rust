@@ -11,7 +11,7 @@ use otwdesign_admin::{
     Resource, Row, View,
 };
 
-use super::{LOG, access, number};
+use super::{LOG, access, now, number};
 use crate::engine::Unsent;
 use crate::log::{self, Content, Kept, Logged, Status};
 use crate::names::{MAILER, MANAGE_MAIL, READ_MAIL_LOG};
@@ -19,7 +19,6 @@ use crate::presses::{self, What};
 use crate::store::{self, Choices};
 use crate::{sweep, when};
 
-const ALL: &str = "all";
 const AGAIN: &str = "again";
 const DELETE: &str = "delete";
 const CLEAR: &str = "clear";
@@ -87,11 +86,10 @@ impl<U: AdminUser> Resource for Log<U> {
         ]
     }
 
-    /// Without counts: on a large log each would be a walk through all of it.
+    /// The admin writes "All" before these. Without counts: on a large log each would be a walk
+    /// through all of it.
     async fn views(&self, _: &Request) -> laravel::Result<Vec<View>> {
-        Ok(std::iter::once(View::new(ALL, "All"))
-            .chain(Status::ALL.map(|status| View::new(status.key(), status.label())))
-            .collect())
+        Ok(Status::ALL.map(|status| View::new(status.key(), status.label())).into())
     }
 
     async fn list(&self, _: &Request, query: &ListQuery) -> laravel::Result<Listing> {
@@ -110,7 +108,7 @@ impl<U: AdminUser> Resource for Log<U> {
         if action != DELETE {
             laravel::abort!(403);
         }
-        let who = self.may(request).await?;
+        let who = number(&now::<U>(request).await?)?;
         if !presses::may(who, What::Delete).await? {
             return Ok(Notice::error(What::Delete.refused()));
         }
@@ -165,18 +163,8 @@ impl<U: AdminUser> Resource for Log<U> {
 }
 
 impl<U: AdminUser> Log<U> {
-    /// Who is asking, looked at once more right before a change: the request may be an old one.
-    async fn may(&self, request: &Request) -> laravel::Result<i64> {
-        let now = access(request)?.now::<U>().await?;
-        if !now.can(MANAGE_MAIL).await? {
-            laravel::abort!(403);
-        }
-
-        number(&now)
-    }
-
     async fn clear(&self, request: &Request) -> laravel::Result<Answer> {
-        let who = self.may(request).await?;
+        let who = number(&now::<U>(request).await?)?;
         if !presses::may(who, What::Delete).await? {
             return Ok(Answer::refused(Invalid::form(What::Delete.refused())));
         }
@@ -189,7 +177,7 @@ impl<U: AdminUser> Log<U> {
 
     async fn again(&self, request: &Request, id: &str) -> laravel::Result<Answer> {
         let refused = |why: String| Ok(Answer::refused(Invalid::form(why)));
-        let who = self.may(request).await?;
+        let who = number(&now::<U>(request).await?)?;
         let choices = store::state(None).await?.choices;
         let Some(entry) = found(&choices, id).await? else {
             laravel::abort!(404);
@@ -305,7 +293,8 @@ async fn under_the_list(choices: &Choices, manages: bool) -> laravel::Result<Car
         format!("Entries are kept for {days}. What the emails say isn't kept.")
     };
     let card = Card::new().text(format!(
-        "{words} Only email that goes through a connection is in the log."
+        "{words} Only email that goes through a connection is in the log. Times are in {}.",
+        when::zone_name()
     ));
     if !manages || !log::entries(choices).exists().await? {
         return Ok(card);

@@ -9,7 +9,7 @@ use otwdesign_admin::{
     Press, Resource, Row, Values, When, fingerprint, seen, shown,
 };
 
-use super::{TOP, access, notice, number, person, standing};
+use super::{TOP, access, notice, now, number, person, standing};
 use crate::engine::{Test, Unsent};
 use crate::names::{MAILER, MANAGE_MAIL};
 use crate::presses::{self, What};
@@ -243,7 +243,16 @@ impl<U: AdminUser> Resource for Connections<U> {
         let Some(id) = id else {
             let state = store::state(None).await?;
 
-            return Ok(Some(standing(&state).await?.card()));
+            let stands = standing(&state).await?;
+            // A warning says what to do itself.
+            let is_next = stands.is_fine && state.choices.main.is_none();
+            let card = stands.card();
+
+            return Ok(Some(if is_next {
+                card.text("To change that, add a connection, send a test email from its own page, then choose it under Email, Settings.")
+            } else {
+                card
+            }));
         };
         let Some(connection) = find(id).await? else {
             return Ok(None);
@@ -283,7 +292,11 @@ impl<U: AdminUser> Resource for Connections<U> {
                 "Enter one email address, such as name@example.com.",
             )));
         }
-        let who = number(&access(request)?)?;
+        let now = now::<U>(request).await?;
+        if !now.manages().await? {
+            laravel::abort!(403);
+        }
+        let who = number(&now)?;
         if !presses::may(who, What::Test).await? {
             return Ok(Answer::refused(Invalid::form(What::Test.refused())));
         }

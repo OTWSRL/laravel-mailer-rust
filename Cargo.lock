@@ -2527,6 +2527,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mailer-site"
+version = "0.0.0"
+dependencies = [
+ "laravel-rust",
+ "otwdesign-laravel-admin",
+ "otwdesign-laravel-mailer",
+ "serde",
+ "serde_json",
+ "spatie-laravel-permission",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

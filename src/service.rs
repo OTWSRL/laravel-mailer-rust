@@ -49,7 +49,7 @@ const JUDGING: Duration = Duration::from_secs(5);
 ///     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
 ///         let bird = loft(settings.get("loft"), settings.get("whistle")).await
 ///             .map_err(|_| Failure::not_now("The loft can't be reached."))?;
-///         bird.carry(letter.to(), letter.text()).await
+///         bird.carry(letter.recipients(), letter.text()).await
 ///             .map(SentMessage::new)
 ///             .map_err(|_| Failure::not_known("The bird left and didn't come back."))
 ///     }
