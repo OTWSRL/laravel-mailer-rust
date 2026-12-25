@@ -5,9 +5,12 @@
 //! is recognised here, before its content is kept. Nobody can list what a token looks like, so
 //! this lists what is plain: words, short numbers, dates and lengths. A link with anything else in
 //! it counts as one that carries a token, and so does a long run of mixed letters and digits
-//! wherever it stands. What it can't tell is a code without a link, `Your code is 123456`.
+//! wherever it stands. What it can't tell is a code without a link, `Your code is 123456`, and a link
+//! whose secret looks like words. So it is a second wall and not the first: who is shown a subject or
+//! a text at all is decided in [`Sight`](crate::sight::Sight).
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 /// A run of letters, digits, `-` and `_` this long is looked at wherever it stands.
 const LONG: usize = 16;
@@ -36,21 +39,27 @@ const STANDARDS: [&str; 11] = [
 ];
 
 /// Names in a link whose value counts as a token whatever it looks like.
-const TELLING: [&str; 24] = [
+const TELLING: [&str; 32] = [
     "access",
     "auth",
+    "authcode",
     "code",
+    "codigo",
     "confirm",
     "expires",
     "hash",
     "hmac",
     "invite",
+    "jeton",
     "jwt",
     "key",
+    "login",
     "magic",
     "nonce",
     "otp",
+    "otpcode",
     "pass",
+    "passcode",
     "password",
     "pin",
     "pwd",
@@ -59,9 +68,14 @@ const TELLING: [&str; 24] = [
     "session",
     "sig",
     "signature",
+    "signin",
     "ticket",
     "token",
+    "verification",
 ];
+
+/// What an address in a mail ends at, beside a space.
+const ENDS: [char; 10] = ['"', '\'', '<', '>', '(', ')', '`', '{', '}', ';'];
 
 /// Lengths in a style, such as the `12px/1.5em` of a font.
 const UNITS: [&str; 9] = ["px", "em", "rem", "pt", "cm", "mm", "vh", "vw", "ex"];
@@ -78,11 +92,29 @@ pub(crate) fn is_in(content: &str, own: &str) -> bool {
     content
         .split(|letter: char| !(letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_')))
         .any(|run| run.len() >= LONG && !run.split(['-', '_']).all(is_plain))
-        || content
-            .split(|letter: char| {
-                letter.is_whitespace() || matches!(letter, '"' | '\'' | '<' | '>' | '(' | ')' | '`' | '{' | '}' | ';')
-            })
-            .any(|chunk| is_link(chunk) && carries(chunk, own))
+        || links(&content).any(|link| carries(link, own))
+}
+
+/// The pieces of the mail that can lead somewhere: what looks like an address, and what stands in
+/// the place of one, `href="k3j9x2q7"`.
+fn links(content: &str) -> impl Iterator<Item = &str> {
+    let mut is_named = false;
+
+    content
+        .split(|letter: char| letter.is_whitespace() || ENDS.contains(&letter))
+        .filter(move |chunk| {
+            if chunk.is_empty() {
+                return false;
+            }
+            let was_named = is_named;
+            is_named = chunk.strip_suffix('=').is_some_and(|name| {
+                ["href", "src", "action"]
+                    .iter()
+                    .any(|one| name.eq_ignore_ascii_case(one))
+            });
+
+            was_named || is_link(chunk)
+        })
 }
 
 /// `content` as its reader's program reads it: the letters that HTML and addresses write as
@@ -199,7 +231,9 @@ fn percents(content: &str) -> String {
         let written = bytes.get(at + 1..at + 3).and_then(|two| std::str::from_utf8(two).ok());
         match written.and_then(|two| u8::from_str_radix(two, 16).ok()) {
             Some(byte) if bytes[at] == b'%' => {
-                read.push(byte);
+                // A space or a quote that was written so stood inside an address, and ends none.
+                let ends = byte.is_ascii_whitespace() || ENDS.contains(&char::from(byte));
+                read.push(if ends { b'~' } else { byte });
                 at += 3;
             }
             _ => {
@@ -220,7 +254,13 @@ fn is_link(chunk: &str) -> bool {
 
 fn carries(chunk: &str, own: &str) -> bool {
     let (place, rest) = match chunk.split_once("//") {
-        Some((_, after)) => {
+        Some((before, after)) => {
+            // An address that carries another one: what stands in front of that is read as well. The
+            // name of a scheme alone is none.
+            let before = before.strip_suffix(':').unwrap_or(before);
+            if before.contains(['/', '\\', '?', '#', '=']) && carries(before, own) {
+                return true;
+            }
             let host = after.find(['/', '?', '#', '\\']).unwrap_or(after.len());
             (&after[..host], &after[host..])
         }
@@ -266,73 +306,211 @@ fn is_telling(name: &str) -> bool {
     TELLING.contains(&name.to_ascii_lowercase().as_str()) || words.split(' ').any(|word| TELLING.contains(&word))
 }
 
-/// `subject` with `…` in the place of what may be a code: a number of six digits or more, also in
-/// groups, and a word of six letters and digits or more that is none. A code mostly stands in the
-/// subject, and one in a mail that nobody marked as private would be in the log.
+/// `subject` with `…` in the place of what may be a code: six digits or more, whatever signs and
+/// spaces stand between them, and a run of letters and digits that is no word.
+///
+/// A code mostly stands in the subject, and one in a mail that nobody marked as private would be in
+/// the log. This finds the most of them and not all: who is shown a subject at all is decided in
+/// [`Sight`](crate::sight::Sight).
 pub(crate) fn without_codes(subject: &str) -> String {
+    let mut codes = numbers(subject);
+    codes.extend(odd_runs(subject));
+    codes.sort_unstable_by_key(|code| code.start);
+
     let mut read = String::with_capacity(subject.len());
-    let mut rest = subject;
-    while let Some(first) = rest.chars().next() {
-        let (whole, after) = rest.split_at(run_of_groups(rest).max(first.len_utf8()));
-        let core = whole.trim_matches(SEPARATORS);
-        if is_a_code(core) {
-            read.push_str(&whole.replacen(core, "…", 1));
-        } else {
-            read.push_str(whole);
+    let mut done = 0;
+    for code in codes {
+        if code.start >= done {
+            read.push_str(&subject[done..code.start]);
+            read.push('…');
         }
-        rest = after;
+        done = done.max(code.end);
     }
+    read.push_str(&subject[done..]);
 
     read
 }
 
-/// What stands between the groups of one number.
-const SEPARATORS: [char; 3] = ['-', '_', '.'];
-
-/// How long the run of letters, digits and what joins them is that `text` begins with. Groups of
-/// digits with a space between them, `123 456`, are one run.
-fn run_of_groups(text: &str) -> usize {
-    let run_at = |text: &str| {
-        text.find(|letter: char| {
-            !(letter.is_ascii_alphanumeric() || letter.is_numeric() || SEPARATORS.contains(&letter))
-        })
-        .unwrap_or(text.len())
-    };
-    let is_group = |run: &str| {
-        let digits = run.trim_matches(SEPARATORS);
-        digits.chars().count() >= 3 && digits.chars().all(char::is_numeric)
-    };
-
-    let mut end = run_at(text);
-    let mut last = &text[..end];
-    while is_group(last) {
-        let Some(space) = text[end..].chars().next().filter(|letter| letter.is_whitespace()) else {
-            break;
-        };
-        let from = end + space.len_utf8();
-        let next = &text[from..from + run_at(&text[from..])];
-        if !is_group(next) {
-            break;
-        }
-        end = from + next.len();
-        last = next;
-    }
-
-    end
+/// A run of digits in a subject: where it stands, how many they are, and its number when that is
+/// short.
+struct Group {
+    at: Range<usize>,
+    length: usize,
+    number: u32,
 }
 
-fn is_a_code(run: &str) -> bool {
-    if run.chars().all(|letter| letter.is_numeric() || is_between(letter)) {
-        return is_long_number(run);
+/// Where the digits of `subject` that no letter parts come to six or more, without the dates, the
+/// times and the amounts among them.
+fn numbers(subject: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut is_in_group = false;
+    let mut end = |groups: &mut Vec<Group>| {
+        let left = without_dates(subject, groups);
+        if left.iter().map(|group| group.length).sum::<usize>() >= 6
+            && let (Some(first), Some(last)) = (left.first(), left.last())
+        {
+            found.push(first.at.start..last.at.end);
+        }
+        groups.clear();
+    };
+    for (at, letter) in subject.char_indices() {
+        if letter.is_numeric() {
+            let after = at + letter.len_utf8();
+            let digit = letter.to_digit(10).unwrap_or_default();
+            match groups.last_mut().filter(|_| is_in_group) {
+                Some(group) => {
+                    group.at.end = after;
+                    group.length += 1;
+                    group.number = group.number.saturating_mul(10).saturating_add(digit);
+                }
+                None => groups.push(Group {
+                    at: at..after,
+                    length: 1,
+                    number: digit,
+                }),
+            }
+            is_in_group = true;
+        } else {
+            is_in_group = false;
+            if letter.is_alphabetic() {
+                end(&mut groups);
+            }
+        }
     }
-    let odd: usize = run
-        .split(SEPARATORS)
+    end(&mut groups);
+
+    found
+}
+
+/// `groups` without those that are a date, a year, a time or an amount of money.
+fn without_dates<'a>(subject: &str, groups: &'a [Group]) -> Vec<&'a Group> {
+    let is_year = |group: &Group| group.length == 4 && (1900..2100).contains(&group.number);
+    let is_part = |group: &Group| group.length <= 2 && (1..=31).contains(&group.number);
+    let between = |one: &Group, other: &Group| &subject[one.at.end..other.at.start];
+    let is_joined = |one: &Group, other: &Group| matches!(between(one, other), "-" | "/" | "." | " " | ", " | ". ");
+    let mut left = Vec::with_capacity(groups.len());
+    let mut at = 0;
+    while at < groups.len() {
+        let rest = &groups[at..];
+        let plain = match rest {
+            [year, month, day, ..]
+                if is_year(year)
+                    && is_part(month)
+                    && is_part(day)
+                    && is_joined(year, month)
+                    && is_joined(month, day) =>
+            {
+                3
+            }
+            [day, month, year, ..]
+                if is_year(year)
+                    && is_part(month)
+                    && is_part(day)
+                    && is_joined(day, month)
+                    && is_joined(month, year) =>
+            {
+                3
+            }
+            [hour, minute, ..]
+                if minute.length == 2
+                    && hour.length <= 2
+                    && hour.number < 24
+                    && minute.number < 60
+                    && between(hour, minute) == ":" =>
+            {
+                2
+            }
+            [year, ..] if is_year(year) => 1,
+            _ => money(subject, rest),
+        };
+        if plain == 0 {
+            left.push(&groups[at]);
+        }
+        at += plain.max(1);
+    }
+
+    left
+}
+
+/// How many of the first `groups` are one amount of money, with its sign on one side: `€1,250.00`.
+fn money(subject: &str, groups: &[Group]) -> usize {
+    let is_sign = |letter: Option<char>| letter.is_some_and(|letter| "$€£¥₹₪₺₽₩".contains(letter));
+    let mut count = 1;
+    while let [last, next] = &groups[count - 1..groups.len().min(count + 1)]
+        && matches!(&subject[last.at.end..next.at.start], "." | ",")
+        && matches!(next.length, 2 | 3)
+    {
+        count += 1;
+    }
+    let Some(last) = groups.get(count - 1) else {
+        return 0;
+    };
+    let before = subject[..groups[0].at.start].trim_end().chars().next_back();
+    let after = subject[last.at.end..].trim_start().chars().next();
+
+    if is_sign(before) || is_sign(after) { count } else { 0 }
+}
+
+/// Where the runs of letters, digits and signs without a space stand in `subject` that are no word:
+/// `A1B2C3`, `k3j9-x2q7`, `Kx7!pQ2z`, `QWKZPL`.
+fn odd_runs(subject: &str) -> Vec<Range<usize>> {
+    let is_of_run = |letter: char| letter.is_ascii_graphic() && !matches!(letter, '(' | ')' | '[' | ']' | '"' | '/');
+    let mut found = Vec::new();
+    let mut rest = 0;
+    while let Some(start) = subject[rest..].find(is_of_run).map(|at| rest + at) {
+        let end = subject[start..]
+            .find(|letter| !is_of_run(letter))
+            .map_or(subject.len(), |length| start + length);
+        let run = subject[start..end].trim_matches(|letter: char| !letter.is_ascii_alphanumeric());
+        if is_odd(run) {
+            let start = start + subject[start..end].find(run).unwrap_or_default();
+            found.push(start..start + run.len());
+        }
+        rest = end;
+    }
+
+    found
+}
+
+fn is_odd(run: &str) -> bool {
+    let words = || run.split(|letter: char| !letter.is_ascii_alphanumeric());
+    let length = |word: &str| word.chars().count();
+    if !run.contains(|letter: char| letter.is_ascii_alphabetic()) {
+        return false;
+    }
+    let has_digit = run.contains(|letter: char| letter.is_ascii_digit());
+    let odd: usize = words()
         .filter(|word| !is_plain(word) && !is_plain_label(word))
-        .map(|word| word.chars().count())
+        .map(length)
+        .sum();
+    if has_digit && odd >= 6 {
+        return true;
+    }
+    // `A1-B2-C3`: how often a letter follows a digit or the other way round.
+    let signs: Vec<bool> = run
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|letter| letter.is_ascii_digit())
+        .collect();
+    if signs.windows(2).filter(|two| two[0] != two[1]).count() >= 4 {
+        return true;
+    }
+    // Nobody can say `QWKZPL` or `BCDF-482`. The numbers of a date or of a version are no part of it.
+    let is_said = |word: &str| word.contains(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']);
+    let letters: usize = words()
+        .map(|word| word.chars().filter(char::is_ascii_alphabetic).count())
+        .sum();
+    let unsaid: usize = words()
+        .filter(|word| !is_said(word) && !(word.len() == 4 && (word.starts_with("19") || word.starts_with("20"))))
+        .map(length)
         .sum();
 
-    odd >= 6 && run.chars().any(char::is_numeric)
+    letters >= 4 && !words().any(is_said) && unsaid >= 6
 }
+
+/// What stands between the groups of one number in an address.
+const SEPARATORS: [char; 3] = ['-', '_', '.'];
 
 fn is_between(letter: char) -> bool {
     letter.is_whitespace() || SEPARATORS.contains(&letter)
@@ -436,6 +614,17 @@ mod tests {
             "https://a7k2m9q4.example.com/".to_owned(),
             "</k3j9x2".to_owned(),
             "<a href=\"</k3j9x2\">".to_owned(),
+            // What was escaped inside an address ends none.
+            "https://example.com/login?name=Ada%20Lovelace&code=482913".to_owned(),
+            "https://example.com/login?name=O%27Hara&token=welcome".to_owned(),
+            "<a href='https://example.com/login?name=%22Ada%22%3Bx&amp;code=48213'>".to_owned(),
+            // And what stands in front of an address inside an address is one.
+            "example.com/login/k3j9x2q7?next=https://example.com/".to_owned(),
+            "/login/k3j9x2q7?next=https://example.com/".to_owned(),
+            "myapp:login?code=482913&next=https://example.com/".to_owned(),
+            "<a href=\"k3j9x2q7\">".to_owned(),
+            "<a HREF='#login=welcome'>".to_owned(),
+            "https://example.com/in?passcode=48213".to_owned(),
         ] {
             assert!(is_in(&mail, "example.com"), "{mail}");
         }
@@ -488,6 +677,38 @@ mod tests {
         ] {
             assert_eq!(without_codes(subject), left, "{subject}");
         }
+        for code in [
+            "48 29 13",
+            "4 8 2 9 1 3",
+            "482–913",
+            "482\u{2011}913",
+            "482·913",
+            "482,913",
+            "482/913",
+            "482:913",
+            "482+913",
+            "4829-13",
+            "48-29-1377",
+            "4829 13",
+            "482) 913",
+            "482_913",
+            "48.29.13",
+            "４８２９１３",
+            "QWKZPL",
+            "QWK-ZPL",
+            "kqzvxjwb",
+            "WXYZ48",
+            "BCDF-482",
+            "A1-B2-C3",
+            "Kx7!pQ2z",
+        ] {
+            assert_eq!(
+                without_codes(&format!("Use {code} to sign in")),
+                "Use … to sign in",
+                "{code}"
+            );
+            assert_eq!(without_codes(code), "…", "{code}");
+        }
         for subject in [
             "",
             "Your order 10245 is on its way",
@@ -497,7 +718,12 @@ mod tests {
             "Version 1.2.3-beta4 of the B2B-shop",
             "The 4th-quarter report",
             "Dec 24 2026, 10:30 to 12:45",
+            "Dec 24, 2026, 10:30 – 24.12.2026 9:15",
             "Ada, Bo und 3 weitere – 50% off…",
+            "Your receipt for €1,250.00",
+            "Rechnung über 1.250,00 € vom 24.12.2026",
+            "URGENT: your invoice, FYI",
+            "Re: HTML and CSS for the PDF",
         ] {
             assert_eq!(without_codes(subject), subject);
         }
@@ -524,6 +750,8 @@ mod tests {
         ] {
             is_in(mail, "");
             is_in(&format!("https://example.com/{mail}"), "");
+            without_codes(mail);
+            without_codes(&format!("é1{mail}2–{mail}３4 €{mail}5,678.90"));
         }
         assert_eq!(entities("a&amp;b&#x41c&#66;&nbsp;&token=1"), "a&b\u{41c}B &token=1");
         assert_eq!(percents("%41%2f%"), "A/%");
