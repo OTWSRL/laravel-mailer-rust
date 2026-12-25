@@ -15,7 +15,7 @@ use otwdesign_admin::{Access, Admin, AdminUser, Card, Notice, Person};
 
 use crate::config;
 use crate::names::{MAILER, MANAGE_MAIL};
-use crate::service::Mailer;
+use crate::service::{Mailer, cleaned};
 use crate::store::State;
 
 /// Where the menu's item leads, and what stands under it.
@@ -39,7 +39,10 @@ pub(crate) fn add_to<U: AdminUser>(admin: &mut Admin) {
         .order(ORDER)
         .managers_only(true);
     admin.resource(log::Log::<U>::new()).under(TOP).order(ORDER + 1);
-    let settings = admin.settings(settings::Settings).under(TOP).order(ORDER + 2);
+    let settings = admin
+        .settings(settings::Settings::<U>::new())
+        .under(TOP)
+        .order(ORDER + 2);
     "Settings".clone_into(&mut settings.label);
 }
 
@@ -61,6 +64,25 @@ async fn now<U: AdminUser>(request: &Request) -> laravel::Result<Access> {
     }
 
     Ok(now)
+}
+
+/// Who is asking, when it is somebody who manages users: they alone are shown where mail goes. The admin
+/// asks that of every way to a connection but its list, which it leaves to the package.
+async fn managing(request: &Request) -> laravel::Result<Access> {
+    let access = access(request)?;
+    if !access.manages().await? {
+        laravel::abort!(403);
+    }
+
+    Ok(access)
+}
+
+/// A setting as the application's log names it: in one line, and no longer than a person reads.
+fn quoted(value: &str) -> String {
+    match cleaned(value).as_str() {
+        "" => "nothing".to_owned(),
+        value => format!("\u{201c}{value}\u{201d}"),
+    }
 }
 
 async fn person<U: AdminUser>(request: &Request) -> laravel::Result<Person> {

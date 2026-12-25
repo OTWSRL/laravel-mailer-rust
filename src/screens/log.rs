@@ -17,9 +17,11 @@ use crate::engine::Unsent;
 use crate::log::{self, Content, Kept, Logged, Status};
 use crate::names::{MAILER, MANAGE_MAIL, READ_MAIL_LOG};
 use crate::presses::{self, What};
+use crate::readers::Readers;
+use crate::service::Mailer;
 use crate::sight::Sight;
 use crate::store::{self, Choices};
-use crate::{sweep, when};
+use crate::{sweep, when, work};
 
 const AGAIN: &str = "again";
 const DELETE: &str = "delete";
@@ -27,6 +29,7 @@ const CLEAR: &str = "clear";
 
 const NOT_SHOWN: &str = "The subject of an email, and what it says, are shown only to people who manage users.";
 const GONE_FOR_GOOD: &str = "This can't be undone.";
+const BUSY: &str = "The email log is being searched already. Try again in a moment.";
 
 pub(super) struct Log<U> {
     user: PhantomData<fn() -> U>,
@@ -96,14 +99,28 @@ impl<U: AdminUser> Resource for Log<U> {
     }
 
     async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
-        let sight = Sight::of(&access(request)?).await?;
+        let access = access(request)?;
+        let sight = Sight::of(&access).await?;
         let choices = store::state(None).await?.choices;
-        let found = matching(&choices, query, sight);
-        let entries = log::page(&found, query.offset(), query.per_page, sight).await?;
+        let (found, offset, limit) = (matching(&choices, query, sight), query.offset(), query.per_page);
+        let is_dear = Readers::is_dear(query.search.is_some(), offset);
+        let mailer = laravel::resolve::<Mailer>().await?;
+        let Some(place) = mailer.readers().place(number(&access)?, is_dear).await else {
+            laravel::abort!(503, BUSY);
+        };
+        // Whoever leaves doesn't stop the statement, so its place is taken until it has ended.
+        let (entries, total) = work::to_its_end(async move {
+            let _place = place;
+            let entries = log::page(&found, offset, limit, sight).await?;
+            let total = log::count(&found, offset, limit, entries.len()).await?;
+
+            Ok::<_, laravel::Error>((entries, total))
+        })
+        .await??;
         let names = store::names(entries.iter().filter_map(|entry| entry.connection_id)).await?;
 
         Ok(Listing {
-            total: log::count(&found, query.offset(), query.per_page, entries.len()).await?,
+            total,
             rows: entries.iter().map(|entry| row(entry, &names, sight)).collect(),
         })
     }
@@ -117,8 +134,14 @@ impl<U: AdminUser> Resource for Log<U> {
             return Ok(Notice::error(What::Delete.refused()));
         }
         let ids: Vec<i64> = ids.iter().filter_map(|id| id.parse().ok()).collect();
-        let gone = log::delete(&ids).await?;
-        tracing::info!(actor = who, entries = ?ids, gone, "Email: entries were deleted from the email log");
+        // Whoever leaves while it is under way doesn't take the line about it with them.
+        let gone = work::to_its_end(async move {
+            let gone = log::delete(&ids).await?;
+            tracing::info!(actor = who, entries = ?ids, gone, "Email: entries were deleted from the email log");
+
+            Ok::<_, laravel::Error>(gone)
+        })
+        .await??;
 
         Ok(Notice::success(match gone {
             1 => "1 email deleted from the log.".to_owned(),
@@ -171,9 +194,14 @@ impl<U: AdminUser> Log<U> {
         if !presses::may(who, What::Delete).await? {
             return Ok(Answer::refused(Invalid::form(What::Delete.refused())));
         }
-        log::clear().await?;
-        tracing::info!(actor = who, "Email: the whole email log was deleted");
-        sweep::in_the_background();
+        work::to_its_end(async move {
+            log::clear().await?;
+            tracing::info!(actor = who, "Email: the whole email log was deleted");
+            sweep::in_the_background();
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await??;
 
         Ok(Answer::to_list("Every email was deleted from the log."))
     }
@@ -194,6 +222,12 @@ impl<U: AdminUser> Log<U> {
         if !presses::may(who, What::Again).await? {
             return refused(What::Again.refused().to_owned());
         }
+        // Before it goes: whoever sends it may leave while it does.
+        tracing::info!(
+            actor = who,
+            entry = entry.id,
+            "Email: an email of the log is sent again"
+        );
         let sent = match log::again(&choices, &entry).await? {
             Ok(sent) => sent,
             Err(not) => return refused(not.said().to_owned()),
@@ -202,7 +236,7 @@ impl<U: AdminUser> Log<U> {
             actor = who,
             entry = entry.id,
             went = sent.is_ok(),
-            "Email: an email of the log was sent again"
+            "Email: an email of the log that was sent again has ended"
         );
 
         match sent {
@@ -382,14 +416,12 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
         None if !sight.is_whole() => card.text(NOT_SHOWN),
         None => card.text(Content::of(&entry.content).why()),
         Some(Kept { html, text, .. }) => {
+            if let Some(text) = text {
+                card = card.lines("The email as plain text", text);
+            }
+            // Behind the words, which need nobody to draw a stranger's page.
             if let Some(html) = html {
                 card = card.html("The email", html);
-            }
-            if let Some(text) = text {
-                if html.is_some() {
-                    card = card.heading("Its plain text");
-                }
-                card = card.lines("The email as plain text", text);
             }
             if html.is_none() && text.is_none() {
                 card = card.text("It has no text.");
@@ -404,14 +436,15 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
     let delete = Button::new(DELETE, "Delete")
         .removes()
         .confirm(format!("Delete this email from the log? {GONE_FOR_GOOD}"));
-    let again = kept.filter(|kept| kept.envelope.files.is_empty()).map(|_| {
+    let not = kept.and_then(log::not_whole);
+    if let Some(not) = &not {
+        card = card.text(not.said());
+    }
+    let again = (kept.is_some() && not.is_none()).then(|| {
         Button::new(AGAIN, "Send again")
             .primary()
             .confirm("Send this email again, to everybody it went to?")
     });
-    if kept.is_some() && again.is_none() {
-        card = card.text(log::Not::Whole.said());
-    }
 
     card.buttons(again.into_iter().chain([delete]))
 }

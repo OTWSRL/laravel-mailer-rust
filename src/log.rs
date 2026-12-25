@@ -4,11 +4,12 @@
 //! when somebody switched that on, in a table of its own, and never for a mail that is private or
 //! that carries what lets its reader in.
 
+use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::Duration;
 
 use laravel::db::{self, Builder, col, values};
-use laravel::mail::{Address, Email, Message, SentMessage};
+use laravel::mail::{Address, Email, Message, SentMessage, TransportOption};
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::Private;
 use serde::{Deserialize, Serialize};
@@ -184,6 +185,10 @@ pub(crate) struct Envelope {
     pub(crate) tags: Vec<(String, String)>,
     /// The names of its files, which are not kept.
     pub(crate) files: Vec<String>,
+    /// Whether another package gave a mailer something to do with it (a transport option), which isn't
+    /// kept either.
+    #[serde(default)]
+    pub(crate) is_instructed: bool,
 }
 
 /// What a mail said, as it is kept.
@@ -503,7 +508,7 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
     }
     // PostgreSQL's text can't hold the character 0, and no mail shows one.
     let whole = |part: Option<&str>| part.map(|part| part.replace('\0', ""));
-    let kept = Kept {
+    let mut kept = Kept {
         envelope: Envelope {
             from: email.from().clone(),
             reply_to: email.reply_to().to_vec(),
@@ -518,6 +523,7 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
                 .iter()
                 .map(|file| file.file_name().to_owned())
                 .collect(),
+            is_instructed: false,
         },
         html: whole(email.html()),
         text: whole(email.text()),
@@ -535,8 +541,25 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
     if kept.parts().chain(senders()).any(|part| token::is_in(part, own)) {
         return (Content::Link, None);
     }
+    kept.envelope.is_instructed = is_instructed(email);
 
     (Content::Kept, Some(kept))
+}
+
+/// Whether the mail carries options of other packages than this. The framework gives an option only to
+/// whoever knows its type. All of them stand in what it writes of a mail for a developer, at the end; should
+/// it write that in another way one day, each mail counts as one that has some.
+fn is_instructed(email: &Email) -> bool {
+    let ours: BTreeMap<&str, serde_json::Value> = email
+        .option::<Repeats>()
+        .ok()
+        .flatten()
+        .and_then(|repeats| serde_json::to_value(repeats).ok())
+        .map(|repeats| (Repeats::NAME, repeats))
+        .into_iter()
+        .collect();
+
+    !format!("{email:?}").ends_with(&format!("options: {ours:?} }}"))
 }
 
 /// An address as the log keeps it: in small letters and no longer than its column.
@@ -671,6 +694,8 @@ pub(crate) enum Not {
     Kept,
     /// It had files, and they aren't kept: without them it is another mail.
     Whole,
+    /// Another package told a mailer what to do with it, and that isn't kept.
+    Instructed,
     /// Somebody did so a moment ago.
     Yet,
 }
@@ -680,9 +705,21 @@ impl Not {
         match self {
             Self::Kept => "It can't be sent again, because what it said wasn't kept.",
             Self::Whole => "It can't be sent again, because it had files with it and files aren't kept.",
+            Self::Instructed => {
+                "It can't be sent again: another package gave instructions with it for whoever sends it, and those aren't kept."
+            }
             Self::Yet => "It was sent again a moment ago. Wait half a minute before you send it once more.",
         }
     }
+}
+
+/// Why what is `kept` of a mail isn't enough to send it again.
+pub(crate) fn not_whole(kept: &Kept) -> Option<Not> {
+    if !kept.envelope.files.is_empty() {
+        return Some(Not::Whole);
+    }
+
+    kept.envelope.is_instructed.then_some(Not::Instructed)
 }
 
 /// Sends the mail of `entry` again, to the people it went to and to nobody else, as a mail of its
@@ -694,8 +731,8 @@ pub(crate) async fn again(
     let Some(kept) = kept(choices, entry).await? else {
         return Ok(Err(Not::Kept));
     };
-    if !kept.envelope.files.is_empty() {
-        return Ok(Err(Not::Whole));
+    if let Some(not) = not_whole(&kept) {
+        return Ok(Err(not));
     }
     // One statement on one row, so that of two presses at once one is first. A copy counts with the
     // entry it began with: each copy is an entry of its own, and could be sent again at once.

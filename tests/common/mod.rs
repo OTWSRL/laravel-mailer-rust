@@ -98,6 +98,8 @@ pub enum Mood {
     Dawdles,
     /// It keeps its thread to itself for eight seconds.
     Blocks,
+    /// It says no, with twenty million letters.
+    Rambles,
     Hangs,
     Panics,
 }
@@ -251,6 +253,7 @@ impl Service for Pigeons {
             Mood::Refuses | Mood::Quotes => Ok(Err(Problem::form("The pigeons are on strike."))),
             // A field nobody has.
             Mood::Unsure => Ok(Err(Problem::field("_form\"><script>", "What is this?"))),
+            Mood::Rambles => Ok(Err(Problem::form("Coo ".repeat(5_000_000)))),
             Mood::Later | Mood::Explains => Err(laravel::Error::msg(format!("no judge for {whistle}"))),
             Mood::Hangs | Mood::Crowded | Mood::Dawdles => std::future::pending().await,
             Mood::Blocks => {
@@ -295,6 +298,7 @@ impl Service for Pigeons {
             }
             Mood::Explains => return Err(Failure::not_now("The pigeons are out. ".repeat(20))),
             Mood::Later => return Err(Failure::not_now("The pigeons are asleep.")),
+            Mood::Rambles => return Err(Failure::refused("Coo ".repeat(5_000_000))),
             Mood::Unsure => return Err(Failure::not_known("The pigeon didn't come back.")),
             Mood::Hangs => std::future::pending().await,
             Mood::Panics => panic!("a cat with {}", settings.get("whistle")),

@@ -1,10 +1,12 @@
 //! Email → Settings: which connections send, who mails are from, and what the log keeps.
 
+use std::marker::PhantomData;
+
 use laravel::db::{self, values};
 use laravel::prelude::*;
-use otwdesign_admin::{Asks, Field, Group, Invalid, Person, SettingsScreen, Values, When};
+use otwdesign_admin::{AdminUser, Asks, Field, Group, Invalid, Person, SettingsScreen, Values, When};
 
-use super::{SETTINGS, notice, standing};
+use super::{SETTINGS, notice, quoted, standing};
 use crate::names::MANAGE_MAIL;
 use crate::service::{Mailer, in_a_line};
 use crate::store::{self, Choices, MOST_DAYS, now};
@@ -20,9 +22,17 @@ const KEEPS_LOG: &str = "keeps_log";
 const KEEPS_CONTENT: &str = "keeps_content";
 const DAYS: &str = "days";
 
-pub(super) struct Settings;
+pub(super) struct Settings<U> {
+    user: PhantomData<fn() -> U>,
+}
 
-impl SettingsScreen for Settings {
+impl<U> Settings<U> {
+    pub(super) const fn new() -> Self {
+        Self { user: PhantomData }
+    }
+}
+
+impl<U: AdminUser> SettingsScreen for Settings<U> {
     fn slug(&self) -> &str {
         SETTINGS
     }
@@ -77,7 +87,10 @@ impl SettingsScreen for Settings {
                         .help("It sends what the main connection doesn't take."),
                 )
                 .field(Field::checkbox(STOPPED, "Do not send any email").help(
-                    "Nothing leaves this site: no sign-in codes and no links to a new password either. Test emails still go.",
+                    "Nothing leaves this site but test emails and the word to its managers that this page was changed: no \
+                     sign-in codes and no links to a new password. Whoever gets their sign-in code by email then can't get \
+                     in, unless they have another way or a backup code, and that can be you. If nobody can get in any more, \
+                     whoever runs the site switches this off on the server with the command mailer:own.",
                 )),
             Group::new("Sender")
                 .text(
@@ -153,8 +166,8 @@ impl SettingsScreen for Settings {
             .await?;
         said(&before.choices, &new, by).await?;
         if goes_elsewhere(&before.choices, &new) {
-            let changed = changed(&before.choices, &new).join(", ");
-            notice::after(by, before, changed).await?;
+            let changed = named(&changes(&before.choices, &new));
+            notice::after::<U>(by, before, changed).await?;
         }
 
         Ok(Ok(()))
@@ -163,11 +176,11 @@ impl SettingsScreen for Settings {
 
 /// Writes who changed what, and lets go what isn't to be kept any more, once the change is kept.
 async fn said(before: &Choices, new: &Choices, by: &Person) -> laravel::Result<()> {
-    let changed = changed(before, new);
-    if changed.is_empty() {
+    let changes = changes(before, new);
+    if changes.is_empty() {
         return Ok(());
     }
-    let (actor, changed) = (by.id().to_owned(), changed.join(", "));
+    let (actor, changed) = (by.id().to_owned(), recorded(&changes));
     let lets_go = new.days < before.days || (before.keeps_content && !new.keeps_content);
 
     db::after_commit(async move || {
@@ -260,9 +273,33 @@ fn values_of(choices: &Choices) -> Values {
     .collect()
 }
 
-/// What changed, in the words of the form. The values aren't said.
-fn changed(before: &Choices, new: &Choices) -> Vec<&'static str> {
-    let (before, new) = (values_of(before), values_of(new));
+/// One setting that a save changes: what it is about, and its values before and after. A connection is
+/// there by its number.
+struct Change {
+    about: &'static str,
+    before: String,
+    after: String,
+}
+
+/// What the changes are about, and no values: for a mail.
+fn named(changes: &[Change]) -> String {
+    changes.iter().map(|one| one.about).collect::<Vec<_>>().join(", ")
+}
+
+/// The changes with their values, for the application's log.
+fn recorded(changes: &[Change]) -> String {
+    let one = |change: &Change| {
+        let Change { about, before, after } = change;
+
+        format!("{about} from {} to {}", quoted(before), quoted(after))
+    };
+
+    changes.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// What changed, in the words of the form.
+fn changes(before: &Choices, new: &Choices) -> Vec<Change> {
+    let (mut before, mut new) = (values_of(before), values_of(new));
 
     [
         (MAIN, "the main connection"),
@@ -276,8 +313,11 @@ fn changed(before: &Choices, new: &Choices) -> Vec<&'static str> {
         (DAYS, "how long the log is kept"),
     ]
     .into_iter()
-    .filter(|(key, _)| before.get(*key) != new.get(*key))
-    .map(|(_, words)| words)
+    .filter_map(|(key, about)| {
+        let (before, after) = (before.remove(key)?, new.remove(key)?);
+
+        (before != after).then_some(Change { about, before, after })
+    })
     .collect()
 }
 
@@ -326,7 +366,12 @@ mod tests {
         assert_eq!(read(&values_of(&held), &held), Ok(held.clone()));
         let new = read(&typed(&[(MAIN, ""), (KEEPS_LOG, "")]), &held).unwrap();
         assert_eq!((new.main, new.keeps_log, new.keeps_content), (None, false, true));
-        assert_eq!(changed(&held, &new), ["the main connection", "whether a log is kept"]);
+        let changed = changes(&held, &new);
+        assert_eq!(named(&changed), "the main connection, whether a log is kept");
+        assert_eq!(
+            recorded(&changed),
+            "the main connection from \u{201c}3\u{201d} to nothing, whether a log is kept from \u{201c}1\u{201d} to nothing"
+        );
         assert!(goes_elsewhere(&held, &new) && !goes_elsewhere(&held, &held));
     }
 

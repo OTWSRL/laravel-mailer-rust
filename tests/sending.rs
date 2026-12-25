@@ -307,6 +307,52 @@ async fn changed_meanwhile<F: Future<Output = laravel::Result<()>> + Send + 'sta
     told.await.expect("it ends")
 }
 
+/// A migration, say, holds the log's table: the mail goes all the same, and nobody waits longer than two
+/// seconds for its entry.
+#[laravel::test]
+async fn a_log_that_is_locked_holds_a_mail_for_two_seconds() -> laravel::Result<()> {
+    let lock = match database().0.as_str() {
+        "postgres" => "lock table mailer_log in access exclusive mode",
+        "mysql" | "mariadb" => "lock tables mailer_log write",
+        _ => return Ok(()),
+    };
+    let world = World::default();
+    let app = apart(&world, "locked_log", |builder| builder).await;
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        let (locked, is_locked) = oneshot::channel();
+        let (free, is_free) = oneshot::channel::<()>();
+        laravel::task::background(hold(lock, locked, is_free))?;
+        is_locked.await.expect("it is locked");
+        let began = Instant::now();
+        send("Hello").await?;
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_secs(2) && took < Duration::from_millis(2_800),
+            "{took:?}"
+        );
+        assert_eq!(world.brought_by(), ["Coop"]);
+        drop(free);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Holds a table with the statement `lock` until `is_free` is told or dropped.
+async fn hold(lock: &'static str, locked: oneshot::Sender<()>, is_free: oneshot::Receiver<()>) -> laravel::Result<()> {
+    db::transaction(async move |tx| {
+        tx.query(lock).unprepared().await?;
+        let _ = locked.send(());
+        let _ = is_free.await;
+        if lock.starts_with("lock tables") {
+            tx.query("unlock tables").unprepared().await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// A migration, say, holds the settings' table.
 #[laravel::test]
 async fn settings_that_are_locked_are_waited_for_three_seconds_and_hold_no_connections() -> laravel::Result<()> {
@@ -321,18 +367,7 @@ async fn settings_that_are_locked_are_waited_for_three_seconds_and_hold_no_conne
         choose(Some(loft("Coop").await?), None).await?;
         let (locked, is_locked) = oneshot::channel();
         let (free, is_free) = oneshot::channel::<()>();
-        laravel::task::background(async move {
-            db::transaction(async move |tx| {
-                tx.query(lock).unprepared().await?;
-                let _ = locked.send(());
-                let _ = is_free.await;
-                if lock.starts_with("lock tables") {
-                    tx.query("unlock tables").unprepared().await?;
-                }
-                Ok(())
-            })
-            .await
-        })?;
+        laravel::task::background(hold(lock, locked, is_free))?;
         is_locked.await.expect("it is locked");
         let began = Instant::now();
         let codes = join_all((0..30).map(|_| laravel::task::spawn(code())));

@@ -286,17 +286,24 @@ async fn the_frameworks_own_links_are_not_kept_in_any_form_they_can_have() -> la
                 })
                 .await?;
         }
+        // In what a mail carries that nobody reads: a header and a tag.
+        mail::to("ada@example.test")
+            .send(note("Hello").header("X-Way", "https://s.example/x7Kq"))
+            .await?;
+        mail::to("ada@example.test")
+            .send(note("Hello").tag("way", "k3J9x2Q7mZ4vT8pL"))
+            .await?;
         // And in a subject.
         mail::to("ada@example.test")
             .send(note("https://s.example/x7Kq"))
             .await?;
 
         let entries = entries().await?;
-        assert_eq!(entries.len(), 9);
+        assert_eq!(entries.len(), 11);
         for one in &entries {
             assert_eq!(one.content, "link", "{one:?}");
         }
-        assert!(entries[0].subject.is_some() && entries[8].subject.is_none());
+        assert!(entries[0].subject.is_some() && entries[10].subject.is_none());
         assert_eq!(rows("mailer_contents").await?, 0);
 
         Ok(())
@@ -355,6 +362,7 @@ async fn what_went_out_stays_sent_whatever_a_later_try_says() -> laravel::Result
 
 #[laravel::test]
 async fn a_log_that_cannot_be_written_fails_no_mail() -> laravel::Result<()> {
+    keep_the_log();
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
@@ -362,6 +370,12 @@ async fn a_log_that_cannot_be_written_fails_no_mail() -> laravel::Result<()> {
         db::default_connection()?.schema().drop("mailer_log").await?;
         send("One").await?;
         assert_eq!(world.brought_by(), ["Coop"]);
+        // The database's own words quote what it was given, or the statement. They are said nowhere.
+        let lines = logged("couldn't be written into the email log");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for said in ["mailer_log", "example.test", "insert"] {
+            assert!(!lines[0].to_lowercase().contains(said), "{lines:?}");
+        }
         if ["mysql", "mariadb"].contains(&database().0.as_str()) {
             return Ok(());
         }
