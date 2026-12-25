@@ -14,8 +14,9 @@
 # - The three servers of tests/databases.yml, the Compose project `mailer-tests`: PostgreSQL on 54991,
 #   MySQL on 33991 and MariaDB on 33992, on this machine's own address. They have to be running: this
 #   script says how to start them, and never starts, stops or removes one. On them it makes and drops
-#   only its own databases: mailer_tests, mailer_e2e, and the copies of the first that the framework makes
-#   for tests running at once.
+#   only its own databases: mailer_tests, mailer_e2e, one more for each test that needs several connections
+#   at once (their names are in `apart` below), and the copies of the first that the framework makes for
+#   tests running at once.
 # - The example site on 127.0.0.1:8991 and 8992, which tests/races.sh and the browser tests start
 #   and stop.
 # - One run at a time: a second one would drop the first one's databases under it.
@@ -142,7 +143,9 @@ drop_copies() {
 trap drop_copies EXIT
 trap 'exit 130' INT TERM
 drop_copies
-for database in mailer_tests mailer_e2e; do
+# The tests' `apart` (tests/common/mod.rs) names them.
+apart="mailer_behind mailer_behind_copy mailer_locked mailer_locked_log mailer_readers mailer_snapshot mailer_transaction"
+for database in mailer_tests mailer_e2e $apart; do
     postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database"
     mysql -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
     mariadb -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
