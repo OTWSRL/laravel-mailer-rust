@@ -617,6 +617,13 @@ async fn a_file_that_never_comes_keeps_no_other_mail_waiting() -> laravel::Resul
     let office = PostOffice::open().await;
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = silent.local_addr().unwrap().port();
+    let called = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = std::sync::Arc::clone(&called);
+    tokio::spawn(async move {
+        while let Ok((call, _)) = silent.accept().await {
+            calls.lock().unwrap().push(call);
+        }
+    });
     let inside = format!("localhost:{},localhost:{port}", office.port);
     let app = with(&world).with_env("MAILER_HOSTS_INSIDE", inside).create();
     app.scope(async || {
@@ -633,6 +640,8 @@ async fn a_file_that_never_comes_keeps_no_other_mail_waiting() -> laravel::Resul
             for _ in 0..5 {
                 send("Contact").await?;
             }
+            // Each that is fetched holds memory and a call to somebody's server.
+            assert_eq!(called.lock().unwrap().len(), 4);
             Ok::<_, laravel::Error>(began.elapsed())
         };
         let (flood, others) = tokio::join!(flood, others);

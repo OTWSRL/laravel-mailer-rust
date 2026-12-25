@@ -430,6 +430,23 @@ mod tests {
         assert_eq!((line.under_way.len(), line.of.len(), line.first.len()), (0, 0, 0));
     }
 
+    /// Not the newest, when their address has a place already and another one's has none.
+    #[tokio::test]
+    async fn an_address_that_has_no_place_goes_before_a_newer_mail_to_one_that_has() {
+        let gates = Arc::new(Gates::default());
+        let mut held = Vec::new();
+        for who in ["ada", "bo", "cy", "dee"] {
+            held.push(gates.place(1, 4, to(who), SOON).await.unwrap());
+        }
+        let release = async {
+            tokio::time::sleep(SOON).await;
+            held.pop();
+        };
+        let mails = vec![("eve", to("eve")), ("ada again", to("ada"))];
+        let (went, ()) = tokio::join!(order(&gates, 4, mails), release);
+        assert_eq!(went, ["eve", "ada again"]);
+    }
+
     #[tokio::test]
     async fn one_private_mail_too_many_sends_the_oldest_away() {
         let gates = Arc::new(Gates::default());
