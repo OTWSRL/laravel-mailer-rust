@@ -2,13 +2,13 @@
 
 use laravel::http::client::Attachment;
 use laravel::mail::SentMessage;
-use otwdesign_admin::{Field, Invalid};
+use otwdesign_admin::Field;
 
 use super::{key_field, written};
 use crate::host;
 use crate::http::{self, text_of};
 use crate::letter::Letter;
-use crate::service::{Failure, Service, Settings};
+use crate::service::{Failure, Problem, Service, Settings};
 
 const LABEL: &str = "Mailgun";
 
@@ -43,11 +43,11 @@ impl Service for Mailgun {
     }
 
     /// The domain stands in the address that is asked.
-    async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Invalid>> {
+    async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Problem>> {
         Ok(if host::is_public_name(settings.get("domain")) {
             Ok(())
         } else {
-            Err(Invalid::field(
+            Err(Problem::field(
                 "domain",
                 "Enter the domain's name and nothing else, such as mg.example.com.",
             ))

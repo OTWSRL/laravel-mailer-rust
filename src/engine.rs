@@ -57,9 +57,23 @@ impl TransportOption for Repeats {
     const NAME: &'static str = "mailer.repeats";
 }
 
+tokio::task_local! {
+    static BEFORE: State;
+}
+
+/// Runs `sending` with the settings and connections as they were in `before`, whatever they are now:
+/// for the word to whoever changed them.
+pub(crate) async fn as_before<T>(before: State, sending: impl Future<Output = T>) -> T {
+    BEFORE.scope(before, sending).await
+}
+
 async fn send(email: &Email) -> laravel::Result<SentMessage> {
     let test: Option<Test> = email.option()?;
-    let state = match store::state(test.map(|test| test.connection)).await {
+    let state = match BEFORE.try_with(Clone::clone) {
+        Ok(before) => Ok(before),
+        Err(_) => store::state(test.map(|test| test.connection)).await,
+    };
+    let state = match state {
         Ok(state) => state,
         // The package was put online and its migrations haven't run: the application's mail goes
         // as it went before. Any other failure is one: to hand the mail to the application's own
@@ -179,11 +193,11 @@ async fn attempt(
         Ok(Ok(ended)) => ended,
         Ok(Err(_)) => Err(Failure::not_known(format!(
             "{} broke down while it was sending, so the mail may have gone.",
-            service.label()
+            service.label
         ))),
         Err(_) => Err(Failure::not_known(format!(
             "{} didn't answer in {} seconds, so the mail may have gone.",
-            service.label(),
+            service.label,
             patience.as_secs()
         ))),
     }
@@ -252,6 +266,11 @@ impl Unsent {
                 refused: refused.then(|| Refused("no connection takes this mail".to_owned())),
             },
         )
+    }
+
+    /// What was tried and why it failed, in our words.
+    pub(crate) fn told(&self) -> String {
+        told(&self.tried)
     }
 
     /// The last connection's words, for the person who sent a test email through it.

@@ -1,0 +1,157 @@
+//! The screens under Email: the connections, the log and the settings.
+//!
+//! Who receives this site's password links is decided on two of them. So a change there is for
+//! people who manage users, takes their password each time, and is made behind the admin's lock
+//! with the person asked once more.
+
+mod connections;
+mod log;
+mod notice;
+mod settings;
+
+use laravel::prelude::*;
+use otwdesign_admin::mail::{Reach, mailer_reaches_people};
+use otwdesign_admin::{Access, Admin, AdminUser, Card, Notice, Person};
+
+use crate::config;
+use crate::names::{MAILER, MANAGE_MAIL};
+use crate::store::State;
+
+/// Where the menu's item leads, and what stands under it.
+const TOP: &str = "email-connections";
+const LOG: &str = "email-log";
+const SETTINGS: &str = "email";
+
+/// Behind Users and Roles, in front of an application's own settings.
+const ORDER: i32 = 75;
+
+pub(crate) fn add_to<U: AdminUser>(admin: &mut Admin) {
+    admin
+        .menu("Email", TOP)
+        .icon("email")
+        .order(ORDER)
+        .capability(MANAGE_MAIL)
+        .managers_only(true);
+    admin
+        .resource(connections::Connections::<U>::new())
+        .under(TOP)
+        .order(ORDER)
+        .managers_only(true);
+    admin.resource(log::Log::<U>::new()).under(TOP).order(ORDER + 1);
+    let settings = admin.settings(settings::Settings).under(TOP).order(ORDER + 2);
+    "Settings".clone_into(&mut settings.label);
+}
+
+/// Who is asking. The admin lets nobody else this far.
+fn access(request: &Request) -> laravel::Result<Access> {
+    let Some(access) = Access::of(request) else {
+        laravel::abort!(403);
+    };
+
+    Ok(access)
+}
+
+async fn person<U: AdminUser>(request: &Request) -> laravel::Result<Person> {
+    let Some(user) = request.user::<U>().await? else {
+        laravel::abort!(403);
+    };
+
+    Person::of(&user).await
+}
+
+/// The key of whoever is asking, as the limits per person count by it.
+fn number(access: &Access) -> laravel::Result<i64> {
+    let Ok(number) = access.user_id().parse() else {
+        laravel::abort!(403);
+    };
+
+    Ok(number)
+}
+
+/// How this site's mail goes now, for the screens that decide it.
+async fn standing(state: &State) -> laravel::Result<Standing> {
+    let default = &laravel::config().mail.default;
+    if default != MAILER {
+        return Ok(Standing::warning(format!(
+            "The connections aren't used: this site's own configuration sends its email with the mailer \u{201c}{default}\u{201d}. \
+             Whoever runs the site can change that."
+        )));
+    }
+    let choices = &state.choices;
+    if choices.stopped {
+        return Ok(Standing::warning(
+            "\u{201c}Do not send any email\u{201d} is on: no email leaves this site.",
+        ));
+    }
+    let Some(main) = choices.main else {
+        let own = config::own();
+        let reaches = match &own {
+            Some(own) => mailer_reaches_people(own).await,
+            None => Reach::Nobody,
+        };
+
+        return Ok(match (own, reaches) {
+            (Some(own), Reach::Nobody) => Standing::warning(format!(
+                "No connection is chosen yet, and this site's own mailer \u{201c}{own}\u{201d} reaches nobody. Add a connection, send a \
+                 test email through it, then choose it under Email, Settings."
+            )),
+            (Some(own), _) => Standing::fine(format!(
+                "No connection is chosen yet, so email goes the way it went before, through this site's own mailer \
+                 \u{201c}{own}\u{201d}."
+            )),
+            (None, _) => Standing::warning(
+                "No connection is chosen yet, so no email leaves this site. Add a connection, send a test email \
+                 through it, then choose it under Email, Settings.",
+            ),
+        });
+    };
+    let named = |id: i64| match state.connection(Some(id)) {
+        Some(connection) => format!("\u{201c}{}\u{201d}", connection.name),
+        None => "a connection that isn't there any more".to_owned(),
+    };
+    let mut words = format!("Email goes through {}.", named(main));
+    if let Some(backup) = choices.backup {
+        words.push_str(&format!(" What that doesn't take goes through {}.", named(backup)));
+    }
+
+    Ok(match mailer_reaches_people(MAILER).await {
+        Reach::People => Standing::fine(words),
+        Reach::Nobody => Standing::warning(format!(
+            "{words} That can't send anything as it is set up now, so no email leaves this site."
+        )),
+        Reach::CantTell => Standing::warning(format!(
+            "{words} Whether that works can't be told now. The application's log says why."
+        )),
+    })
+}
+
+/// How mail stands, in a sentence, and whether somebody should do something about it.
+struct Standing {
+    words: String,
+    is_fine: bool,
+}
+
+impl Standing {
+    fn fine(words: impl Into<String>) -> Self {
+        Self {
+            words: words.into(),
+            is_fine: true,
+        }
+    }
+
+    fn warning(words: impl Into<String>) -> Self {
+        Self {
+            words: words.into(),
+            is_fine: false,
+        }
+    }
+
+    fn card(self) -> Card {
+        let card = Card::new();
+        if self.is_fine {
+            card.text(self.words)
+        } else {
+            card.notice(Notice::error(self.words))
+        }
+    }
+}

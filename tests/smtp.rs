@@ -4,14 +4,12 @@
 
 mod common;
 
-use std::sync::Mutex;
 use std::time::Instant;
 
 use common::post_office::{Encryption, PostOffice};
 use common::*;
 use laravel::db::values;
 use laravel::mail::{self, Attachment, Message};
-use laravel::testing::prelude::*;
 use serde_json::json;
 
 const USER: (&str, &str) = ("ada", "pass\u{e9} w0rd");
@@ -267,55 +265,6 @@ async fn a_wrong_password_is_said_and_never_repeated() -> laravel::Result<()> {
     .await
 }
 
-static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Keeps every line and every span of the whole program, whatever its level.
-struct Kept;
-
-struct Line<'a>(&'a mut String);
-
-impl tracing::field::Visit for Line<'_> {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write;
-
-        let _ = write!(self.0, "{}={value:?} ", field.name());
-    }
-}
-
-impl tracing::Subscriber for Kept {
-    // The statements of the database are a developer's to switch on, and the tests write a
-    // password's cipher with them.
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        !metadata.target().contains("sql") && !metadata.target().contains("::db")
-    }
-
-    fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        let mut line = format!("{} ", attributes.metadata().target());
-        attributes.record(&mut Line(&mut line));
-        LINES.lock().unwrap().push(line);
-
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, record: &tracing::span::Record<'_>) {
-        let mut line = String::new();
-        record.record(&mut Line(&mut line));
-        LINES.lock().unwrap().push(line);
-    }
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut line = format!("{} {} ", event.metadata().level(), event.metadata().target());
-        event.record(&mut Line(&mut line));
-        LINES.lock().unwrap().push(line);
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 /// The library writes every line it sends into the log at the level `debug` when some crate of
 /// the application switches its `tracing` on, as this test's own manifest does: the password, in
 /// base64, and the mail.
@@ -323,7 +272,7 @@ impl tracing::Subscriber for Kept {
 async fn neither_a_password_nor_a_mail_is_in_the_log_at_any_level() -> laravel::Result<()> {
     use base64::Engine;
 
-    let _ = tracing::subscriber::set_global_default(Kept);
+    keep_the_log();
     let world = World::default();
     let office = PostOffice::open().await;
     office.state().user = Some(USER);
@@ -338,7 +287,7 @@ async fn neither_a_password_nor_a_mail_is_in_the_log_at_any_level() -> laravel::
     })
     .await?;
 
-    let lines = LINES.lock().unwrap().join("\n");
+    let lines = logged("").join("\n");
     assert!(
         lines.contains("Email: a connection didn't take a mail"),
         "the log is heard: {lines}"

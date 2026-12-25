@@ -47,7 +47,7 @@ pub(crate) fn open(sealed: Option<&str>, service: &str, bound: &Values) -> Optio
 
 /// Whether two lists of settings are the same. One that isn't there is one that is empty: a
 /// service gets a new field with an update, and nobody has filled it in yet.
-fn same(one: &Values, other: &Values) -> bool {
+pub(crate) fn same(one: &Values, other: &Values) -> bool {
     let holds = |these: &Values, those: &Values| {
         these
             .iter()

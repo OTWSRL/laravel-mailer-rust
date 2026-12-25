@@ -17,7 +17,7 @@ use laravel::model::{self, create, model};
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
 use otwdesign_admin::Field;
-use otwdesign_mailer::{Failure, Letter, RegistersMailer, Service, Settings};
+use otwdesign_mailer::{Failure, Letter, Problem, RegistersMailer, Service, Settings};
 use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionRegistrar};
 
@@ -114,7 +114,11 @@ pub struct Outside {
     pub own: Mood,
     /// How each loft's pigeons fly.
     pub lofts: BTreeMap<String, Mood>,
-    /// What happens while a pigeon is out, once.
+    /// How the pigeons judge what is typed for a connection.
+    pub judging: Mood,
+    /// What was typed for the last connection they judged: the note and the whistle.
+    pub judged: (String, String),
+    /// What happens while a pigeon is out, or while one judges, once.
     pub meanwhile: Option<Meanwhile>,
     /// How many times something was asked to send.
     pub asked: usize,
@@ -210,6 +214,30 @@ impl Service for Pigeons {
         &["note"]
     }
 
+    async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Problem>> {
+        let whistle = settings.get("whistle").to_owned();
+        let (mood, meanwhile) = {
+            let mut state = self.0.state();
+            state.judged = (settings.get("note").to_owned(), whistle.clone());
+            (state.judging, state.meanwhile.take())
+        };
+        if let Some(meanwhile) = meanwhile {
+            meanwhile().await?;
+        }
+        match mood {
+            Mood::Well if settings.get("loft") == "nowhere" => {
+                Ok(Err(Problem::field("loft", "No pigeon knows that loft.")))
+            }
+            Mood::Well => Ok(Ok(())),
+            Mood::Refuses => Ok(Err(Problem::form("The pigeons are on strike."))),
+            // A field nobody has.
+            Mood::Unsure => Ok(Err(Problem::field("_form\"><script>", "What is this?"))),
+            Mood::Later => Err(laravel::Error::msg(format!("no judge for {whistle}"))),
+            Mood::Hangs => std::future::pending().await,
+            Mood::Panics => panic!("a cat with {whistle}"),
+        }
+    }
+
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
         let loft = settings.get("loft").to_owned();
         assert_eq!(
@@ -295,6 +323,7 @@ pub fn without(world: &World) -> ApplicationBuilder {
         .with_env("DB_CONNECTION", &connection)
         .with_env("DATABASE_URL", &url)
         .with_env("ADMIN_NAME", "Acme")
+        .with_env("APP_NAME", "Acme Site")
         .with_env("MAIL_MAILER", "own")
         .with_env("MAIL_FROM_ADDRESS", "site@example.test")
         .with_env("MAIL_FROM_NAME", "The site")
@@ -437,6 +466,109 @@ pub async fn send(subject: &str) -> laravel::Result<SentMessage> {
     laravel::mail::to("ada@example.test").send(note(subject)).await
 }
 
+/// A form as the page sends it.
+fn form(password: &str, seen: Option<&str>, values: &[(&str, &str)]) -> Vec<(String, String)> {
+    let quoted = |text: &str| serde_json::to_string(text).unwrap();
+    let is_secret = |key: &str| ["pigeons_whistle", "smtp_password", "ses_secret"].contains(&key);
+
+    values
+        .iter()
+        .map(|(key, value)| {
+            let value = if is_secret(key) && !value.is_empty() {
+                quoted(value)
+            } else {
+                (*value).to_owned()
+            };
+            (format!("values[{key}]"), value)
+        })
+        .chain((!password.is_empty()).then(|| ("password".to_owned(), quoted(password))))
+        .chain(seen.map(|seen| ("seen".to_owned(), seen.to_owned())))
+        .collect()
+}
+
+/// What a form was refused for.
+pub fn said(response: &TestResponse) -> String {
+    response.session("errors").map(ToString::to_string).unwrap_or_default()
+}
+
+/// A role that holds `capabilities` and what it takes to enter the admin.
+pub async fn role_with(name: &str, capabilities: &[&'static str]) -> laravel::Result<()> {
+    otwdesign_admin::install().await?;
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let role = registrar.find_or_create_role(name, "web", None).await?;
+
+    registrar
+        .role(&role)
+        .await?
+        .give_permissions_to(capabilities.iter().copied().chain(["access_admin"]))
+        .await
+}
+
+// ── The application's log ───────────────────────────────────────────────────────────────────
+
+static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Keeps every line and every span of the whole program, whatever its level.
+struct KeptLog;
+
+struct Line<'a>(&'a mut String);
+
+impl tracing::field::Visit for Line<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl tracing::Subscriber for KeptLog {
+    // The statements of the database are a developer's to switch on, and the tests write a
+    // password's cipher with them.
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        !metadata.target().contains("sql") && !metadata.target().contains("::db")
+    }
+
+    fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut line = format!("{} ", attributes.metadata().target());
+        attributes.record(&mut Line(&mut line));
+        LINES.lock().unwrap().push(line);
+
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, record: &tracing::span::Record<'_>) {
+        let mut line = String::new();
+        record.record(&mut Line(&mut line));
+        LINES.lock().unwrap().push(line);
+    }
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = format!("{} {} ", event.metadata().level(), event.metadata().target());
+        event.record(&mut Line(&mut line));
+        LINES.lock().unwrap().push(line);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Listens to the application's log from here on, at every level.
+pub fn keep_the_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::subscriber::set_global_default(KeptLog).expect("no other log is installed"));
+}
+
+/// The lines of the log that hold `what`. The tests of one file run beside each other and write
+/// into one log, so look for what only one of them writes.
+pub fn logged(what: &str) -> Vec<String> {
+    let lines = LINES.lock().unwrap();
+
+    lines.iter().filter(|line| line.contains(what)).cloned().collect()
+}
+
 // ── A browser ───────────────────────────────────────────────────────────────────────────────
 
 /// A browser: it keeps the cookies it was sent.
@@ -491,6 +623,67 @@ impl<'a> Browser<'a> {
 
     pub async fn put(&mut self, path: &str, form: &[(&str, &str)]) -> &TestResponse {
         self.send(self.app.put(path).form(form.to_vec())).await
+    }
+
+    /// Presses a button of the card at `path`, as the page does.
+    pub async fn press(&mut self, path: &str, action: &str, values: Value) -> &TestResponse {
+        self.send(self.app.post(path).json(json!({ "action": action, "values": values })))
+            .await
+    }
+
+    /// Sends the form at `path` with the person's own password, as the page does: a new record's, or
+    /// one that is there, with what it shows wherever `values` says nothing else.
+    pub async fn save(&mut self, path: &str, password: &str, values: &[(&str, &str)]) -> &TestResponse {
+        if path.ends_with("/new") {
+            let request = self.app.post(path.trim_end_matches("/new"));
+
+            return self.send(request.form(form(password, None, values))).await;
+        }
+        let page = self.page(path).await;
+        let drawn = if page["props"]["seen"].is_null() {
+            &page["props"]["options"]
+        } else {
+            &page["props"]
+        };
+        let shown = drawn["values"].as_object().expect("the form says what it holds");
+        let whole: Vec<(&str, &str)> = shown
+            .iter()
+            .filter(|(key, _)| !values.iter().any(|(given, _)| given == key))
+            .map(|(key, value)| (key.as_str(), value.as_str().unwrap_or_default()))
+            .chain(values.iter().copied())
+            .collect();
+        let seen = drawn["seen"].as_str().expect("the form says what it showed");
+
+        self.save_as_seen(path, password, seen, &whole).await
+    }
+
+    /// The same for a form that was drawn at another time.
+    pub async fn save_as_seen(
+        &mut self,
+        path: &str,
+        password: &str,
+        seen: &str,
+        values: &[(&str, &str)],
+    ) -> &TestResponse {
+        self.send(self.app.put(path).form(form(password, Some(seen), values)))
+            .await
+    }
+
+    /// Runs an action on the rows `ids` of the list at `path`.
+    pub async fn bulk(&mut self, path: &str, password: &str, action: &str, ids: &[i64]) -> &TestResponse {
+        let mut sent = form(password, None, &[]);
+        sent.push(("action".to_owned(), action.to_owned()));
+        sent.extend(ids.iter().map(|id| ("ids[]".to_owned(), id.to_string())));
+
+        self.send(self.app.post(format!("{path}/bulk")).form(sent)).await
+    }
+
+    /// The message at the top of the page at `path`.
+    pub async fn notice(&mut self, path: &str) -> String {
+        self.page(path).await["props"]["admin"]["notice"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
     }
 
     /// What the page says, as the Inertia client gets it.

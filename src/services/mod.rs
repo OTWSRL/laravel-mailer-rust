@@ -69,7 +69,7 @@ mod tests {
         add_to(&mut mailer);
 
         assert_eq!(mailer.problem(), None);
-        let ids: Vec<&str> = mailer.services().iter().map(|service| service.id()).collect();
+        let ids: Vec<&str> = mailer.services().iter().map(|service| service.id.as_str()).collect();
         let api = ["ses", "resend", "sendgrid", "mailgun", "postmark", "brevo"];
         #[cfg(feature = "smtp")]
         assert_eq!(ids, [&["smtp"], &api[..]].concat());

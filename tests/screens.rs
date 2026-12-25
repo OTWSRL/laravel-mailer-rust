@@ -1,0 +1,1105 @@
+//! The screens under Email: who gets in, what they take, and what they leave.
+
+mod common;
+
+use common::*;
+use laravel::db::{self, col, values};
+use laravel::testing::prelude::*;
+use otwdesign_mailer::{MANAGE_MAIL, READ_MAIL_LOG};
+use serde_json::{Value, json};
+
+const CONNECTIONS: &str = "/admin/email-connections";
+const NEW: &str = "/admin/email-connections/new";
+const SETTINGS: &str = "/admin/settings/email";
+const LOG: &str = "/admin/email-log";
+
+fn edit(id: i64) -> String {
+    format!("{CONNECTIONS}/{id}/edit")
+}
+
+fn card(path: &str) -> String {
+    format!("{}/card", path.trim_end_matches("/edit"))
+}
+
+/// The cells of the list at `path`, a row each.
+async fn list(browser: &mut Browser<'_>, path: &str) -> Vec<Vec<String>> {
+    let page = browser.page(path).await;
+    let columns: Vec<String> = page["props"]["resource"]["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|column| column["key"].as_str().unwrap().to_owned())
+        .collect();
+
+    page["props"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            columns
+                .iter()
+                .map(|key| row["cells"][key].as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+/// A connection as its row holds it: its name, its settings and whether it has secrets.
+#[derive(Debug, Clone, PartialEq, Eq, laravel::db::FromRow)]
+struct Held {
+    name: String,
+    settings: String,
+    secrets: Option<String>,
+}
+
+async fn held(id: i64) -> laravel::Result<Held> {
+    Ok(db::table("mailer_connections")
+        .filter(col("id").eq(id))
+        .select(["name", "settings", "secrets"])
+        .first()
+        .await?
+        .expect("the connection is there"))
+}
+
+const COOP: [(&str, &str); 5] = [
+    ("name", "Coop"),
+    ("service", "pigeons"),
+    ("pigeons_loft", "Coop"),
+    ("pigeons_note", "by the barn"),
+    ("pigeons_whistle", "whistle of Coop"),
+];
+
+/// Waits until the application's background work ended with what `done` waits for.
+async fn until(mut done: impl AsyncFnMut() -> bool) {
+    for _ in 0..200 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("it didn't happen in two seconds");
+}
+
+// ── Connections ─────────────────────────────────────────────────────────────────────────────────
+
+#[laravel::test]
+async fn a_connection_is_added_with_its_secret_encrypted_and_tried_and_chosen() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(NEW, PASSWORD, &COOP).await.assert_redirect();
+        assert_eq!(said(browser.last()), "");
+        let id: i64 = db::table("mailer_connections").value("id").await?.unwrap();
+        let row = held(id).await?;
+        assert_eq!(row.name, "Coop");
+        assert_eq!(row.settings, r#"{"loft":"Coop","note":"by the barn"}"#);
+        assert!(!row.secrets.unwrap().contains("whistle of Coop"));
+        assert_eq!(
+            list(&mut browser, CONNECTIONS).await,
+            [["Coop", "Pigeon post", "", "Ready"]]
+        );
+        send("Before").await?;
+        assert_eq!(world.brought_by(), ["own"], "adding one changes nothing");
+
+        // The page has the settings and not the secret.
+        let page = browser.page(&edit(id)).await;
+        assert_eq!(page["props"]["values"]["pigeons_note"], "by the barn");
+        assert!(!page.to_string().contains("whistle of"), "{page}");
+
+        // A test email goes through it, though nobody chose it.
+        let answer = browser
+            .press(&card(&edit(id)), "test", json!({ "to": "bo@example.test" }))
+            .await;
+        answer.assert_ok();
+        let told: Value = answer.json();
+        assert!(
+            told["notice"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("took the test email for bo@example.test")
+        );
+        let arrived = world.arrived();
+        assert_eq!(
+            (arrived[0].by.as_str(), &arrived[0].to),
+            ("Coop", &vec!["bo@example.test".to_owned()])
+        );
+        assert_eq!(arrived[0].subject, "Test email from Acme Site");
+
+        browser.save(SETTINGS, PASSWORD, &[("main", &id.to_string())]).await;
+        assert_eq!(said(browser.last()), "");
+        send("After").await?;
+        until(async || world.state().arrived.len() == 2).await;
+        let mut arrived = world.arrived();
+        arrived.sort_by(|one, other| one.by.cmp(&other.by));
+        assert_eq!((arrived[0].by.as_str(), arrived[0].subject.as_str()), ("Coop", "After"));
+        assert_eq!(
+            arrived[1].by, "own",
+            "whoever chose it is told the way mail went before"
+        );
+        assert_eq!(arrived[1].to, ["ada@example.test"]);
+        assert!(arrived[1].text.contains("the main connection"), "{}", arrived[1].text);
+        assert_eq!(
+            list(&mut browser, CONNECTIONS).await,
+            [["Coop", "Pigeon post", "Main connection", "Ready"]]
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn each_change_takes_the_password_and_a_manager() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        role_with("postman", &[MANAGE_MAIL, READ_MAIL_LOG]).await?;
+        role_with("reader", &[READ_MAIL_LOG]).await?;
+        let eve = account("Eve", "postman").await?;
+        let bob = account("Bob", "reader").await?;
+        let coop = loft("Coop").await?;
+        let before = held(coop).await?;
+        let changed = [
+            ("name", "Mine"),
+            ("pigeons_loft", "Mine"),
+            ("pigeons_whistle", "whistle of Mine"),
+        ];
+
+        // Signed in a moment ago, and still.
+        let mut browser = Browser::of(&app, &ada).await;
+        for password in ["", "wrong"] {
+            browser.save(NEW, password, &COOP).await;
+            assert!(said(browser.last()).contains("password"), "{}", said(browser.last()));
+            browser.save(&edit(coop), password, &changed).await;
+            assert!(said(browser.last()).contains("password"), "{}", said(browser.last()));
+            browser.save(SETTINGS, password, &[("main", &coop.to_string())]).await;
+            assert!(said(browser.last()).contains("password"), "{}", said(browser.last()));
+            browser.bulk(CONNECTIONS, password, "delete", &[coop]).await;
+            assert_eq!(
+                (held(coop).await?, rows("mailer_connections").await?),
+                (before.clone(), 1)
+            );
+        }
+
+        // Somebody who holds the capability and doesn't manage users.
+        let mut browser = Browser::of(&app, &eve).await;
+        for path in [NEW, edit(coop).as_str(), SETTINGS] {
+            browser.get(path).await.assert_status(403);
+        }
+        browser.save(NEW, PASSWORD, &COOP).await.assert_status(403);
+        browser
+            .save_as_seen(&edit(coop), PASSWORD, "", &changed)
+            .await
+            .assert_status(403);
+        browser
+            .save_as_seen(SETTINGS, PASSWORD, "", &[("stopped", "1")])
+            .await
+            .assert_status(403);
+        browser
+            .bulk(CONNECTIONS, PASSWORD, "delete", &[coop])
+            .await
+            .assert_status(403);
+        browser
+            .press(&card(&edit(coop)), "test", json!({ "to": "bo@example.test" }))
+            .await
+            .assert_status(403);
+        // And somebody who only reads the log.
+        let mut browser = Browser::of(&app, &bob).await;
+        browser.get(LOG).await.assert_ok();
+        browser.get(CONNECTIONS).await.assert_status(403);
+        let menu = browser.page(LOG).await["props"]["admin"]["menu"].to_string();
+        assert!(
+            menu.contains("email-log") && !menu.contains("email-connections"),
+            "{menu}"
+        );
+
+        assert_eq!((held(coop).await?, rows("mailer_connections").await?), (before, 1));
+        assert!(world.arrived().is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_secret_goes_only_where_it_was_typed_for() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let coop = loft("Coop").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        // Its note says nothing of where the whistle goes.
+        browser.save(&edit(coop), PASSWORD, &[("pigeons_note", "new")]).await;
+        assert_eq!(said(browser.last()), "");
+        assert_eq!(world.state().judged, ("new".to_owned(), "whistle of Coop".to_owned()));
+
+        // Another loft: it is asked for again, and nothing is stored or judged until it was typed.
+        browser.save(&edit(coop), PASSWORD, &[("pigeons_loft", "Eves")]).await;
+        assert!(
+            said(browser.last()).contains("Type it again: you changed"),
+            "{}",
+            said(browser.last())
+        );
+        assert_eq!(world.state().judged.1, "whistle of Coop", "it was asked nothing");
+        assert!(held(coop).await?.settings.contains("Coop"));
+
+        // One that needn't be there goes empty, and the service says whether that will do.
+        let settings = json!({ "host": "smtp.example.com", "encryption": "starttls", "port": "", "user": "ada" });
+        let smtp = connection("Smtp", "smtp", settings, json!({ "password": "s3cret" })).await?;
+        browser
+            .save(&edit(smtp), PASSWORD, &[("smtp_host", "smtp.example.net")])
+            .await;
+        assert!(
+            said(browser.last()).contains("smtp_password"),
+            "{}",
+            said(browser.last())
+        );
+        let without = [("smtp_host", "smtp.example.net"), ("smtp_user", "")];
+        browser.save(&edit(smtp), PASSWORD, &without).await;
+        assert_eq!(said(browser.last()), "");
+        assert_eq!(held(smtp).await?.secrets, None);
+
+        let settings = json!({ "region": "eu-west-1", "key": "AKIDEXAMPLE", "set": "" });
+        let ses = connection("Ses", "ses", settings, json!({ "secret": "s3cret" })).await?;
+        assert!(!browser.page(&edit(ses)).await.to_string().contains("s3cret"));
+        let before = held(ses).await?;
+        for elsewhere in [("ses_region", "us-east-1"), ("ses_key", "AKIDOTHER")] {
+            browser.save(&edit(ses), PASSWORD, &[elsewhere]).await;
+            assert!(
+                said(browser.last()).contains("Type it again: you changed"),
+                "{}",
+                said(browser.last())
+            );
+            assert_eq!(held(ses).await?, before);
+        }
+        browser.save(&edit(ses), PASSWORD, &[("name", "Amazon")]).await;
+        assert_eq!(said(browser.last()), "");
+        assert_eq!(held(ses).await?.name, "Amazon");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A service is another's code. Whatever its judge does, nothing is stored that it didn't find
+/// right, and what it was handed isn't told on.
+#[laravel::test]
+async fn a_service_that_can_not_judge_stops_the_save_and_nothing_else() -> laravel::Result<()> {
+    keep_the_log();
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        account("Eve", "administrator").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        for (mood, told) in [
+            (Mood::Later, "couldn't be checked now, so nothing was saved"),
+            (Mood::Hangs, "couldn't be checked now, so nothing was saved"),
+            (Mood::Panics, "couldn't be checked now, so nothing was saved"),
+            (Mood::Refuses, "The pigeons are on strike."),
+            (Mood::Unsure, "What is this?"),
+        ] {
+            world.state().judging = mood;
+            {
+                let saving = browser.save(NEW, PASSWORD, &COOP);
+                tokio::pin!(saving);
+                // Others work on meanwhile: nothing is held for it.
+                if mood == Mood::Hangs {
+                    tokio::select! {
+                        _ = &mut saving => panic!("it hangs"),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    }
+                    let page = app.get("/admin/login").await;
+                    page.assert_ok();
+                    let added = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        world.state().judging = Mood::Well;
+                        let eve = Account::query().filter(Account::name.eq("Eve")).first().await?.unwrap();
+                        let mut other = Browser::of(&app, &eve).await;
+                        let mut hers = COOP;
+                        hers[0].1 = "Hers";
+                        other.save(NEW, PASSWORD, &hers).await;
+                        Ok::<_, laravel::Error>(said(other.last()))
+                    })
+                    .await
+                    .expect("another manager isn't kept waiting")?;
+                    assert_eq!(added, "");
+                    db::table("mailer_connections").delete().await?;
+                }
+                saving.await;
+            }
+            assert!(
+                said(browser.last()).contains(told),
+                "{mood:?}: {}",
+                said(browser.last())
+            );
+            assert!(!said(browser.last()).contains("whistle of"), "{}", said(browser.last()));
+            assert_eq!(rows("mailer_connections").await?, 0, "{mood:?}");
+            // The list and the form run none of it.
+            browser.get(CONNECTIONS).await.assert_ok();
+            browser.get(NEW).await.assert_ok();
+        }
+        world.state().judging = Mood::Well;
+        let mut nowhere = COOP;
+        nowhere[2].1 = "nowhere";
+        browser.save(NEW, PASSWORD, &nowhere).await;
+        let refused = said(browser.last());
+        assert!(
+            refused.contains("pigeons_loft") && refused.contains("No pigeon knows that loft."),
+            "{refused}"
+        );
+
+        let lines = logged("couldn't judge");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in lines {
+            assert!(line.contains("pigeons") && !line.contains("whistle of"), "{line}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn of_two_forms_drawn_at_once_the_second_is_drawn_again() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let coop = loft("Coop").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        let seen = browser.page(&edit(coop)).await["props"]["seen"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let form = |loft: &'static str| {
+            [
+                ("name", "Coop"),
+                ("pigeons_loft", loft),
+                ("pigeons_note", ""),
+                ("pigeons_whistle", "whistle of it"),
+            ]
+        };
+        browser.save_as_seen(&edit(coop), PASSWORD, &seen, &form("Barn")).await;
+        assert_eq!(said(browser.last()), "");
+        browser.save_as_seen(&edit(coop), PASSWORD, &seen, &form("Tower")).await;
+        assert!(held(coop).await?.settings.contains("Barn"));
+
+        // And while the service judges what was typed.
+        world.state().meanwhile = Some(Box::new(move || {
+            Box::pin(async move {
+                db::table("mailer_connections")
+                    .filter(col("id").eq(coop))
+                    .update(values! { settings: r#"{"loft":"Attic","note":""}"# })
+                    .await?;
+                Ok(())
+            })
+        }));
+        browser.save(&edit(coop), PASSWORD, &form("Tower")).await;
+        assert!(held(coop).await?.settings.contains("Attic"));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn what_sends_the_sites_mail_is_not_deleted() -> laravel::Result<()> {
+    keep_the_log();
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn, attic) = (loft("Coop").await?, loft("Barn").await?, loft("Attic").await?);
+        choose(Some(coop), Some(barn)).await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        for ids in [vec![coop], vec![barn, attic]] {
+            browser.bulk(CONNECTIONS, PASSWORD, "delete", &ids).await;
+            assert_eq!(rows("mailer_connections").await?, 3);
+            assert!(browser.notice(CONNECTIONS).await.contains("Nothing was deleted"));
+        }
+        let page = browser.page(CONNECTIONS).await;
+        let without: Vec<bool> = page["props"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["without"].to_string().contains("delete"))
+            .collect();
+        assert_eq!(without, [false, true, true], "by name: Attic, Barn, Coop");
+
+        browser.bulk(CONNECTIONS, PASSWORD, "delete", &[attic]).await;
+        assert_eq!(browser.notice(CONNECTIONS).await, "1 connection deleted.");
+        assert_eq!(rows("mailer_connections").await?, 2);
+        let line = logged(&format!("email connections deleted: [{attic}]"));
+        assert!(
+            line.iter().any(|line| line.contains(&format!("actor=\"{}\"", ada.id))),
+            "{line:?}"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// With another APP_KEY, settings nobody can read, or a service that was taken out, the screens
+/// are where it is mended.
+#[laravel::test]
+async fn a_broken_connection_can_be_mended_on_its_own_screen() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (key, settings, gone) = (loft("Key").await?, loft("Settings").await?, loft("Gone").await?);
+        let change = async |id: i64, what: laravel::db::Values| {
+            db::table("mailer_connections")
+                .filter(col("id").eq(id))
+                .update(what)
+                .await
+        };
+        change(key, values! { secrets: "typed with another key" }).await?;
+        change(settings, values! { settings: "{" }).await?;
+        change(gone, values! { service: "carrier" }).await?;
+        choose(Some(key), Some(gone)).await?;
+
+        let mut browser = Browser::of(&app, &ada).await;
+        let rows = list(&mut browser, CONNECTIONS).await;
+        let status = |name: &str| rows.iter().find(|row| row[0] == name).unwrap()[3].clone();
+        assert!(status("Key").contains("(APP_KEY) is another one"), "{rows:?}");
+        assert!(status("Settings").contains("Open it and type it again"), "{rows:?}");
+        assert!(status("Gone").contains("no longer part of this site"), "{rows:?}");
+        for id in [key, settings, gone] {
+            let page = browser.page(&edit(id)).await.to_string();
+            assert!(!page.contains("whistle of"));
+            browser
+                .press(&card(&edit(id)), "test", json!({ "to": "bo@example.test" }))
+                .await
+                .assert_status(422);
+        }
+        browser.get(NEW).await.assert_ok();
+
+        // The settings can still be saved, with what is chosen as it is.
+        browser.save(SETTINGS, PASSWORD, &[("days", "7")]).await;
+        assert_eq!(said(browser.last()), "");
+        let chosen: Option<i64> = db::table("mailer_settings").value("backup_id").await?;
+        assert_eq!(chosen, Some(gone), "what is said about a missing service stays");
+        // One that can't send isn't chosen anew.
+        browser
+            .save(SETTINGS, PASSWORD, &[("main", &settings.to_string())])
+            .await;
+        assert!(
+            said(browser.last()).contains("can't be read"),
+            "{}",
+            said(browser.last())
+        );
+
+        // Typed again, both work.
+        for (id, name) in [(key, "Key"), (settings, "Settings")] {
+            let whistle = format!("whistle of {name}");
+            let form = [
+                ("name", name),
+                ("pigeons_loft", name),
+                ("pigeons_note", ""),
+                ("pigeons_whistle", whistle.as_str()),
+            ];
+            browser.save(&edit(id), PASSWORD, &form).await;
+            assert_eq!(said(browser.last()), "", "{name}");
+            browser
+                .press(&card(&edit(id)), "test", json!({ "to": "bo@example.test" }))
+                .await
+                .assert_ok();
+        }
+        // One whose service is gone gets a new name and keeps the rest, for when it is back.
+        let before = held(gone).await?;
+        browser.save(&edit(gone), PASSWORD, &[("name", "Old")]).await;
+        assert_eq!(said(browser.last()), "");
+        assert_eq!(
+            held(gone).await?,
+            Held {
+                name: "Old".to_owned(),
+                ..before
+            }
+        );
+        choose(Some(key), None).await?;
+        browser.bulk(CONNECTIONS, PASSWORD, "delete", &[gone]).await;
+        assert_eq!(browser.notice(CONNECTIONS).await, "1 connection deleted.");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_name_is_one_connections_and_there_is_an_end_to_them() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        loft("Coop").await?;
+        let barn = loft("Barn").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(NEW, PASSWORD, &COOP).await;
+        assert!(
+            said(browser.last()).contains("of that name"),
+            "{}",
+            said(browser.last())
+        );
+        browser
+            .save(
+                &edit(barn),
+                PASSWORD,
+                &[
+                    ("name", "Coop"),
+                    ("pigeons_loft", "Barn"),
+                    ("pigeons_note", ""),
+                    ("pigeons_whistle", ""),
+                ],
+            )
+            .await;
+        assert!(
+            said(browser.last()).contains("of that name"),
+            "{}",
+            said(browser.last())
+        );
+        assert_eq!(held(barn).await?.name, "Barn");
+        for number in 0..98 {
+            loft(&format!("Loft {number}")).await?;
+        }
+        let mut one_more = COOP;
+        one_more[0].1 = "One more";
+        browser.save(NEW, PASSWORD, &one_more).await;
+        assert!(
+            said(browser.last()).contains("100 connections already"),
+            "{}",
+            said(browser.last())
+        );
+        assert_eq!(rows("mailer_connections").await?, 100);
+
+        Ok(())
+    })
+    .await
+}
+
+// ── The test email ──────────────────────────────────────────────────────────────────────────────
+
+#[laravel::test]
+async fn a_test_email_says_what_went_wrong_and_goes_to_one_address() -> laravel::Result<()> {
+    keep_the_log();
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let coop = loft("Coop").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        let path = card(&edit(coop));
+        for to in ["", "bo", "bo@example.test, cy@example.test", "Bo <bo@example.test>"] {
+            let answer = browser.press(&path, "test", json!({ "to": to })).await;
+            answer.assert_status(422);
+            assert!(answer.json()["errors"]["to"].is_string(), "{to}");
+        }
+        assert_eq!(world.asked(), 0);
+        for (mood, words) in [
+            (
+                Mood::Refuses,
+                "The pigeons refused the mail (feather 5). It answered: not Test email from",
+            ),
+            (Mood::Later, "The pigeons are asleep."),
+            (Mood::Panics, "broke down while it was sending"),
+        ] {
+            world.loft("Coop", mood);
+            let answer = browser.press(&path, "test", json!({ "to": "bo@example.test" })).await;
+            answer.assert_status(422);
+            let told = answer.json().to_string();
+            assert!(told.contains(words), "{mood:?}: {told}");
+        }
+        // Its own words are in the answer and nowhere else.
+        for entry in entries().await? {
+            assert!(
+                !entry.problem.unwrap_or_default().contains("It answered"),
+                "in the email log"
+            );
+        }
+        assert!(logged("whistle of Coop").is_empty(), "in the application's log");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn test_emails_have_a_limit_that_is_each_persons_own() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let eve = account("Eve", "administrator").await?;
+        let coop = loft("Coop").await?;
+        let path = card(&edit(coop));
+        let mut browser = Browser::of(&app, &ada).await;
+        for _ in 0..20 {
+            browser
+                .press(&path, "test", json!({ "to": "bo@example.test" }))
+                .await
+                .assert_ok();
+        }
+        let answer = browser.press(&path, "test", json!({ "to": "bo@example.test" })).await;
+        answer.assert_status(422);
+        assert!(
+            answer
+                .json()
+                .to_string()
+                .contains("You sent 20 test emails in the last hour.")
+        );
+        assert_eq!(world.arrived().len(), 20);
+        let mut other = Browser::of(&app, &eve).await;
+        other
+            .press(&path, "test", json!({ "to": "bo@example.test" }))
+            .await
+            .assert_ok();
+        app.travel(61.minutes());
+        let mut browser = Browser::of(&app, &ada).await;
+        browser
+            .press(&path, "test", json!({ "to": "bo@example.test" }))
+            .await
+            .assert_ok();
+
+        Ok(())
+    })
+    .await
+}
+
+// ── Settings ────────────────────────────────────────────────────────────────────────────────────
+
+#[laravel::test]
+async fn the_settings_are_kept_as_they_are_typed() -> laravel::Result<()> {
+    keep_the_log();
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        let mut browser = Browser::of(&app, &ada).await;
+        let (main, backup) = (coop.to_string(), barn.to_string());
+        browser
+            .save(
+                SETTINGS,
+                PASSWORD,
+                &[
+                    ("main", &main),
+                    ("backup", &backup),
+                    ("stopped", ""),
+                    ("from_address", "post@example.test"),
+                    ("from_name", "The post"),
+                    ("from_always", "1"),
+                    ("keeps_log", "1"),
+                    ("keeps_content", "1"),
+                    ("days", "90"),
+                ],
+            )
+            .await;
+        assert_eq!(said(browser.last()), "");
+        until(async || world.state().arrived.len() == 1).await;
+        world.arrived();
+        send("Hello").await?;
+        assert_eq!(world.arrived()[0].from, "The post <post@example.test>");
+        assert_eq!(rows("mailer_contents").await?, 1);
+        let line = logged("the email settings were changed");
+        assert!(
+            line.iter()
+                .any(|line| line.contains("the backup connection, the from address, the from name")),
+            "{line:?}"
+        );
+        assert!(line.iter().all(|line| !line.contains("post@example.test")), "{line:?}");
+
+        // The backup is told of by the connections as they were: this one through Coop.
+        browser
+            .save(SETTINGS, PASSWORD, &[("main", &backup), ("backup", "")])
+            .await;
+        assert_eq!(said(browser.last()), "");
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(world.brought_by(), ["Coop"]);
+
+        // What was kept goes when it isn't to be kept any more, and nobody is told by email.
+        browser.save(SETTINGS, PASSWORD, &[("keeps_content", "")]).await;
+        until(async || rows("mailer_contents").await.is_ok_and(|left| left == 0)).await;
+        assert!(world.arrived().is_empty());
+
+        for (values, told) in [
+            (
+                vec![("backup", backup.as_str())],
+                "Choose another connection than the main one",
+            ),
+            (
+                vec![("main", ""), ("backup", main.as_str())],
+                "Choose a main connection first",
+            ),
+            (vec![("days", "0")], "Enter a number from 1 to 365."),
+            (vec![("main", "77")], "Choose one of the options"),
+            (vec![("from_address", "nobody")], "Enter an email address"),
+        ] {
+            browser.save(SETTINGS, PASSWORD, &values).await;
+            assert!(said(browser.last()).contains(told), "{told}: {}", said(browser.last()));
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever turned the site's mail to themselves doesn't get the one mail that says so.
+#[laravel::test]
+async fn whoever_changes_where_mail_goes_is_told_the_way_it_went() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let coop = loft("Coop").await?;
+        choose(Some(coop), None).await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        // The same settings under another name go where they went.
+        browser.save(&edit(coop), PASSWORD, &[("name", "Coop 2")]).await;
+        assert_eq!(said(browser.last()), "");
+        let elsewhere = [("pigeons_loft", "Eves"), ("pigeons_whistle", "whistle of Eves")];
+        browser.save(&edit(coop), PASSWORD, &elsewhere).await;
+        assert_eq!(said(browser.last()), "");
+        until(async || !world.state().arrived.is_empty()).await;
+        let arrived = world.arrived();
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(
+            (arrived[0].by.as_str(), &arrived[0].to),
+            ("Coop", &vec!["ada@example.test".to_owned()])
+        );
+        assert!(
+            arrived[0].text.contains("the main connection “Coop 2”"),
+            "{}",
+            arrived[0].text
+        );
+        send("Now").await?;
+        assert_eq!(world.brought_by(), ["Eves"]);
+
+        browser.save(SETTINGS, PASSWORD, &[("stopped", "1")]).await;
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(
+            world.brought_by(),
+            ["Eves"],
+            "nothing is sent any more, and this said so"
+        );
+        send("Later").await?;
+        assert!(world.arrived().is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+// ── The log ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Five mails: one of each end, and a private one.
+async fn some_mails(world: &World) -> laravel::Result<i64> {
+    let coop = loft("Coop").await?;
+    choose(Some(coop), None).await?;
+    settings(values! { keeps_content: true }).await?;
+    laravel::mail::to("ada@example.test")
+        .cc("bo@example.test")
+        .send(note("An invoice").html("<p onclick=\"steal()\">The <b>invoice</b></p>"))
+        .await?;
+    world.loft("Coop", Mood::Refuses);
+    let _ = send("A reminder").await;
+    world.loft("Coop", Mood::Unsure);
+    let _ = send("A question").await;
+    world.loft("Coop", Mood::Well);
+    laravel::mail::to("cy@example.test")
+        .send(note("Your code is 123456").with(otwdesign_admin::mail::Private))
+        .await?;
+    settings(values! { stopped: true }).await?;
+    send("A greeting").await?;
+    settings(values! { stopped: false }).await?;
+    world.arrived();
+
+    Ok(coop)
+}
+
+#[laravel::test]
+async fn the_log_is_listed_narrowed_and_searched() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        role_with("reader", &[READ_MAIL_LOG]).await?;
+        let bob = account("Bob", "reader").await?;
+        some_mails(&world).await?;
+        let mut browser = Browser::of(&app, &bob).await;
+        let all = list(&mut browser, LOG).await;
+        let shown: Vec<[&str; 4]> = all
+            .iter()
+            .map(|row| [row[0].as_str(), row[1].as_str(), row[2].as_str(), row[3].as_str()])
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ["A greeting", "ada@example.test", "Not sent on purpose", ""],
+                ["Private email", "cy@example.test", "Sent", "Coop"],
+                ["A question", "ada@example.test", "Not known", "Coop"],
+                ["A reminder", "ada@example.test", "Failed", "Coop"],
+                ["An invoice", "ada@example.test and 1 more", "Sent", "Coop"],
+            ]
+        );
+        let mut subjects = async |query: &str| -> Vec<String> {
+            list(&mut browser, &format!("{LOG}{query}"))
+                .await
+                .into_iter()
+                .map(|row| row[0].clone())
+                .collect()
+        };
+        assert_eq!(subjects("?view=failed").await, ["A reminder"]);
+        assert_eq!(subjects("?view=sent").await, ["Private email", "An invoice"]);
+        assert_eq!(subjects("?s=INVOICE").await, ["An invoice"]);
+        assert_eq!(subjects("?s=Bo%40example").await, ["An invoice"], "by who else got it");
+        assert_eq!(subjects("?s=123456").await, Vec::<String>::new());
+        assert_eq!(subjects("?s=%25").await, Vec::<String>::new(), "a sign and no pattern");
+
+        // Whoever reads it neither deletes from it nor sends from it.
+        let page = browser.page(LOG).await;
+        assert_eq!(page["props"]["resource"]["bulk_actions"], json!([]));
+        assert!(!page.to_string().contains("Delete all"));
+        let id = entries().await?[0].id;
+        let page = browser.page(&format!("{LOG}/{id}/card")).await.to_string();
+        assert!(page.contains("The text of An invoice."), "{page}");
+        assert!(!page.contains("Send again"), "{page}");
+        for action in ["again", "delete"] {
+            browser
+                .press(&format!("{LOG}/{id}/card"), action, json!({}))
+                .await
+                .assert_status(403);
+        }
+        browser
+            .press(&format!("{LOG}/card"), "clear", json!({}))
+            .await
+            .assert_status(403);
+        browser.bulk(LOG, "", "delete", &[id]).await.assert_status(403);
+        assert_eq!(rows("mailer_log").await?, 5);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn an_entry_has_a_page_that_says_what_is_kept_and_why_not() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let coop = some_mails(&world).await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        let entries = entries().await?;
+        let mut parts = async |id: i64| -> Value {
+            browser.page(&format!("{LOG}/{id}/card")).await["props"]["options"]["sections"][0]["card"]["parts"].clone()
+        };
+        let invoice = parts(entries[0].id).await;
+        let html: Vec<&Value> = invoice
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["html"].is_string())
+            .collect();
+        assert_eq!(html.len(), 1, "in a frame of its own and nowhere else");
+        assert_eq!(html[0]["html"], "<p onclick=\"steal()\">The <b>invoice</b></p>");
+        assert!(invoice.to_string().contains("bo@example.test"));
+
+        let refused = parts(entries[1].id).await.to_string();
+        assert!(
+            refused.contains("Coop: The pigeons refused the mail (feather 5)."),
+            "{refused}"
+        );
+        assert!(!refused.contains("whistle of"), "{refused}");
+        let private = parts(entries[3].id).await.to_string();
+        assert!(private.contains("This is a private email"), "{private}");
+        assert!(!private.contains("123456") && !private.contains("again"), "{private}");
+
+        browser.get(&format!("{LOG}/999999/card")).await.assert_status(404);
+        choose(None, None).await?;
+        db::table("mailer_connections")
+            .filter(col("id").eq(coop))
+            .delete()
+            .await?;
+        assert_eq!(list(&mut browser, LOG).await[1][3], "A deleted connection");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Result<()> {
+    keep_the_log();
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        some_mails(&world).await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        let entries = entries().await?;
+        let path = |nth: usize| format!("{LOG}/{}/card", entries[nth].id);
+        // What a browser adds to the press counts for nothing.
+        browser
+            .press(&path(0), "again", json!({ "to": "eve@example.test" }))
+            .await
+            .assert_ok();
+        let arrived = world.arrived();
+        assert_eq!(
+            (arrived.len(), arrived[0].to.as_slice(), arrived[0].cc.as_slice()),
+            (
+                1,
+                &["ada@example.test".to_owned()][..],
+                &["bo@example.test".to_owned()][..]
+            )
+        );
+        let line = logged("was sent again");
+        assert!(
+            line.iter().any(|line| line.contains(&format!("actor={}", ada.id))),
+            "{line:?}"
+        );
+
+        let mut refused = async |nth: usize| {
+            let answer = browser.press(&path(nth), "again", json!({})).await;
+            answer.assert_status(422);
+            answer.json().to_string()
+        };
+        assert!(refused(0).await.contains("a moment ago"));
+        assert!(refused(3).await.contains("wasn't kept"));
+        settings(values! { stopped: true }).await?;
+        assert!(refused(1).await.contains("reaches nobody now"));
+        settings(values! { stopped: false }).await?;
+        world.loft("Coop", Mood::Refuses);
+        let told = refused(1).await;
+        assert!(
+            told.contains("It wasn't sent. Coop: The pigeons refused the mail (feather 5)."),
+            "{told}"
+        );
+        assert!(!told.contains("whistle of"), "{told}");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn entries_are_deleted_one_by_one_and_all_at_once() -> laravel::Result<()> {
+    keep_the_log();
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        some_mails(&world).await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        let ids: Vec<i64> = entries().await?.iter().map(|entry| entry.id).collect();
+        browser.bulk(LOG, "", "delete", &ids[..1]).await;
+        assert_eq!(browser.notice(LOG).await, "1 email deleted from the log.");
+        assert_eq!((rows("mailer_log").await?, rows("mailer_contents").await?), (4, 3));
+        let answer = browser
+            .press(&format!("{LOG}/{}/card", ids[1]), "delete", json!({}))
+            .await;
+        assert_eq!(answer.json(), json!({ "leave": LOG }));
+        assert_eq!(browser.notice(LOG).await, "1 email deleted from the log.");
+        assert_eq!(rows("mailer_log").await?, 3);
+
+        // All of it takes the password, however lately it was typed.
+        let answer = browser.press(&format!("{LOG}/card"), "clear", json!({})).await;
+        assert!(answer.json().to_string().contains("password"), "{}", answer.text());
+        assert_eq!(list(&mut browser, LOG).await.len(), 3);
+        let body = json!({ "action": "clear", "password": serde_json::to_string(PASSWORD).unwrap() });
+        browser
+            .send(app.post(format!("{LOG}/card")).json(body))
+            .await
+            .assert_ok();
+        assert_eq!(browser.notice(LOG).await, "Every email was deleted from the log.");
+        assert!(list(&mut browser, LOG).await.is_empty());
+        browser.get(&format!("{LOG}/{}/card", ids[2])).await.assert_status(404);
+        until(async || rows("mailer_log").await.is_ok_and(|left| left == 0)).await;
+        assert_eq!(rows("mailer_contents").await?, 0);
+        for line in [
+            "entries were deleted from the email log",
+            "the whole email log was deleted",
+        ] {
+            let lines = logged(line);
+            assert!(
+                lines.iter().any(|line| line.contains(&format!("actor={}", ada.id))),
+                "{lines:?}"
+            );
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The right to it was taken while the page was open: the old page changes nothing.
+#[laravel::test]
+async fn the_log_is_deleted_only_by_who_may_do_so_now() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        role_with("postman", &[MANAGE_MAIL, READ_MAIL_LOG]).await?;
+        let eve = account("Eve", "postman").await?;
+        some_mails(&world).await?;
+        let mut browser = Browser::of(&app, &eve).await;
+        let id = entries().await?[0].id;
+        browser.bulk(LOG, "", "delete", &[id]).await;
+        assert_eq!(browser.notice(LOG).await, "1 email deleted from the log.");
+        for number in 0..59 {
+            browser.bulk(LOG, "", "delete", &[number + 1000]).await;
+        }
+        browser.bulk(LOG, "", "delete", &[id + 1]).await;
+        assert!(browser.notice(LOG).await.contains("60 times in the last hour"));
+        assert_eq!(rows("mailer_log").await?, 4);
+
+        Ok(())
+    })
+    .await
+}
+
+// ── The menu, and a site that doesn't use it ────────────────────────────────────────────────────
+
+#[laravel::test]
+async fn everything_stands_under_one_item_of_the_menu() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        let menu = browser.page("/admin").await["props"]["admin"]["menu"].clone();
+        let of_ours: Vec<(&str, &str, Option<&str>)> = menu
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["path"].as_str().unwrap().contains("email"))
+            .map(|item| {
+                (
+                    item["label"].as_str().unwrap(),
+                    item["path"].as_str().unwrap(),
+                    item["under"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            of_ours,
+            [
+                ("Email", "email-connections", None),
+                ("Connections", "email-connections", Some("email-connections")),
+                ("Email Log", "email-log", Some("email-connections")),
+                ("Settings", "settings/email", Some("email-connections")),
+            ]
+        );
+        // What the screens say while nothing is set up.
+        let page = browser.page(CONNECTIONS).await.to_string();
+        assert!(
+            page.contains("email goes the way it went before, through this site's own mailer “own”"),
+            "{page}"
+        );
+
+        Ok(())
+    })
+    .await
+}

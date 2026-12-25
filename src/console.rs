@@ -41,7 +41,7 @@ impl Command for Status {
             console.line(match state.connection(Some(id)) {
                 None => format!("{role}: it was deleted (its number was {id})"),
                 Some(connection) => match connection.ready(&mailer) {
-                    Ok((service, _)) => format!("{role}: {} ({}), ready", connection.name, service.label()),
+                    Ok((service, _)) => format!("{role}: {} ({}), ready", connection.name, service.label),
                     Err(why) => format!("{role}: {}. {}", connection.name, why.said()),
                 },
             });
@@ -66,7 +66,7 @@ impl Command for Status {
 ///
 /// For when no email goes out and nobody can sign in to mend it: no connection is chosen any
 /// more, and `Do not send any email` is off. The connections stay as they are, to be chosen
-/// again under Settings, Email.
+/// again under Email, Settings.
 #[derive(clap::Parser)]
 #[command(name = "mailer:own")]
 pub(crate) struct Own;

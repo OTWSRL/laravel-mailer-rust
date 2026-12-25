@@ -10,14 +10,14 @@ use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, TlsParameters};
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
-use otwdesign_admin::{Field, Invalid};
+use otwdesign_admin::Field;
 use tracing::instrument::WithSubscriber;
 use tracing::subscriber::NoSubscriber;
 
 use crate::config::{self, MailerConfig};
 use crate::host::{self, Inside};
 use crate::letter::Letter;
-use crate::service::{Failure, Service, Settings};
+use crate::service::{Failure, Problem, Service, Settings};
 
 /// How long one of a server's addresses may take to answer a call.
 const CONNECT: Duration = Duration::from_secs(3);
@@ -73,10 +73,10 @@ impl Service for Smtp {
         ]
     }
 
-    async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Invalid>> {
+    async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Problem>> {
         Ok(match Server::read(settings, &config::inside()) {
             Ok(_) => Ok(()),
-            Err((field, why)) => Err(Invalid::field(field, why)),
+            Err((field, why)) => Err(Problem::field(field, why)),
         })
     }
 
@@ -85,11 +85,9 @@ impl Service for Smtp {
             Failure::not_now("This connection's settings can't be used any more. Open it and save it again.")
         })?;
         let mail = Outgoing::of(letter).await?;
-        let addresses = host::addresses(&server.host, server.port, &config::inside())
-            .await
-            .ok_or_else(|| {
-                Failure::not_now("The mail server couldn't be reached: its name leads nowhere this site may go.")
-            })?;
+        let addresses = host::addresses(&server.host, server.port).await.ok_or_else(|| {
+            Failure::not_now("The mail server couldn't be reached: its name leads nowhere this site may go.")
+        })?;
 
         // The library writes what it says to a server into the log, the password with it, when
         // another crate of the application switches that on. So it runs where nobody listens.

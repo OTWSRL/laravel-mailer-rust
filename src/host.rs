@@ -9,9 +9,15 @@
 //!
 //! Whoever runs the application names their own servers in the environment, which no manager
 //! can: `MAILER_HOSTS_INSIDE=mail.corp:587,127.0.0.1:1025`.
+//!
+//! A [`Service`](crate::Service) with a server for a field asks here, as this package's SMTP does:
+//! [`is_public_name`] and [`is_inside`] when what was typed is checked, and [`addresses`] right
+//! before it connects, to nothing but what that gave.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
+
+use crate::config;
 
 /// How long a name's addresses are waited for.
 const LOOKUP: Duration = Duration::from_secs(3);
@@ -21,7 +27,8 @@ const MOST_ADDRESSES: usize = 32;
 
 /// Whether `name` is a host's name on the public internet: at least two parts of letters, digits
 /// and hyphens, the last of which is no number.
-pub(crate) fn is_public_name(name: &str) -> bool {
+#[must_use]
+pub fn is_public_name(name: &str) -> bool {
     let labels: Vec<&str> = name.split('.').collect();
 
     name.len() <= 253
@@ -30,6 +37,14 @@ pub(crate) fn is_public_name(name: &str) -> bool {
         && labels
             .last()
             .is_some_and(|last| last.bytes().any(|byte| byte.is_ascii_lowercase()))
+}
+
+/// Whether whoever runs the application named the server `host` on `port` as their own
+/// (`MAILER_HOSTS_INSIDE`): one that may be inside the site's network, and that a password may go to
+/// without encryption.
+#[must_use]
+pub fn is_inside(host: &str, port: u16) -> bool {
+    config::inside().holds(host, port)
 }
 
 /// Whether `label` is one part of a host's name, with a letter or a digit at each end.
@@ -85,19 +100,23 @@ fn named(entry: &str) -> Option<(String, u16)> {
 }
 
 /// The addresses of a server a manager typed, each one of the public internet's; or, of a server
-/// that whoever runs the application named, whatever it stands for.
+/// that whoever runs the application named, whatever it stands for. Connect to one of these and look
+/// the name up no second time: it may lead elsewhere by then.
 ///
 /// `None` when its name couldn't be looked up in time, stands for no address or for too many, or
 /// leads to this machine or into a network that isn't the public internet. Which of them it was
 /// is said in the application's log and to nobody at the screen: which names lead where inside
 /// is nobody's to learn there.
-pub(crate) async fn addresses(host: &str, port: u16, inside: &Inside) -> Option<Vec<SocketAddr>> {
-    let own = inside.holds(host, port);
+pub async fn addresses(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    looked_up(host, port, is_inside(host, port)).await
+}
+
+async fn looked_up(host: &str, port: u16, own: bool) -> Option<Vec<SocketAddr>> {
     if !own && !is_public_name(host) {
         return None;
     }
-    let looked_up = tokio::time::timeout(LOOKUP, tokio::net::lookup_host((host, port))).await;
-    let found = match looked_up {
+    let answer = tokio::time::timeout(LOOKUP, tokio::net::lookup_host((host, port))).await;
+    let found = match answer {
         Ok(Ok(found)) => found.take(MOST_ADDRESSES + 1).collect(),
         _ => Vec::new(),
     };
@@ -336,15 +355,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_is_connected_to_where_its_name_leads_outside_or_where_it_was_named() {
-        let nobodys = Inside::default();
         for host in ["127.0.0.1", "localhost", "169.254.169.254", "::1", ""] {
-            assert_eq!(addresses(host, 25, &nobodys).await, None, "{host}");
+            assert_eq!(looked_up(host, 25, false).await, None, "{host}");
         }
         let inside = Inside::read("127.0.0.1:1025").unwrap();
         assert_eq!(
-            addresses("127.0.0.1", 1025, &inside).await,
+            looked_up("127.0.0.1", 1025, inside.holds("127.0.0.1", 1025)).await,
             Some(vec!["127.0.0.1:1025".parse().unwrap()])
         );
-        assert_eq!(addresses("127.0.0.1", 25, &inside).await, None);
+        assert_eq!(looked_up("127.0.0.1", 25, inside.holds("127.0.0.1", 25)).await, None);
     }
 }

@@ -4,6 +4,7 @@ use laravel::config::{Config, Section};
 
 use crate::host::Inside;
 use crate::names::MAILER;
+use crate::when;
 
 /// This package's settings that aren't on its screens. An application overrides them with
 /// environment variables or with `config.section_mut::<MailerConfig>()` in `with_config`.
@@ -24,6 +25,10 @@ pub struct MailerConfig {
     /// those the system trusts: for a server of one's own with a certificate of one's own.
     #[env("MAILER_CA_FILE", default = String::new())]
     pub ca_file: String,
+    /// The time zone the email screens show times in, by its name in the time zone database, such
+    /// as `Europe/Rome`.
+    #[env("MAILER_TIMEZONE", default = "UTC")]
+    pub timezone: String,
 }
 
 /// The mailer the application had before this package took its place: `None` when the
@@ -71,6 +76,13 @@ pub(crate) fn problem(config: &Config) -> Option<String> {
     let settings = config.section::<MailerConfig>();
     if let Err(problem) = Inside::read(&settings.hosts_inside) {
         return Some(problem);
+    }
+    if when::zone(&settings.timezone).is_none() {
+        return Some(format!(
+            "MAILER_TIMEZONE is `{}`, which is no time zone's name. Name one from the time zone database, such as \
+             Europe/Rome",
+            settings.timezone
+        ));
     }
     if !settings.ca_file.is_empty()
         && let Err(error) = std::fs::metadata(&settings.ca_file)

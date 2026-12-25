@@ -1,13 +1,14 @@
 //! The connections and the settings as they are stored, and the one statement that reads them
 //! with every mail.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use laravel::db::{self, Builder, col};
+use laravel::db::{self, Builder, col, values};
 use laravel::time::Timestamp;
 
 use crate::secret::{self, Values};
-use crate::service::{AnyService, Mailer, Settings};
+use crate::service::{Mailer, Offered, Settings};
 
 pub(crate) const CONNECTIONS: &str = "mailer_connections";
 pub(crate) const SETTINGS: &str = "mailer_settings";
@@ -58,7 +59,7 @@ impl Default for Choices {
 }
 
 /// A connection as its row holds it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, db::FromRow)]
 pub(crate) struct Connection {
     pub(crate) id: i64,
     pub(crate) name: String,
@@ -78,6 +79,9 @@ impl std::fmt::Debug for Connection {
             .finish_non_exhaustive()
     }
 }
+
+/// The most connections there can be: every one stands in a drop-down of the settings.
+pub(crate) const MOST_CONNECTIONS: u64 = 100;
 
 /// Why a connection can't be used as it is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,17 +110,22 @@ impl Unusable {
 
 impl Connection {
     /// The service, and everything that was typed for it.
-    pub(crate) fn ready(&self, mailer: &Mailer) -> Result<(Arc<dyn AnyService>, Settings), Unusable> {
+    pub(crate) fn ready(&self, mailer: &Mailer) -> Result<(Arc<Offered>, Settings), Unusable> {
         let service = mailer.find(&self.service).ok_or(Unusable::NoService)?;
         let settings = self.settings().ok_or(Unusable::Settings)?;
-        let secrets = secret::open(
-            self.secrets.as_deref(),
-            &self.service,
-            &bound(service.as_ref(), &settings),
-        )
-        .ok_or(Unusable::Secrets)?;
+        let secrets = self.secrets_for(&bound(&service, &settings)).ok_or(Unusable::Secrets)?;
 
         Ok((service, settings.into_iter().chain(secrets).collect()))
+    }
+
+    /// Its secrets, when they were typed for the settings `bound`.
+    pub(crate) fn secrets_for(&self, bound: &Values) -> Option<Values> {
+        secret::open(self.secrets.as_deref(), &self.service, bound)
+    }
+
+    /// Its secrets, for the settings it has.
+    pub(crate) fn secrets_as_kept(&self, service: &Offered) -> Option<Values> {
+        self.secrets_for(&bound(service, &self.settings()?))
     }
 
     /// What was typed for it that is no secret.
@@ -127,12 +136,36 @@ impl Connection {
 
 /// The settings a connection's secrets were typed for: all but those that say nothing of where
 /// the secrets go.
-pub(crate) fn bound(service: &dyn AnyService, settings: &Values) -> Values {
+pub(crate) fn bound(service: &Offered, settings: &Values) -> Values {
     settings
         .iter()
-        .filter(|(key, _)| !service.free().contains(&key.as_str()))
+        .filter(|(key, _)| !service.free.contains(key))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
+}
+
+/// What is written of a connection, beside its name and its service.
+pub(crate) struct Stored {
+    pub(crate) settings: Values,
+    /// Encrypted.
+    pub(crate) secrets: Option<String>,
+}
+
+impl Stored {
+    /// Whether it is what `connection` holds already. The same secret, encrypted twice, is not the
+    /// same text, so what is compared is what was typed.
+    pub(crate) fn is_as_in(&self, connection: &Connection, service: &Offered) -> bool {
+        let new = secret::open(
+            self.secrets.as_deref(),
+            &connection.service,
+            &bound(service, &self.settings),
+        );
+        let held = connection.settings().zip(connection.secrets_as_kept(service));
+
+        held.zip(new).is_some_and(|((settings, secrets), new)| {
+            secret::same(&settings, &self.settings) && secret::same(&secrets, &new)
+        })
+    }
 }
 
 /// The settings, and the connections they name.
@@ -245,6 +278,108 @@ async fn read(also: Option<i64>) -> laravel::Result<State> {
             })
             .collect(),
     })
+}
+
+fn rows() -> Builder {
+    db::table(CONNECTIONS).use_write_connection()
+}
+
+/// The connections by their names: all of them, or `limit` after the first `offset`.
+pub(crate) async fn connections(part: Option<(u64, u64)>) -> laravel::Result<Vec<Connection>> {
+    let (offset, limit) = part.unwrap_or((0, MOST_CONNECTIONS));
+
+    rows()
+        .select(THEIRS)
+        .order_by(col("name").asc())
+        .order_by(col("id").asc())
+        .offset(offset)
+        .limit(limit)
+        .get()
+        .await
+}
+
+pub(crate) async fn connection(id: i64) -> laravel::Result<Option<Connection>> {
+    rows().filter(col("id").eq(id)).select(THEIRS).first().await
+}
+
+pub(crate) async fn count() -> laravel::Result<u64> {
+    rows().count().await
+}
+
+/// The names of some connections, by their ids. One that was deleted isn't among them.
+pub(crate) async fn names(ids: impl Iterator<Item = i64>) -> laravel::Result<BTreeMap<i64, String>> {
+    let ids: BTreeSet<i64> = ids.collect();
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let named: Vec<Name> = rows()
+        .filter(col("id").is_in(ids.into_iter().collect::<Vec<_>>()))
+        .select(["id", "name"])
+        .get()
+        .await?;
+
+    Ok(named.into_iter().map(|one| (one.id, one.name)).collect())
+}
+
+#[derive(db::FromRow)]
+struct Name {
+    id: i64,
+    name: String,
+}
+
+/// Whether a connection other than `but` has this name, as the database compares names.
+pub(crate) async fn is_named(name: &str, but: Option<i64>) -> laravel::Result<bool> {
+    rows()
+        .filter(col("name").eq(name))
+        .filter(col("id").ne(but.unwrap_or(0)))
+        .exists()
+        .await
+}
+
+pub(crate) async fn add(name: &str, service: &str, stored: &Stored) -> laravel::Result<i64> {
+    let at = now();
+
+    rows()
+        .insert_get_id(
+            values! {
+                name: name,
+                service: service,
+                settings: serde_json::to_string(&stored.settings)?,
+                secrets: stored.secrets.as_deref(),
+                created_at: at,
+                updated_at: at,
+            },
+            "id",
+        )
+        .await
+}
+
+/// Changes the connection's name, and what was typed for it unless that is to stay.
+pub(crate) async fn change(id: i64, name: &str, stored: Option<&Stored>) -> laravel::Result<()> {
+    let row = rows().filter(col("id").eq(id));
+    match stored {
+        None => row.update(values! { name: name, updated_at: now() }).await?,
+        Some(stored) => {
+            row.update(values! {
+                name: name,
+                settings: serde_json::to_string(&stored.settings)?,
+                secrets: stored.secrets.as_deref(),
+                updated_at: now(),
+            })
+            .await?
+        }
+    };
+
+    Ok(())
+}
+
+/// Deletes them, and says how many there were. The ids are those of one page of the list.
+pub(crate) async fn delete(ids: &[i64]) -> laravel::Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+
+    rows().filter(col("id").is_in(ids.to_vec())).delete().await
 }
 
 /// Whether this package's tables are there at all. An application that was put online with the

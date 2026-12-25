@@ -107,7 +107,7 @@ async fn by_resend(name: &str, settings: &Resend, email: &Email) -> laravel::Res
         ));
     }
     let letter = Letter::new(email, email.from().clone());
-    let patience = Duration::try_from(settings.timeout).unwrap_or(Duration::from_secs(10));
+    let patience = Duration::from(settings.timeout);
     let sent = match tokio::time::timeout(patience, resend::send(&settings.endpoint, &settings.key, &letter)).await {
         Ok(sent) => sent,
         Err(_) => Err(Failure::not_known(

@@ -11,7 +11,7 @@
 //! })
 //! ```
 //!
-//! Nothing changes until somebody chooses a connection under Settings → Email. From then on every
+//! Nothing changes until somebody chooses a connection under Email → Settings. From then on every
 //! mail the application sends with `laravel::mail` goes through it, in every copy of the
 //! application and in every worker, and no code of the application says so.
 //!
@@ -22,19 +22,21 @@ mod check;
 mod config;
 mod console;
 mod engine;
-mod host;
+pub mod host;
 pub mod http;
 mod letter;
 mod log;
 mod names;
 mod own;
 mod presses;
+mod screens;
 mod secret;
 mod service;
 mod services;
 mod store;
 mod sweep;
 mod token;
+mod when;
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -47,7 +49,7 @@ use otwdesign_admin::{AdminUser, RegistersAdmin};
 pub use config::{MailerConfig, take_over};
 pub use letter::{File, Letter};
 pub use names::{MAILER, MANAGE_MAIL, READ_MAIL_LOG};
-pub use service::{End, Failure, Mailer, RegistersMailer, Service, Settings};
+pub use service::{End, Failure, Mailer, Problem, RegistersMailer, Service, Settings};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -81,8 +83,9 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
         app.mail().extend(MAILER, async |_, _| Ok(engine::Connections));
         let admin = app.admin();
         admin.mail_driver(MAILER, check::Reaches);
-        admin.capability(MANAGE_MAIL, "Manage email settings");
+        admin.capability(MANAGE_MAIL, "Manage email");
         admin.capability(READ_MAIL_LOG, "Read the email log");
+        screens::add_to::<U>(admin);
         app.commands()
             .add::<console::Status>()
             .add::<console::Own>()
@@ -94,13 +97,13 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        if let Some(problem) = config::problem(&app.config()) {
+        if let Some(problem) = config::problem(app.config()) {
             return Err(laravel::Error::msg(format!("email: {problem}")));
         }
         if let Some(problem) = app.resolve::<Mailer>().await?.problem() {
             return Err(laravel::Error::msg(format!("email: {problem}")));
         }
-        if config::is_left_out(&app.config()) {
+        if config::is_left_out(app.config()) {
             tracing::warn!(
                 "Email: this application writes its own mail configuration, so the connections set up in the admin \
                  aren't used. Call `otwdesign_mailer::take_over(config)` in `with_config`, or set \

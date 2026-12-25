@@ -6,14 +6,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::mail::{Address, SentMessage};
-use otwdesign_admin::{Field, Invalid};
+use otwdesign_admin::Field;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::key_field;
 use crate::http::{self, text_of};
 use crate::letter::Letter;
-use crate::service::{Failure, Service, Settings};
+use crate::service::{Failure, Problem, Service, Settings};
 
 const LABEL: &str = "Amazon SES";
 const PATH: &str = "/v2/email/outbound-emails";
@@ -68,11 +68,11 @@ impl Service for Ses {
     }
 
     /// The region stands in the address that is asked.
-    async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Invalid>> {
+    async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Problem>> {
         Ok(if is_region(settings.get("region")) {
             Ok(())
         } else {
-            Err(Invalid::field(
+            Err(Problem::field(
                 "region",
                 "Enter the region's name as AWS writes it, such as eu-west-1.",
             ))

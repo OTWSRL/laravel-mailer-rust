@@ -135,7 +135,7 @@ impl Answer {
 
         let (service, status) = (&self.service, self.status);
         let failure = match status {
-            300..400 => Failure::not_now(format!(
+            300..=399 => Failure::not_now(format!(
                 "{service} answered with another address, which isn't followed (HTTP {status})."
             )),
             401 | 403 => Failure::not_now(format!(

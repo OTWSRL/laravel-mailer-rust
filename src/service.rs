@@ -3,23 +3,33 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::FutureExt;
 use laravel::container::Registrar;
 use laravel::mail::SentMessage;
-use otwdesign_admin::{Field, Invalid};
+use otwdesign_admin::Field;
 
 use crate::letter::Letter;
+use crate::sweep::Turns;
 
 /// The longest text of a failure that is kept or shown, in characters.
 const LONGEST: usize = 250;
+
+/// How long a service has to judge what was typed. Somebody waits for the form.
+const JUDGING: Duration = Duration::from_secs(5);
 
 /// An email service, or another way out for mail, that a connection can be made with.
 ///
 /// Its fields are data: the admin draws them on the connection's form, checks them, and hands
 /// back what was typed, the passwords too, to [`check`](Self::check) and to [`send`](Self::send).
 /// This package's own seven are nothing but users of this trait.
+///
+/// Its id, its label and its fields are asked for once, when it is added. They are the same for
+/// everybody and for as long as the application runs.
 ///
 /// ```ignore
 /// struct Pigeons;
@@ -76,8 +86,9 @@ pub trait Service: Send + Sync + 'static {
     /// Judges what was typed, beyond what the fields themselves ask for. The outer result is for
     /// something that went wrong while judging; the inner one is the person's to mend.
     ///
-    /// It has five seconds. Nothing is held while it works.
-    fn check(&self, settings: &Settings) -> impl Future<Output = laravel::Result<Result<(), Invalid>>> + Send {
+    /// It has five seconds. Nothing is held while it works. When it fails, hangs or panics the
+    /// person is told that nothing was saved.
+    fn check(&self, settings: &Settings) -> impl Future<Output = laravel::Result<Result<(), Problem>>> + Send {
         let _ = settings;
 
         async { Ok(Ok(())) }
@@ -266,36 +277,50 @@ fn is_plain(letter: char) -> bool {
         )
 }
 
+/// What is wrong with what was typed for a connection, as [`Service::check`] says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    field: Option<String>,
+    why: String,
+}
+
+impl Problem {
+    /// The field `key` is wrong, and why, in words for the person who typed it.
+    pub fn field(key: impl Into<String>, why: impl Into<String>) -> Self {
+        Self {
+            field: Some(key.into()),
+            why: why.into(),
+        }
+    }
+
+    /// All of it together is wrong, and why.
+    pub fn form(why: impl Into<String>) -> Self {
+        Self {
+            field: None,
+            why: why.into(),
+        }
+    }
+
+    /// The key of the field it is about.
+    pub(crate) fn key(&self) -> Option<&str> {
+        self.field.as_deref()
+    }
+
+    pub(crate) fn why(&self) -> &str {
+        &self.why
+    }
+}
+
 type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// A [`Service`] behind a pointer.
-pub(crate) trait AnyService: Send + Sync {
-    fn id(&self) -> &str;
-    fn label(&self) -> &str;
-    fn fields(&self) -> Vec<Field>;
-    fn free(&self) -> &[&str];
-    fn check<'a>(&'a self, settings: &'a Settings) -> Pending<'a, laravel::Result<Result<(), Invalid>>>;
+/// What of a [`Service`] runs while the application does.
+trait Works: Send + Sync {
+    fn check<'a>(&'a self, settings: &'a Settings) -> Pending<'a, laravel::Result<Result<(), Problem>>>;
     fn send<'a>(&'a self, settings: &'a Settings, letter: &'a Letter<'a>) -> Pending<'a, Result<SentMessage, Failure>>;
 }
 
-impl<S: Service> AnyService for S {
-    fn id(&self) -> &str {
-        Service::id(self)
-    }
-
-    fn label(&self) -> &str {
-        Service::label(self)
-    }
-
-    fn fields(&self) -> Vec<Field> {
-        Service::fields(self)
-    }
-
-    fn free(&self) -> &[&str] {
-        Service::free(self)
-    }
-
-    fn check<'a>(&'a self, settings: &'a Settings) -> Pending<'a, laravel::Result<Result<(), Invalid>>> {
+impl<S: Service> Works for S {
+    fn check<'a>(&'a self, settings: &'a Settings) -> Pending<'a, laravel::Result<Result<(), Problem>>> {
         Box::pin(Service::check(self, settings))
     }
 
@@ -304,16 +329,83 @@ impl<S: Service> AnyService for S {
     }
 }
 
+/// A service that was added: what it says of itself, read once, and its work.
+///
+/// So a list and a form run none of its code, and nothing it does can break them.
+pub(crate) struct Offered {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) fields: Vec<Field>,
+    pub(crate) free: Vec<String>,
+    works: Box<dyn Works>,
+}
+
+impl Offered {
+    fn of(service: impl Service) -> Self {
+        Self {
+            id: service.id().to_owned(),
+            label: service.label().to_owned(),
+            fields: service.fields(),
+            free: service.free().iter().map(|key| (*key).to_owned()).collect(),
+            works: Box::new(service),
+        }
+    }
+
+    /// What the service says of `settings`. It is another's code: it may fail, take for ever or
+    /// panic, and none of them says that the settings are right.
+    pub(crate) async fn check(&self, settings: &Settings) -> Result<(), Problem> {
+        let judging = AssertUnwindSafe(async { self.works.check(settings).await }).catch_unwind();
+        let why = match tokio::time::timeout(JUDGING, judging).await {
+            Ok(Ok(Ok(judged))) => return judged,
+            Ok(Ok(Err(error))) => {
+                // It may quote what it was handed, so only its kind is said.
+                format!("it failed with the status {}", error.status().as_u16())
+            }
+            Ok(Err(_)) => "it panicked".to_owned(),
+            Err(_) => format!("it took more than {} seconds", JUDGING.as_secs()),
+        };
+        tracing::error!(
+            service = self.id,
+            "Email: a service couldn't judge what was typed for it: {why}"
+        );
+
+        Err(Problem::form(format!(
+            "What you typed for {} couldn't be checked now, so nothing was saved. Try again in a moment.",
+            self.label
+        )))
+    }
+
+    pub(crate) async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+        self.works.send(settings, letter).await
+    }
+
+    /// The name of its field `key` on a form that has the other services' fields too. No two are the
+    /// same: [`Mailer::problem`] looks.
+    pub(crate) fn form_key(&self, key: &str) -> String {
+        format!("{}_{key}", self.id.replace('-', "_"))
+    }
+
+    /// The fields that hold its passwords and keys.
+    pub(crate) fn secrets(&self) -> impl Iterator<Item = &Field> {
+        self.fields.iter().filter(|field| is_secret(field))
+    }
+}
+
+pub(crate) fn is_secret(field: &Field) -> bool {
+    matches!(field.kind, otwdesign_admin::FieldKind::Password)
+}
+
 /// The registry of email services. Reach it with [`RegistersMailer::mailer`] inside a provider's
 /// `register` or the application's `with_services`.
 #[derive(Default)]
 pub struct Mailer {
-    services: Vec<Arc<dyn AnyService>>,
+    services: Vec<Arc<Offered>>,
+    turns: Turns,
 }
 
 impl fmt::Debug for Mailer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ids: Vec<&str> = self.services.iter().map(|service| service.id()).collect();
+        let ids: Vec<&str> = self.services.iter().map(|service| service.id.as_str()).collect();
 
         formatter.debug_struct("Mailer").field("services", &ids).finish()
     }
@@ -323,39 +415,56 @@ impl Mailer {
     /// Adds a service. With two of one [id](Service::id) the application doesn't start, and says
     /// which two.
     pub fn service(&mut self, service: impl Service) -> &mut Self {
-        self.services.push(Arc::new(service));
+        self.services.push(Arc::new(Offered::of(service)));
         self
     }
 
+    /// Whose turn it is to clean the log up.
+    pub(crate) const fn turns(&self) -> &Turns {
+        &self.turns
+    }
+
     /// The services, in the order they were added.
-    pub(crate) fn services(&self) -> &[Arc<dyn AnyService>] {
+    pub(crate) fn services(&self) -> &[Arc<Offered>] {
         &self.services
     }
 
-    pub(crate) fn find(&self, id: &str) -> Option<Arc<dyn AnyService>> {
-        self.services.iter().find(|service| service.id() == id).cloned()
+    pub(crate) fn find(&self, id: &str) -> Option<Arc<Offered>> {
+        self.services.iter().find(|service| service.id == id).cloned()
     }
 
     /// What is wrong with the services that were added, in words for the developer.
     pub(crate) fn problem(&self) -> Option<String> {
         for (nth, service) in self.services.iter().enumerate() {
-            let id = service.id();
+            let id = &service.id;
             if !is_id(id) {
                 return Some(format!(
                     "the service `{}` has the id `{id}`: an id is lowercase letters, digits and `-`, begins with a \
                      letter and has 32 characters at most",
-                    service.label()
+                    service.label
                 ));
             }
-            if let Some(other) = self.services[..nth].iter().find(|other| other.id() == id) {
+            if let Some(other) = self.services[..nth].iter().find(|other| &other.id == id) {
                 return Some(format!(
                     "the services `{}` and `{}` both have the id `{id}`: remove one of them",
-                    other.label(),
-                    service.label()
+                    other.label, service.label
                 ));
             }
-            if let Some(problem) = problem_of_fields(service.as_ref()) {
-                return Some(format!("the service `{}` {problem}", service.label()));
+            if let Some(problem) = problem_of_fields(service) {
+                return Some(format!("the service `{}` {problem}", service.label));
+            }
+        }
+        // `a-b` with a field `c` and `a` with a field `b_c` would be one field of the form.
+        let mut form: BTreeMap<String, &str> = BTreeMap::new();
+        for service in &self.services {
+            for field in &service.fields {
+                if let Some(other) = form.insert(service.form_key(&field.key), &service.id) {
+                    return Some(format!(
+                        "the field `{}` of the service `{}` has the name of a field of `{other}` on the connection's form: \
+                         give it another key",
+                        field.key, service.id
+                    ));
+                }
             }
         }
 
@@ -363,11 +472,11 @@ impl Mailer {
     }
 }
 
-/// What is wrong with a service's fields. They are read once, when the application starts.
-fn problem_of_fields(service: &dyn AnyService) -> Option<String> {
+/// What is wrong with a service's fields.
+fn problem_of_fields(service: &Offered) -> Option<String> {
     use otwdesign_admin::FieldKind;
 
-    let fields = service.fields();
+    let fields = &service.fields;
     for (nth, field) in fields.iter().enumerate() {
         let key = &field.key;
         if !is_key(key) {
@@ -399,7 +508,7 @@ fn problem_of_fields(service: &dyn AnyService) -> Option<String> {
                  that service is chosen"
             ));
         }
-        if matches!(field.kind, FieldKind::Password) && service.free().contains(&key.as_str()) {
+        if is_secret(field) && service.free.contains(key) {
             return Some(format!("names its secret `{key}` as a field that is free to change"));
         }
     }
@@ -498,6 +607,15 @@ mod tests {
         assert!(fields(vec![Field::text("a", "A"), Field::text("a", "B")]).contains("two fields"));
         assert!(fields(vec![Field::rich_text("a", "A")]).contains("doesn't take"));
         assert!(fields(vec![Field::password("free", "Key")]).contains("free to change"));
+    }
+
+    #[test]
+    fn no_two_fields_have_one_name_on_the_form() {
+        let one = || Field::text("c", "C");
+        let other = Field::text("b_c", "C");
+
+        assert_eq!(problem(vec![Named("a", vec![one()]), Named("a-b", vec![one()])]), "");
+        assert!(problem(vec![Named("a", vec![other]), Named("a-b", vec![one()])]).contains("another key"));
     }
 
     #[test]

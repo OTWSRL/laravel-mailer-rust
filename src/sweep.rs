@@ -5,7 +5,7 @@
 //! asks for it. Each statement takes a stretch of ids and no list of them, and each stretch is a
 //! transaction of its own: mails go on being written between two of them, on every database.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use laravel::db::{self, Condition, col, values};
@@ -16,6 +16,7 @@ use otwdesign_admin::AdminUser;
 
 use crate::log::{CONTENTS, LOG, lowered};
 use crate::presses;
+use crate::service::Mailer;
 use crate::store::{self, now};
 
 const FORGET: &str = "mailer_forget";
@@ -30,30 +31,66 @@ const BREATH: Duration = Duration::from_millis(5);
 /// How many addresses are looked for in one pass over the log.
 const ADDRESSES: u64 = 20;
 
-/// Whether this copy of the application is at it. Two of them do no harm, only the same work.
-static AT_IT: AtomicBool = AtomicBool::new(false);
+/// Whether this copy of the application is at it. Two copies at it do no harm, only the same work.
+#[derive(Debug, Default)]
+pub(crate) struct Turns(AtomicU8);
 
-struct Turn;
+const IDLE: u8 = 0;
+const AT_IT: u8 = 1;
+/// Something asked for it while it ran, and may have come too late for that run.
+const ONCE_MORE: u8 = 2;
 
-impl Turn {
-    fn take() -> Option<Self> {
-        (!AT_IT.swap(true, Ordering::AcqRel)).then_some(Self)
+impl Turns {
+    /// Takes the turn, or tells whoever has it to go round once more.
+    fn take(&self) -> Option<Turn<'_>> {
+        if self.0.swap(ONCE_MORE, Ordering::AcqRel) != IDLE {
+            return None;
+        }
+        // Whoever asked since then is served too: this round hasn't begun.
+        self.0.store(AT_IT, Ordering::Release);
+
+        Some(Turn(&self.0))
     }
 }
 
-impl Drop for Turn {
+struct Turn<'a>(&'a AtomicU8);
+
+impl Turn<'_> {
+    /// Ends the turn, or keeps it for another round when somebody asked for one since this one
+    /// began. Both in one step, so that nobody who asks in between is forgotten.
+    fn end(self) -> Option<Self> {
+        let ended = self
+            .0
+            .compare_exchange(AT_IT, IDLE, Ordering::AcqRel, Ordering::Acquire);
+        if ended.is_ok() {
+            // It is somebody else's by now, and not this one's to give back.
+            std::mem::forget(self);
+            return None;
+        }
+        self.0.store(AT_IT, Ordering::Release);
+
+        Some(self)
+    }
+}
+
+/// Also when a round fails or panics: the next one who asks gets a turn.
+impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        AT_IT.store(false, Ordering::Release);
+        self.0.store(IDLE, Ordering::Release);
     }
 }
 
 /// Runs [`sweep`] without anybody waiting for it.
 pub(crate) fn in_the_background() {
     let begun = laravel::task::background(async {
-        let Some(_turn) = Turn::take() else {
-            return Ok(());
-        };
-        sweep().await.map(|_| ())
+        let mailer = laravel::resolve::<Mailer>().await?;
+        let mut turn = mailer.turns().take();
+        while let Some(mine) = turn {
+            sweep().await?;
+            turn = mine.end();
+        }
+
+        Ok(())
     });
     if begun.is_err() {
         // The application is shutting down. The next one of them does it.
@@ -192,4 +229,21 @@ pub(crate) async fn goes_with<U: AdminUser>(event: Event<Deleted<U>>) -> laravel
         Ok(())
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whoever_asks_while_it_runs_gets_another_round() {
+        let turns = Turns::default();
+        let mine = turns.take().expect("nobody is at it");
+        assert!(turns.take().is_none(), "one at a time");
+        let again = mine.end().expect("somebody asked");
+        assert!(again.end().is_none(), "nobody asked since");
+
+        drop(turns.take().expect("it is free"));
+        assert!(turns.take().is_some(), "free after a round that failed, too");
+    }
 }

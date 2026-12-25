@@ -4,7 +4,7 @@
 //! when somebody switched that on, in a table of its own, and never for a mail that is private or
 //! that carries what lets its reader in.
 
-use laravel::db::{self, Builder, col, values};
+use laravel::db::{self, Builder, Condition, col, values};
 use laravel::mail::{Address, Email, Message, SentMessage};
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::Private;
@@ -416,7 +416,6 @@ pub(crate) fn lowered(address: &str) -> String {
 #[derive(Debug, Clone, db::FromRow)]
 pub(crate) struct Logged {
     pub(crate) id: i64,
-    pub(crate) mail: String,
     pub(crate) status: String,
     pub(crate) tries: i64,
     pub(crate) connection_id: Option<i64>,
@@ -432,9 +431,8 @@ pub(crate) struct Logged {
     pub(crate) updated_at: laravel::time::Timestamp,
 }
 
-const COLUMNS: [&str; 15] = [
+const COLUMNS: [&str; 14] = [
     "id",
-    "mail",
     "status",
     "tries",
     "connection_id",
@@ -453,6 +451,40 @@ const COLUMNS: [&str; 15] = [
 /// The entries that are there for people: those up to the last "Delete all" are on their way out.
 pub(crate) fn entries(choices: &Choices) -> Builder {
     db::table(LOG).filter(col("id").gt(choices.cleared_to))
+}
+
+/// Those that name `text` in their subject or in an address.
+pub(crate) fn holds(text: &str) -> Condition {
+    let address = text.to_lowercase();
+
+    db::any([
+        col("subject").contains(text),
+        col("to_address").contains(address.as_str()),
+        col("others").contains(address.as_str()),
+    ])
+}
+
+/// The newest of `found`, `limit` after the first `offset`.
+pub(crate) async fn page(found: &Builder, offset: u64, limit: u64) -> laravel::Result<Vec<Logged>> {
+    found
+        .clone()
+        .select(COLUMNS)
+        .order_by(col("id").desc())
+        .offset(offset)
+        .limit(limit)
+        .get()
+        .await
+}
+
+/// How many `found` are, after a page of them was read that held `got`. A page that isn't full is
+/// the last, and needs no counting.
+pub(crate) async fn count(found: &Builder, offset: u64, limit: u64, got: usize) -> laravel::Result<u64> {
+    let got = got as u64;
+    if got < limit && (got > 0 || offset == 0) {
+        return Ok(offset + got);
+    }
+
+    found.count().await
 }
 
 pub(crate) async fn find(choices: &Choices, id: i64) -> laravel::Result<Option<Logged>> {
@@ -569,12 +601,20 @@ pub(crate) async fn clear() -> laravel::Result<()> {
     Ok(())
 }
 
-/// Deletes the entry `id` and what its mail said.
-pub(crate) async fn delete(id: i64) -> laravel::Result<bool> {
-    db::transaction(async move |_| {
-        db::table(CONTENTS).filter(col("log_id").eq(id)).delete().await?;
+/// Deletes the entries `ids`, those of one page of the list, and what their mails said.
+pub(crate) async fn delete(ids: &[i64]) -> laravel::Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let ids = ids.to_vec();
 
-        Ok(db::table(LOG).filter(col("id").eq(id)).delete().await? > 0)
+    db::transaction(async move |_| {
+        db::table(CONTENTS)
+            .filter(col("log_id").is_in(ids.clone()))
+            .delete()
+            .await?;
+
+        db::table(LOG).filter(col("id").is_in(ids)).delete().await
     })
     .await
 }
