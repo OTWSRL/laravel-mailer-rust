@@ -1035,9 +1035,51 @@ async fn entries_are_deleted_one_by_one_and_all_at_once() -> laravel::Result<()>
     .await
 }
 
-/// The right to it was taken while the page was open: the old page changes nothing.
+/// Each limit is one person's: what one uses up is nobody else's. That a role taken while a request
+/// arrives stops it is a round of `tests/races.py`.
 #[laravel::test]
-async fn the_log_is_deleted_only_by_who_may_do_so_now() -> laravel::Result<()> {
+async fn sixty_emails_an_hour_are_sent_again_by_one_person() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let bo = account("Bo", "administrator").await?;
+        some_mails(&world).await?;
+        let entry = entries().await?[0].id;
+        let path = format!("{LOG}/{entry}/card");
+        for _ in 0..60 {
+            db::table("mailer_presses")
+                .insert(values! { user_id: ada.id, what: "again", created_at: laravel::now().timestamp() })
+                .await?;
+        }
+        let mut hers = Browser::of(&app, &ada).await;
+        let answer = hers.press(&path, "again", json!({})).await;
+        answer.assert_status(422);
+        assert!(
+            answer
+                .json()
+                .to_string()
+                .contains("You sent 60 emails again in the last hour.")
+        );
+        assert_eq!(world.arrived().len(), 0);
+        Browser::of(&app, &bo)
+            .await
+            .press(&path, "again", json!({}))
+            .await
+            .assert_ok();
+        assert_eq!(world.arrived().len(), 1);
+        app.travel(61.minutes());
+        let mut later = Browser::of(&app, &ada).await;
+        later.press(&path, "again", json!({})).await.assert_ok();
+        assert_eq!(world.arrived().len(), 1);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn one_person_deletes_from_the_log_sixty_times_an_hour() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
