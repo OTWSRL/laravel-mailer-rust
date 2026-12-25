@@ -53,6 +53,12 @@ const SWEEPS_ONE_IN: u64 = 100;
 /// How long after a mail was sent again it can be sent again once more, in seconds.
 const BETWEEN: i64 = 30;
 
+/// How an entry marks whom else a mail went to, and how. They are signs that nobody looks for: the list is
+/// searched in the same column.
+pub(crate) const TO: &str = "»";
+pub(crate) const CC: &str = "›";
+pub(crate) const BCC: &str = "‹";
+
 /// How a mail ended, as the log keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -198,8 +204,23 @@ pub(crate) struct Kept {
     pub(crate) text: Option<String>,
 }
 
+/// Counts what is written into it.
+#[derive(Default)]
+struct Bytes(usize);
+
+impl std::io::Write for Bytes {
+    fn write(&mut self, written: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(written.len());
+        Ok(written.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Kept {
-    /// Everything in it that somebody wrote.
+    /// Everything in it that somebody wrote but the addresses.
     fn parts(&self) -> impl Iterator<Item = &str> {
         let envelope = &self.envelope;
 
@@ -215,9 +236,14 @@ impl Kept {
         .chain(envelope.files.iter().map(String::as_str))
     }
 
-    /// How much there is of it, in bytes.
+    /// How much there is of it, in bytes, as it is stored: a name can be as long as a text.
     fn weight(&self) -> usize {
-        self.parts().map(str::len).sum()
+        let mut envelope = Bytes::default();
+        // An envelope of strings has nothing that JSON can't say.
+        let _ = serde_json::to_writer(&mut envelope, &self.envelope);
+        let length = |part: &Option<String>| part.as_ref().map_or(0, String::len);
+
+        envelope.0 + length(&self.html) + length(&self.text)
     }
 }
 
@@ -424,9 +450,9 @@ impl Entry {
             let named = |kind: &'static str, addresses: &[Address]| -> Vec<(&'static str, String)> {
                 addresses.iter().map(|one| (kind, lowered(one.email()))).collect()
             };
-            let mut all = named("to", email.to());
-            all.extend(named("cc", email.cc()));
-            all.extend(named("bcc", email.bcc()));
+            let mut all = named(TO, email.to());
+            all.extend(named(CC, email.cc()));
+            all.extend(named(BCC, email.bcc()));
             all
         };
         let mut everybody = everybody().into_iter();
@@ -638,6 +664,20 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
     kept.envelope.is_instructed = options::is_instructed(email);
 
     (Content::Kept, Some(kept))
+}
+
+/// An address as a mail to it carries it: the framework writes a domain in other letters than ours as
+/// `xn--bcher-kva.example`, and that is what the log has. `text` can be a piece of one.
+pub(crate) fn as_sent(text: &str) -> String {
+    let (local, domain) = match text.trim().rsplit_once('@') {
+        Some((local, domain)) => (format!("{local}@"), domain),
+        None => (String::new(), text.trim()),
+    };
+
+    lowered(&match idna::domain_to_ascii(domain) {
+        Ok(domain) => format!("{local}{domain}"),
+        Err(_) => text.to_owned(),
+    })
 }
 
 /// An address as the log keeps it: in small letters and no longer than its column.

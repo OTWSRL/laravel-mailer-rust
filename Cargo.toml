@@ -33,6 +33,8 @@ futures-util = { version = "0.3.7", default-features = false, features = ["std"]
 # The signature Amazon SES asks for, and the framework's own hashes at its versions, so the two
 # add nothing to a build.
 hmac = "0.13"
+# The framework writes a mail's domains with it, so the log is searched for what it writes.
+idna = "1"
 laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = ["database"] }
 # The error that tells the framework's queue not to try a refused mail again.
 laravel-queue = { package = "laravel-rust-queue", version = "0.5", default-features = false }

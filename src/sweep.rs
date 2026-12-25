@@ -10,13 +10,13 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use laravel::db::{self, Condition, col, values};
+use laravel::db::{self, Builder, Condition, col, values};
 use laravel::event::Event;
 use laravel::model::Deleted;
-use laravel::time::ToSpan;
+use laravel::time::{Timestamp, ToSpan};
 use otwdesign_admin::{AdminUser, transaction_within};
 
-use crate::log::{self, CONTENTS, LOG, lowered};
+use crate::log::{self, CONTENTS, LOG, as_sent};
 use crate::service::Mailer;
 use crate::store::{self, now};
 use crate::{config, notice, presses};
@@ -39,6 +39,13 @@ const BREATH: Duration = Duration::from_millis(5);
 
 /// How many addresses are looked for in one pass over the log.
 const ADDRESSES: u64 = 20;
+
+/// How long a mail that was on its way when its reader was deleted may take to have its entry, in minutes. With
+/// the queue's three tries and an entry that waits for the database it is five at most.
+const ON_ITS_WAY: i64 = 10;
+
+/// How far the clocks of two copies of the application may be apart, in minutes.
+const CLOCKS: i64 = 1;
 
 /// Whether this copy of the application is at it. Two copies at it do no harm, only the same work.
 #[derive(Debug, Default)]
@@ -228,37 +235,82 @@ async fn lighten(most: i64) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Deletes the entries of the people who were deleted.
-async fn forget_all() -> laravel::Result<u64> {
-    #[derive(db::FromRow)]
-    struct Asked {
-        id: i64,
-        address: String,
-    }
+/// Somebody whose entries have to go.
+#[derive(db::FromRow)]
+struct Asked {
+    id: i64,
+    address: String,
+    created_at: Timestamp,
+}
 
+/// Those `which` holds for, twenty at a time.
+async fn asked(which: Condition) -> laravel::Result<Vec<Asked>> {
+    db::table(FORGET)
+        .filter(which)
+        .order_by(col("id").asc())
+        .select(["id", "address", "created_at"])
+        .limit(ADDRESSES)
+        .use_write_connection()
+        .get()
+        .await
+}
+
+/// Deletes the entries of the people who were deleted: at once, and ten minutes later once more those that
+/// were written since, by mails that were on their way.
+async fn forget_all() -> laravel::Result<u64> {
     let mut gone = 0;
     loop {
-        let asked: Vec<Asked> = db::table(FORGET)
-            .order_by(col("id").asc())
-            .select(["id", "address"])
-            .limit(ADDRESSES)
-            .use_write_connection()
-            .get()
-            .await?;
-        let Some(last) = asked.last().map(|one| one.id) else {
+        let new = asked(col("is_through").eq(false)).await?;
+        if new.is_empty() {
+            break;
+        }
+        gone += forget(new.iter().map(|one| one.address.as_str()), col("id").gt(0)).await?;
+        through(&new).update(values! { is_through: true }).await?;
+    }
+    loop {
+        let is_over = col("created_at").lt(now() - (ON_ITS_WAY + CLOCKS).minutes());
+        let old = asked(col("is_through").eq(true) & is_over).await?;
+        if old.is_empty() {
             return Ok(gone);
-        };
-        gone += forget(asked.iter().map(|one| one.address.as_str())).await?;
-        // Those written down meanwhile have a greater id.
-        db::table(FORGET).filter(col("id").le(last)).delete().await?;
+        }
+        for one in &old {
+            // And no later ones: somebody else may have the address by now, or the same person again.
+            let (first, last) = (one.created_at - CLOCKS.minutes(), one.created_at + ON_ITS_WAY.minutes());
+            let meanwhile = col("created_at").between(first, last);
+            gone += forget(std::iter::once(one.address.as_str()), meanwhile).await?;
+        }
+        through(&old).delete().await?;
     }
 }
 
-/// Deletes the entries that name one of `addresses`, wherever they name it.
+fn through(asked: &[Asked]) -> Builder {
+    let ids: Vec<i64> = asked.iter().map(|one| one.id).collect();
+
+    db::table(FORGET).filter(col("id").is_in(ids))
+}
+
+/// Deletes the entries that name `address`, for somebody who asks for it, and writes down that those of mails
+/// on their way to it go, too.
+pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
+    let address = as_sent(address);
+    // Before the log is looked through, so that no mail falls between the two.
+    let note: i64 = db::table(FORGET)
+        .insert_get_id(values! { address: address.as_str(), created_at: now() }, "id")
+        .await?;
+    let gone = forget(std::iter::once(address.as_str()), col("id").gt(0)).await?;
+    db::table(FORGET)
+        .filter(col("id").eq(note))
+        .update(values! { is_through: true })
+        .await?;
+
+    Ok(gone)
+}
+
+/// Deletes the entries that name one of `addresses`, wherever they name it, of those `which` holds for.
 ///
 /// The database finds them by its own collation, for which `ada@` and `áda@` may be one address, and
 /// the letters are compared here: nobody's entries go with somebody else's.
-pub(crate) async fn forget(addresses: impl Iterator<Item = &str>) -> laravel::Result<u64> {
+async fn forget(addresses: impl Iterator<Item = &str>, which: Condition) -> laravel::Result<u64> {
     #[derive(db::FromRow)]
     struct Named {
         id: i64,
@@ -266,7 +318,7 @@ pub(crate) async fn forget(addresses: impl Iterator<Item = &str>) -> laravel::Re
         others: Option<String>,
     }
 
-    let addresses: BTreeSet<String> = addresses.map(lowered).collect();
+    let addresses: BTreeSet<String> = addresses.map(as_sent).collect();
     if addresses.is_empty() {
         return Ok(0);
     }
@@ -285,13 +337,16 @@ pub(crate) async fn forget(addresses: impl Iterator<Item = &str>) -> laravel::Re
             .any(|address| addresses.contains(address))
     };
 
-    let end = log::newest().await?.unwrap_or(0);
+    let those = || db::table(LOG).use_write_connection().filter(which.clone());
+    let (first, last): (Option<i64>, Option<i64>) = (those().min("id").await?, those().max("id").await?);
+    let (Some(first), Some(end)) = (first, last) else {
+        return Ok(0);
+    };
     let mut gone = 0;
-    let mut done = 0;
+    let mut done = first - 1;
     while let Some(from) = next(LOG, "id", done).await?.filter(|from| *from <= end) {
         let to = end.min(from + STRETCH - 1);
-        let found: Vec<Named> = db::table(LOG)
-            .use_write_connection()
+        let found: Vec<Named> = those()
             .filter(col("id").between(from, to))
             .filter(named.clone())
             .select(["id", "to_address", "others"])
@@ -314,7 +369,7 @@ pub(crate) async fn forget(addresses: impl Iterator<Item = &str>) -> laravel::Re
 /// deletes them, so both happen or neither does; the entries themselves go after it, since there
 /// may be many.
 pub(crate) async fn goes_with<U: AdminUser>(event: Event<Deleted<U>>) -> laravel::Result<()> {
-    let address = lowered(&event.model.admin_email());
+    let address = as_sent(&event.model.admin_email());
     if address.is_empty() || !store::is_installed().await? {
         return Ok(());
     }

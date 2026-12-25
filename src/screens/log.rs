@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
+use std::time::{Duration, Instant};
 
 use laravel::db::{Builder, col};
 use laravel::prelude::*;
@@ -26,8 +27,14 @@ use crate::{sweep, when, work};
 const AGAIN: &str = "again";
 const DELETE: &str = "delete";
 const CLEAR: &str = "clear";
+const SHOW: &str = "show";
 
 const NOT_SHOWN: &str = "The subject of an email, and what it says, are shown only to people who manage users.";
+const ASKED: &str = "Emails can hold codes and links that let their reader in, so the subjects, and what the emails say, are \
+                     shown for fifteen minutes after you typed your password.";
+/// How long an answer may take on the rights its request came with.
+const A_MOMENT: Duration = Duration::from_secs(1);
+
 const GONE_FOR_GOOD: &str = "This can't be undone.";
 
 pub(super) struct Log<U> {
@@ -56,7 +63,7 @@ impl<U: AdminUser> Resource for Log<U> {
     /// Whoever reads the log neither empties it nor sends from it.
     fn capability(&self, action: Action<'_>) -> &str {
         match action {
-            Action::List => READ_MAIL_LOG,
+            Action::List | Action::Bulk(SHOW) => READ_MAIL_LOG,
             _ => MANAGE_MAIL,
         }
     }
@@ -98,8 +105,9 @@ impl<U: AdminUser> Resource for Log<U> {
     }
 
     async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+        let began = Instant::now();
         let access = access(request)?;
-        let sight = Sight::of(&access).await?;
+        let sight = Sight::of(request, &access).await?;
         let choices = store::state(None).await?.choices;
         let (found, offset, limit) = (matching(&choices, query, sight), query.offset(), query.per_page);
         let is_dear = Readers::is_dear(query.search.is_some(), offset);
@@ -119,6 +127,9 @@ impl<U: AdminUser> Resource for Log<U> {
         })
         .await??;
         let names = store::names(entries.iter().filter_map(|entry| entry.connection_id)).await?;
+        if !still::<U>(request, began, sight).await? {
+            laravel::abort!(403);
+        }
 
         Ok(Listing {
             total,
@@ -151,9 +162,10 @@ impl<U: AdminUser> Resource for Log<U> {
     }
 
     async fn card(&self, request: &Request, id: Option<&str>) -> laravel::Result<Option<Card>> {
+        let began = Instant::now();
         let choices = store::state(None).await?.choices;
         let access = access(request)?;
-        let sight = Sight::of(&access).await?;
+        let sight = Sight::of(request, &access).await?;
         let manages = access.can(MANAGE_MAIL).await?;
         let Some(id) = id else {
             return Ok(Some(under_the_list(&choices, manages, sight).await?));
@@ -162,7 +174,14 @@ impl<U: AdminUser> Resource for Log<U> {
             return Ok(None);
         };
         let names = store::names(entry.connection_id.into_iter()).await?;
-        let kept = log::kept(&choices, &entry).await?;
+        let kept = if sight.is_whole() {
+            log::kept(&choices, &entry).await?
+        } else {
+            None
+        };
+        if !still::<U>(request, began, sight).await? {
+            return Ok(None);
+        }
 
         Ok(Some(page(&entry, &names, kept.as_ref(), manages, sight)))
     }
@@ -177,6 +196,12 @@ impl<U: AdminUser> Resource for Log<U> {
 
     async fn press(&self, request: &Request, press: &Press) -> laravel::Result<Answer> {
         match (press.action(), press.id()) {
+            // Their password was typed by now, so what is drawn again is all of it.
+            (SHOW, None) => Ok(Answer::to_list("")),
+            (SHOW, Some(id)) => match self.card(request, Some(id)).await? {
+                Some(card) => Ok(Answer::show(card)),
+                None => laravel::abort!(404),
+            },
             (CLEAR, None) => self.clear(request).await,
             (AGAIN, Some(id)) => self.again(request, id).await,
             (DELETE, Some(id)) => {
@@ -211,8 +236,14 @@ impl<U: AdminUser> Log<U> {
         let refused = |why: String| Ok(Answer::refused(Invalid::form(why)));
         let access = now::<U>(request).await?;
         let who = number(&access)?;
+        let sight = Sight::of(request, &access).await?;
+        // Whether there is something to send again says what kind of mail it was, so it is for whoever is shown
+        // that.
+        if !sight.is_whole() {
+            laravel::abort!(403);
+        }
         let choices = store::state(None).await?.choices;
-        let Some(entry) = found(&choices, id, Sight::of(&access).await?).await? else {
+        let Some(entry) = found(&choices, id, sight).await? else {
             laravel::abort!(404);
         };
         if choices.stopped || mailer_reaches_people(MAILER).await == Reach::Nobody {
@@ -253,6 +284,18 @@ impl<U: AdminUser> Log<U> {
             }),
         }
     }
+}
+
+/// Whether whoever asked may still have an answer they are shown as `sight`. One that took long may be for somebody
+/// who doesn't read the log any more, or is shown less of it. An ordinary one is looked at once, when it is asked
+/// for.
+async fn still<U: AdminUser>(request: &Request, began: Instant, sight: Sight) -> laravel::Result<bool> {
+    if began.elapsed() < A_MOMENT {
+        return Ok(true);
+    }
+    let now = access(request)?.now::<U>().await?;
+
+    Ok(now.can(READ_MAIL_LOG).await? && Sight::of(request, &now).await? >= sight)
 }
 
 async fn found(choices: &Choices, id: &str, sight: Sight) -> laravel::Result<Option<Logged>> {
@@ -337,22 +380,28 @@ async fn under_the_list(choices: &Choices, manages: bool, sight: Sight) -> larav
         "{words} Only email that goes through a connection is in the log. Times are in {}.",
         when::zone_name()
     ));
-    if !sight.is_whole() {
-        card = card.text(NOT_SHOWN);
-    }
-    if !manages || !log::entries(choices).exists().await? {
-        return Ok(card);
-    }
+    card = less(card, sight);
+    let show = (sight == Sight::Asked).then(|| Button::new(SHOW, "Show the subjects"));
+    let clear = (manages && log::entries(choices).exists().await?).then(|| {
+        Button::new(CLEAR, "Delete all")
+            .removes()
+            .confirm(format!("Delete every email from the log? {GONE_FOR_GOOD}"))
+    });
 
-    Ok(card.buttons([Button::new(CLEAR, "Delete all")
-        .removes()
-        .confirm(format!("Delete every email from the log? {GONE_FOR_GOOD}"))]))
+    Ok(card.buttons(show.into_iter().chain(clear)))
 }
 
-/// One entry's page. `kept` is what there is to send again, and is written on it only for whoever is
-/// shown that.
+/// `card` with why somebody is shown less than there is.
+fn less(card: Card, sight: Sight) -> Card {
+    match sight {
+        Sight::Envelope => card.text(NOT_SHOWN),
+        Sight::Asked => card.text(ASKED),
+        Sight::Whole => card,
+    }
+}
+
+/// One entry's page. `kept` is what there is to show and to send again, for whoever is shown that.
 fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, manages: bool, sight: Sight) -> Card {
-    let shown = kept.filter(|_| sight.is_whole());
     let mut card = Card::new();
     if sight.is_whole() {
         card = card.row("Subject", subject(entry, sight), None);
@@ -366,7 +415,7 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
             .flat_map(|lines| lines.lines())
             .filter_map(|line| line.strip_prefix(prefix.as_str()))
             .collect();
-        if kind == "to" {
+        if kind == log::TO {
             addresses.insert(0, &entry.to_address);
         }
 
@@ -376,8 +425,8 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
         0 => String::new(),
         more => format!("{more} more, who aren't named here"),
     };
-    let from = shown.map(|kept| kept.envelope.from.to_string()).unwrap_or_default();
-    let files = shown.map(|kept| kept.envelope.files.join(", ")).unwrap_or_default();
+    let from = kept.map(|kept| kept.envelope.from.to_string()).unwrap_or_default();
+    let files = kept.map(|kept| kept.envelope.files.join(", ")).unwrap_or_default();
     let changed = (entry.updated_at != entry.created_at).then(|| when::shown(entry.updated_at));
     for (label, text) in [
         ("What went wrong", entry.problem.clone().unwrap_or_default()),
@@ -392,9 +441,9 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
             },
         ),
         ("From", from),
-        ("To", listed("to")),
-        ("Cc", listed("cc")),
-        ("Bcc", listed("bcc")),
+        ("To", listed(log::TO)),
+        ("Cc", listed(log::CC)),
+        ("Bcc", listed(log::BCC)),
         ("And", more),
         ("Connection", through(entry, names)),
         (
@@ -413,8 +462,8 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
     }
 
     card = card.heading("What it says");
-    card = match shown {
-        None if !sight.is_whole() => card.text(NOT_SHOWN),
+    card = match kept {
+        None if !sight.is_whole() => less(card, sight),
         None => card.text(Content::of(&entry.content).why()),
         Some(Kept { html, text, .. }) => {
             if let Some(text) = text {
@@ -430,8 +479,9 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
             card
         }
     };
+    let show = (sight == Sight::Asked).then(|| Button::new(SHOW, "Show what it says").primary());
     if !manages {
-        return card;
+        return card.buttons(show);
     }
 
     let delete = Button::new(DELETE, "Delete")
@@ -447,5 +497,5 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
             .confirm("Send this email again, to everybody it went to?")
     });
 
-    card.buttons(again.into_iter().chain([delete]))
+    card.buttons(show.into_iter().chain(again).chain([delete]))
 }

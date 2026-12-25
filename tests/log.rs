@@ -44,7 +44,7 @@ async fn an_entry_says_who_was_sent_what_and_whether_it_went() -> laravel::Resul
             ("sent", 1, Some(coop))
         );
         assert_eq!(one.to_address, "ada@example.test");
-        assert_eq!(one.others.as_deref(), Some("cc bo@example.test\nbcc cy@example.test\n"));
+        assert_eq!(one.others.as_deref(), Some("› bo@example.test\n‹ cy@example.test\n"));
         assert_eq!(
             one.subject.as_deref(),
             Some("Hello there"),
@@ -564,7 +564,6 @@ async fn what_is_kept_has_a_bound_and_the_oldest_goes_first() -> laravel::Result
                 .send(note(&format!("Letter {nth}")).html("a ".repeat(95_000)))
                 .await?;
         }
-        assert_eq!(rows("mailer_contents").await?, 8);
 
         Ok::<_, laravel::Error>(())
     })
@@ -578,6 +577,53 @@ async fn what_is_kept_has_a_bound_and_the_oldest_goes_first() -> laravel::Result
         let all: Vec<i64> = entries().await?.iter().map(|entry| entry.id).collect();
         assert_eq!(all.len(), 8, "the entries stay");
         assert_eq!(kept, all[3..], "five of 190 kB fit into one megabyte, the newest");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A form that writes "Dear {name}" lets a stranger choose the name.
+#[laravel::test]
+async fn a_long_name_weighs_as_much_as_a_long_text() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("MAILER_CONTENTS_MB", "1").create();
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        let named = |length: usize| ("ada@example.test", "N".repeat(length));
+        mail::to(named(900_000)).send(note("Too long")).await?;
+        assert_eq!(entries().await?[0].content, "large");
+        for nth in 0..8 {
+            mail::to(named(180_000)).send(note(&format!("Letter {nth}"))).await?;
+        }
+        app.command("mailer:clean").await.assert_successful();
+        assert_eq!(rows("mailer_contents").await?, 5, "as many as fit into one megabyte");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever may answer to `reply+k3j9...@` writes in its reader's name.
+#[laravel::test]
+async fn an_answers_address_that_is_a_way_in_is_not_kept() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        let way_in = "reply+k3j9x2q7m4n8p1q5@example.test";
+        for message in [
+            note("A comment").reply_to(way_in),
+            note("A comment").from(way_in),
+            note("A comment").from(("site@example.test", "k3j9x2q7m4n8p1q5")),
+            note("A comment").reply_to("bo@example.test"),
+        ] {
+            mail::to("ada@example.test").send(message).await?;
+        }
+        let contents: Vec<String> = entries().await?.into_iter().map(|one| one.content).collect();
+        assert_eq!(contents, ["link", "link", "link", "kept"]);
 
         Ok(())
     })
@@ -641,6 +687,94 @@ async fn a_subject_of_two_megabytes_is_read_as_fast_as_a_short_one() -> laravel:
     .await
 }
 
+/// Whether the log waits to be looked through for somebody.
+async fn not_through() -> laravel::Result<bool> {
+    db::table("mailer_forget")
+        .filter(col("is_through").eq(false))
+        .exists()
+        .await
+}
+
+/// A mail server may take its time, and the deletion of the mail's reader doesn't wait for it.
+#[laravel::test]
+async fn a_mail_on_its_way_to_somebody_who_is_deleted_leaves_no_entry_that_stays() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        let ada = account("Ada", "").await?;
+        let address = ada.email.clone();
+        world.state().meanwhile = Some(Box::new(|| {
+            Box::pin(async {
+                ada.delete().await?;
+                until(async || !not_through().await.expect("the table is there")).await;
+                Ok::<_, laravel::Error>(())
+            })
+        }));
+        mail::to(address.as_str()).send(note("Goodbye")).await?;
+        mail::to("bo@example.test").send(note("Another's")).await?;
+        assert_eq!((rows("mailer_log").await?, rows("mailer_contents").await?), (2, 2));
+
+        // Too early: others may be on their way still.
+        app.travel(9.minutes());
+        app.command("mailer:clean").await.assert_successful();
+        assert_eq!(rows("mailer_forget").await?, 1);
+
+        // Somebody else has the address since.
+        app.travel(3.minutes());
+        mail::to(address.as_str()).send(note("Welcome")).await?;
+        app.command("mailer:clean").await.assert_successful();
+        let left: Vec<String> = entries().await?.into_iter().filter_map(|one| one.subject).collect();
+        assert_eq!(left, ["Another's", "Welcome"]);
+        assert_eq!((rows("mailer_contents").await?, rows("mailer_forget").await?), (2, 0));
+
+        // The same with the command, for whoever asks for it.
+        app.command("mailer:forget Ada@example.test").await.assert_successful();
+        assert_eq!((rows("mailer_log").await?, rows("mailer_forget").await?), (1, 1));
+        mail::to(address.as_str()).send(note("On its way")).await?;
+        app.travel(12.minutes());
+        app.command("mailer:clean").await.assert_successful();
+        assert_eq!((rows("mailer_log").await?, rows("mailer_forget").await?), (1, 0));
+
+        Ok(())
+    })
+    .await
+}
+
+/// The framework writes such a domain in letters every mail server knows, and the log has it so.
+#[laravel::test]
+async fn an_address_with_a_domain_in_other_letters_is_found() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        let address = "ada@bücher.example";
+        let mut ada = account("Ada", "").await?;
+        address.clone_into(&mut ada.email);
+        db::table("accounts")
+            .filter(col("id").eq(ada.id))
+            .update(values! { email: address })
+            .await?;
+        mail::to(address).send(note("To her")).await?;
+        mail::to("bo@example.test").cc(address).send(note("A copy")).await?;
+        mail::to("bo@example.test").send(note("Another's")).await?;
+        assert_eq!(entries().await?[0].to_address, "ada@xn--bcher-kva.example");
+        ada.delete().await?;
+        until(async || !not_through().await.expect("the table is there")).await;
+        assert_eq!(rows("mailer_log").await?, 1, "the entries go with their reader");
+
+        mail::to(address).send(note("To her")).await?;
+        app.command("mailer:forget ada@BÜCHER.example")
+            .await
+            .assert_successful();
+        assert_eq!(rows("mailer_log").await?, 1);
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn a_deleted_user_takes_every_entry_that_names_them_with_them() -> laravel::Result<()> {
     let world = World::default();
@@ -683,7 +817,7 @@ async fn a_deleted_user_takes_every_entry_that_names_them_with_them() -> laravel
 
         ada.delete().await?;
         for _ in 0..100 {
-            if rows("mailer_forget").await? == 0 {
+            if !not_through().await? {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -700,7 +834,7 @@ async fn a_deleted_user_takes_every_entry_that_names_them_with_them() -> laravel
                 "Another's"
             ]
         );
-        assert_eq!((rows("mailer_contents").await?, rows("mailer_forget").await?), (6, 0));
+        assert_eq!((rows("mailer_contents").await?, rows("mailer_forget").await?), (6, 1));
 
         Ok(())
     })

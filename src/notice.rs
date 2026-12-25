@@ -33,7 +33,7 @@ use otwdesign_admin::{AdminUser, Person, transaction_within};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
-use crate::log::lowered;
+use crate::log::as_sent;
 use crate::names::MAILER;
 use crate::service::{Mailer, in_a_line};
 use crate::store::{self, State, now};
@@ -211,7 +211,7 @@ async fn addresses<U: AdminUser>() -> laravel::Result<BTreeMap<String, String>> 
 
 /// An address in small letters, hashed: databases don't agree on which letters are the same.
 pub(crate) fn mark(address: &str) -> String {
-    let hash = Sha256::digest(lowered(address).as_bytes());
+    let hash = Sha256::digest(as_sent(address).as_bytes());
 
     hash.iter().fold(String::with_capacity(64), |mut mark, byte| {
         let _ = write!(mark, "{byte:02x}");
@@ -567,8 +567,8 @@ fn message(one: &Known, changes: &Unheard, way: Way) -> Message {
         format!("between {from} and {to}")
     };
     let mut text = format!("How {site} ({}) sends its email was changed {at}.\n\n", app.url);
-    let own = lowered(&one.address);
-    let is_theirs = changes.by.iter().all(|by| lowered(by) == own);
+    let own = as_sent(&one.address);
+    let is_theirs = changes.by.iter().all(|by| as_sent(by) == own);
     // Whoever manages users no more is told that something was changed, and not by whom or what.
     let is_manager = one.seen_at >= changes.from;
     if is_manager {
@@ -578,7 +578,7 @@ fn message(one: &Known, changes: &Unheard, way: Way) -> Message {
         }
         text.push_str("\nWho changed it:\n");
         for by in &changes.by {
-            let _ = if lowered(by) == own {
+            let _ = if as_sent(by) == own {
                 writeln!(text, "- somebody signed in as you ({by})")
             } else {
                 writeln!(text, "- {by}")

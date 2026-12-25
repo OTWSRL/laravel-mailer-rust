@@ -1177,8 +1177,20 @@ async fn the_log_is_listed_narrowed_and_searched() -> laravel::Result<()> {
         assert_eq!(subjects("?view=sent").await, ["Private email", "An invoice"]);
         assert_eq!(subjects("?s=INVOICE").await, ["An invoice"]);
         assert_eq!(subjects("?s=Bo%40example").await, ["An invoice"], "by who else got it");
+        for kind in ["to", "cc", "bcc"] {
+            assert_eq!(subjects(&format!("?s={kind}")).await, Vec::<String>::new(), "{kind}");
+        }
         assert_eq!(subjects("?s=123456").await, Vec::<String>::new());
         assert_eq!(subjects("?s=%25").await, Vec::<String>::new(), "a sign and no pattern");
+        laravel::mail::to("dö@bücher.example").send(note("A letter")).await?;
+        for text in [
+            "b%C3%BCcher",
+            "B%C3%9CCHER.example",
+            "d%C3%B6%40b%C3%BCcher.example",
+            "d%C3%B6",
+        ] {
+            assert_eq!(subjects(&format!("?s={text}")).await, ["A letter"], "{text}");
+        }
 
         Ok(())
     })
@@ -1262,15 +1274,75 @@ async fn whoever_manages_nobody_sees_who_was_sent_a_mail_and_not_what() -> larav
         browser.bulk(LOG, "", "delete", &[id]).await.assert_status(403);
         assert_eq!(rows("mailer_log").await?, 7);
 
-        // Whoever may send it again may, without reading it.
+        // Which emails can be sent again would tell which of them held a code or a link.
         let mut browser = Browser::of(&app, &postman).await;
         world.arrived();
-        let page = browser.page(&format!("{LOG}/{id}/card")).await.to_string();
-        assert!(page.contains("Send again"), "{page}");
-        let answer = browser.press(&format!("{LOG}/{id}/card"), "again", json!({})).await;
+        for entry in &entries {
+            let page = browser.page(&format!("{LOG}/{}/card", entry.id)).await.to_string();
+            assert!(!page.contains("Send again") && !page.contains("sent again"), "{page}");
+            assert!(!page.contains("Show what it says"), "{page}");
+            for (action, status) in [("again", 403), ("show", 200)] {
+                let answer = browser
+                    .press(&format!("{LOG}/{}/card", entry.id), action, json!({}))
+                    .await;
+                answer.assert_status(status);
+                assert!(!answer.text().contains("invoice"), "{}", answer.text());
+            }
+        }
+        assert!(world.arrived().is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever sits down at a browser that was left open has the session and not the password. The admin asks for it
+/// before it sets anybody's password, and a code in an email opens the same door.
+#[laravel::test]
+async fn at_a_browser_that_was_left_open_no_email_is_read_without_the_password() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        some_mails(&world).await?;
+        laravel::mail::to("bo@example.test")
+            .send(note("Say 4829 to enter").html("<p>Or 739164.</p>"))
+            .await?;
+        let id = entries().await?[5].id;
+        let entry = format!("{LOG}/{id}/card");
+        let mut browser = Browser::of(&app, &ada).await;
+        assert!(browser.page(LOG).await.to_string().contains("4829"));
+        assert!(browser.page(&entry).await.to_string().contains("739164"));
+
+        app.travel(16.minutes());
+        let mut said = browser.page(LOG).await.to_string();
+        assert!(said.contains("Show the subjects"), "{said}");
+        assert!(list(&mut browser, &format!("{LOG}?s=4829")).await.is_empty());
+        let page = browser.page(&entry).await.to_string();
+        assert!(
+            page.contains("Show what it says") && !page.contains("Send again"),
+            "{page}"
+        );
+        said.push_str(&page);
+        for (action, password) in [("show", ""), ("show", "wrong"), ("again", ""), ("again", "wrong")] {
+            let pressed = json!({ "action": action, "values": {}, "password": format!("\"{password}\"") });
+            let answer = browser.send(app.post(&entry).json(pressed)).await;
+            answer.assert_status(422);
+            said.push_str(&answer.text());
+        }
+        let private = entries().await?[3].id;
+        let page = browser.page(&format!("{LOG}/{private}/card")).await.to_string();
+        assert!(!page.contains("private"), "nor what kind of email it was: {page}");
+        for secret in ["4829", "739164", "invoice"] {
+            assert!(!said.contains(secret), "{secret}: {said}");
+        }
+        assert_eq!(world.arrived().len(), 1);
+
+        let pressed = json!({ "action": "show", "values": {}, "password": format!("\"{PASSWORD}\"") });
+        let answer = browser.send(app.post(&entry).json(pressed)).await;
         answer.assert_ok();
-        assert!(!answer.text().contains("invoice"), "{}", answer.text());
-        assert_eq!(world.arrived()[0].to, ["ada@example.test"]);
+        assert!(answer.text().contains("739164") && answer.text().contains("Send again"));
+        assert!(browser.page(LOG).await.to_string().contains("4829"), "for a while");
 
         Ok(())
     })

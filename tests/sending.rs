@@ -682,6 +682,58 @@ async fn a_mail_and_the_clean_up_never_wait_for_each_other() -> laravel::Result<
     .await
 }
 
+/// Somebody deletes an email from the log that the clean-up is at. Both take the entry before what it said: the
+/// other way round each would hold what the other waits for, and the database would end one of them.
+#[laravel::test]
+async fn a_deletion_and_the_clean_up_never_wait_for_each_other() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let app = apart(&world, "crossed", |builder| builder).await;
+    let (stopped, is_stopped) = oneshot::channel();
+    let deleting = app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        choose(Some(loft("Coop").await?), None).await?;
+        settings(values! { keeps_content: true }).await?;
+        send("The first").await?;
+        send("The second").await?;
+        settings(values! { cleared_to: 2 }).await?;
+
+        // The clean-up has both entries, and waits for what the first one said.
+        let (locked, is_locked) = oneshot::channel();
+        let (free, is_free) = oneshot::channel::<()>();
+        let theirs = "select log_id from mailer_contents where log_id = 1 for update";
+        laravel::task::background(hold(theirs, locked, is_free))?;
+        is_locked.await.expect("it is locked");
+        let _ = stopped.send(());
+        sleep(Duration::from_millis(500)).await;
+        let freeing = async {
+            sleep(Duration::from_millis(500)).await;
+            drop(free);
+        };
+        let (answer, ()) = tokio::join!(browser.bulk("/admin/email-log", "", "delete", &[2]), freeing);
+        answer.assert_redirect();
+        let said = browser.notice("/admin/email-log").await;
+        assert!(said.contains("deleted from the log"), "{said}");
+
+        Ok::<_, laravel::Error>(())
+    });
+    let cleaning = async {
+        is_stopped.await.expect("it is held");
+        app.command("mailer:clean").await.assert_successful();
+    };
+    let (deleted, ()) = tokio::join!(deleting, cleaning);
+    deleted?;
+    app.scope(async || {
+        assert_eq!((rows("mailer_log").await?, rows("mailer_contents").await?), (0, 0));
+
+        Ok(())
+    })
+    .await
+}
+
 /// The clean-up holds the room of the log's newest entries while it deletes what their mails said, and
 /// waits there for whoever holds that. It gives up, at the server too, and mails have their entries again.
 #[laravel::test]

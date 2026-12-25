@@ -11,6 +11,7 @@ use futures_util::future::join_all;
 use laravel::db;
 use laravel::testing::prelude::*;
 use otwdesign_mailer::READ_MAIL_LOG;
+use spatie_permission::HasRoles;
 use tokio::sync::oneshot;
 use tokio::time::sleep;
 
@@ -159,6 +160,56 @@ async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> lara
         // Once it is free, he searches again.
         bobs.cookies(app.get(SEARCH)).await.assert_ok();
         bobs.cookies(app.get(FAR)).await.assert_redirect();
+
+        Ok(())
+    })
+    .await
+}
+
+/// A list waits for its place and then for the database, and an entry for the database. Whoever asked may be
+/// nobody any more by the time there is an answer.
+#[laravel::test]
+async fn an_answer_that_took_long_is_for_who_may_have_it_then() -> laravel::Result<()> {
+    let Some(lock) = lock() else {
+        return Ok(());
+    };
+    let world = World::default();
+    let app = apart(&world, "late", |builder| builder.with_env("APP_DEBUG", "false")).await;
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        settings(laravel::db::values! { keeps_content: true }).await?;
+        send("An invoice").await?;
+        let (ada, eve) = (
+            account("Ada", "administrator").await?,
+            account("Eve", "administrator").await?,
+        );
+        let (adas, eves) = (Browser::of(&app, &ada).await, Browser::of(&app, &eve).await);
+        let (is_locked, free) = hold(lock)?;
+        is_locked.await.expect("it is locked");
+        let asked = |browser: &Browser<'_>| {
+            join_all(
+                ["/admin/email-log", "/admin/email-log/1/card"]
+                    .map(|path| browser.cookies(app.get(path)).into_future()),
+            )
+        };
+        let dismissing = async {
+            sleep(Duration::from_millis(600)).await;
+            eve.sync_roles(["subscriber"]).await?;
+            sleep(Duration::from_millis(900)).await;
+            drop(free);
+
+            Ok::<_, laravel::Error>(())
+        };
+        let (still, gone, dismissed) = tokio::join!(asked(&adas), asked(&eves), dismissing);
+        dismissed?;
+        for answer in &still {
+            answer.assert_ok();
+            assert!(answer.text().contains("An invoice"));
+        }
+        for (answer, status) in gone.iter().zip([403, 404]) {
+            answer.assert_status(status);
+            assert!(!answer.text().contains("An invoice"));
+        }
 
         Ok(())
     })

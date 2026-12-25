@@ -170,6 +170,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.charset("utf8mb4");
             table.id();
             table.string("address").length(254);
+            // The whole log was looked through once. Only a mail that was on its way then can still
+            // write an entry.
+            table.boolean("is_through").default(false);
             table.timestamp("created_at");
         })
         .await

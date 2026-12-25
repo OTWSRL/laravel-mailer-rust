@@ -196,8 +196,11 @@ impl Command for Forget {
             return Ok(1);
         }
         notice::forget(std::iter::once(address)).await?;
-        let gone = sweep::forget(std::iter::once(address)).await?;
+        let gone = sweep::forget_one(address).await?;
         console.success(deleted(gone));
+        console.line(
+            "An email that is on its way to that address now goes from the log with the first clean-up in ten minutes.",
+        );
 
         Ok(0)
     }
