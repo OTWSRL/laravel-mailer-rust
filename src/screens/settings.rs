@@ -10,7 +10,7 @@ use super::{SETTINGS, quoted, standing};
 use crate::names::MANAGE_MAIL;
 use crate::notice;
 use crate::service::{Mailer, in_a_line};
-use crate::store::{self, Choices, MOST_DAYS, now};
+use crate::store::{self, Choices, MOST_DAYS, State, now};
 use crate::sweep;
 
 const MAIN: &str = "main";
@@ -68,7 +68,7 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
                 (connection.id.to_string(), label)
             })
             .collect();
-        let state = store::state(None).await?;
+        let state = store::shown().await?;
         let stands = standing(&state).await?;
 
         Ok(vec![
@@ -88,8 +88,9 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
                         .help("It sends what the main connection doesn't take."),
                 )
                 .field(Field::checkbox(STOPPED, "Do not send any email").help(
-                    "Nothing leaves this site but test emails and the word to its managers that this page was changed: no \
-                     sign-in codes and no links to a new password. Whoever gets their sign-in code by email then can't get \
+                    "Nothing this site sends by itself leaves it but test emails and the word to its managers that this page \
+                     was changed: no sign-in codes and no links to a new password. Only what the site's own code gives to \
+                     another mailer by its name goes all the same. Whoever gets their sign-in code by email then can't get \
                      in, unless they have another way or a backup code, and that can be you. If nobody can get in any more, \
                      whoever runs the site switches this off on the server with the command mailer:own.",
                 )),
@@ -129,11 +130,11 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
     }
 
     async fn load(&self) -> laravel::Result<Values> {
-        Ok(values_of(&store::state(None).await?.choices))
+        Ok(values_of(&store::shown().await?.choices))
     }
 
     async fn save(&self, values: Values, by: &Person) -> laravel::Result<Result<(), Invalid>> {
-        let before = store::state(None).await?;
+        let before = store::shown().await?;
         let new = match read(&values, &before.choices) {
             Ok(new) => new,
             Err(invalid) => return Ok(Err(invalid)),
@@ -151,6 +152,9 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
             }
         }
 
+        if before.is_lost {
+            store::put_back().await?;
+        }
         let written = store::settings_row()
             .update(values! {
                 main_id: new.main,
@@ -168,13 +172,15 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
             .await?;
         if written == 0 {
             return Ok(Err(Invalid::form(
-                "Nothing was saved: the mail settings have no row in the database. Whoever runs the site has to run its \
-                 migrations, or put the row back.",
+                "Nothing was saved: the mail settings have no row in the database, and none could be written.",
             )));
         }
-        said(&before.choices, &new, by).await?;
-        if goes_elsewhere(&before.choices, &new) {
-            let about = changes(&before.choices, &new).iter().map(|one| one.about).collect();
+        said(&before, &new, by).await?;
+        if before.is_lost || goes_elsewhere(&before.choices, &new) {
+            let anew = before.is_lost.then_some(ANEW).into_iter();
+            let about = anew
+                .chain(changes(&before.choices, &new).iter().map(|one| one.about))
+                .collect();
             notice::after::<U>(by, before, about).await?;
         }
 
@@ -182,13 +188,21 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
     }
 }
 
+/// What is said of settings that had no row and were saved.
+const ANEW: &str = "all of them: they were gone from the database, and are written anew";
+
 /// Writes who changed what, and lets go what isn't to be kept any more, once the change is kept.
-async fn said(before: &Choices, new: &Choices, by: &Person) -> laravel::Result<()> {
+async fn said(before: &State, new: &Choices, by: &Person) -> laravel::Result<()> {
+    let (is_lost, before) = (before.is_lost, &before.choices);
     let changes = changes(before, new);
-    if changes.is_empty() {
+    if changes.is_empty() && !is_lost {
         return Ok(());
     }
-    let (actor, changed) = (by.id().to_owned(), recorded(&changes));
+    let mut changed = recorded(&changes);
+    if is_lost {
+        changed = format!("{ANEW}. Different from a new site's: {changed}");
+    }
+    let actor = by.id().to_owned();
     let lets_go = new.days < before.days || (before.keeps_content && !new.keeps_content);
 
     db::after_commit(async move || {

@@ -164,6 +164,56 @@ async fn a_mail_nobody_can_place_is_not_sent_the_old_way_either() -> laravel::Re
     .await
 }
 
+/// The migration makes the settings' one row, so a table without it is no new site: part of a backup was put
+/// back, say. Where the own mailer is the log, "nothing was ever chosen" would let in whoever has a password.
+#[laravel::test]
+async fn settings_that_lost_their_row_are_not_those_of_a_new_site() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("MAIL_MAILER", "log").create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let coop = loft("Coop").await?;
+        let lose = async || db::table("mailer_settings").delete().await;
+        lose().await?;
+        assert_eq!(reaches_people().await, Reach::CantTell);
+        let said = format!("{:#}", send("Code 123456").await.unwrap_err());
+        assert!(said.contains("have no row in the database"), "{said}");
+        let status = app.command("mailer:status").await;
+        status.assert_failed();
+        status.assert_error_output_contains("have no row in the database");
+
+        // The screens open, say so, and write it anew.
+        let mut browser = Browser::of(&app, &ada).await;
+        for path in ["/admin/email-connections", "/admin/settings/email"] {
+            let page = browser.page(path).await.to_string();
+            assert!(
+                page.contains("The email settings are gone from the database"),
+                "{path}: {page}"
+            );
+        }
+        browser.save("/admin/settings/email", PASSWORD, &[]).await;
+        assert_eq!(said_by(&browser), "");
+        assert_eq!(reaches_people().await, Reach::CantTell, "it is no new site either");
+        browser
+            .save("/admin/settings/email", PASSWORD, &[("main", &coop.to_string())])
+            .await;
+        assert_eq!(reaches_people().await, Reach::People);
+
+        // So does the command.
+        lose().await?;
+        app.command("mailer:own").await.assert_successful();
+        assert_eq!(rows("mailer_settings").await?, 1);
+        assert_eq!(reaches_people().await, Reach::CantTell);
+
+        Ok(())
+    })
+    .await
+}
+
+fn said_by(browser: &Browser<'_>) -> String {
+    said(browser.last())
+}
+
 #[laravel::test]
 async fn the_backup_has_its_turn_when_the_main_connection_fails_in_any_way() -> laravel::Result<()> {
     let world = World::default();

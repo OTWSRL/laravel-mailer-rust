@@ -96,7 +96,7 @@ impl<U: AdminUser> Resource for Connections<U> {
     async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
         managing(request).await?;
         let mailer = laravel::resolve::<Mailer>().await?;
-        let choices = store::state(None).await?.choices;
+        let choices = store::shown().await?.choices;
         let connections = store::connections(Some((query.offset(), query.per_page))).await?;
 
         Ok(Listing {
@@ -117,7 +117,7 @@ impl<U: AdminUser> Resource for Connections<U> {
         let Some(connection) = find(id).await? else {
             return Ok(vec![name]);
         };
-        let state = store::state(None).await?;
+        let state = store::shown().await?;
 
         Ok(fields_of(name, &connection, &state.choices, &mailer))
     }
@@ -129,7 +129,7 @@ impl<U: AdminUser> Resource for Connections<U> {
     }
 
     async fn withholds(&self, _: &Request, id: &str) -> laravel::Result<Vec<String>> {
-        let choices = store::state(None).await?.choices;
+        let choices = store::shown().await?.choices;
         let used = id.parse().is_ok_and(|id| role(id, &choices).is_some());
 
         Ok(if used { vec![DELETE.to_owned()] } else { Vec::new() })
@@ -220,7 +220,7 @@ impl<U: AdminUser> Resource for Connections<U> {
             if store::is_named(&name, Some(held.id)).await? {
                 return Err(name_taken().into());
             }
-            let before = store::state(None).await?;
+            let before = store::shown().await?;
             store::change(held.id, &name, stored.as_ref()).await?;
             if let Some((role, about)) = role(held.id, &before.choices).zip(about) {
                 let about = format!("the {role} connection: {about}");
@@ -267,7 +267,7 @@ impl<U: AdminUser> Resource for Connections<U> {
     async fn card(&self, request: &Request, id: Option<&str>) -> laravel::Result<Option<Card>> {
         managing(request).await?;
         let Some(id) = id else {
-            let state = store::state(None).await?;
+            let state = store::shown().await?;
 
             let stands = standing(&state).await?;
             // A warning says what to do itself.
@@ -403,7 +403,7 @@ impl std::error::Error for InUse {}
 
 /// Whether the settings name one of these connections.
 async fn used(ids: &[i64]) -> laravel::Result<bool> {
-    let choices = store::state(None).await?.choices;
+    let choices = store::shown().await?.choices;
 
     Ok(ids.iter().any(|id| role(*id, &choices).is_some()))
 }

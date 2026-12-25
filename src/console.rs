@@ -1,16 +1,20 @@
 //! The commands: how mail stands, the application's own mailer back when nobody can sign in to
 //! put it back, and what ends in the log.
 
+use std::marker::PhantomData;
+use std::time::Duration;
+
 use laravel::console::{Command, Console, clap};
 use laravel::db::values;
 use otwdesign_admin::mail::{Reach, mailer_reaches_people};
+use otwdesign_admin::{AdminUser, transaction_within};
 
 use crate::config::{self, Behind};
 use crate::names::MAILER;
 use crate::notice;
 use crate::service::Mailer;
 use crate::store::{self, now};
-use crate::sweep;
+use crate::sweep::{self, HOLDS};
 
 /// Say how the application's mail goes now.
 ///
@@ -28,7 +32,11 @@ impl Command for Status {
                 "The application sends with its own mailer `{default}`, and not through the connections of the admin."
             ));
         }
-        let state = store::state(None).await?;
+        let state = store::shown().await?;
+        if state.is_lost {
+            console.error(format!("Email: {}.", store::LOST));
+            return Ok(1);
+        }
         let choices = &state.choices;
         if choices.stopped {
             console.warn("`Do not send any email` is on in the mail settings: nothing leaves this site.");
@@ -50,7 +58,7 @@ impl Command for Status {
         if choices.main.is_none() {
             console.line(format!(
                 "The application's own mailer sends: {}",
-                config::own().map_or_else(|| "it has none".to_owned(), |own| own.called)
+                config::without_connections().map_or_else(|| "it has none".to_owned(), |own| own.called)
             ));
         }
         if choices.stopped && default == MAILER {
@@ -72,29 +80,29 @@ impl Command for Status {
 ///
 /// For when no email goes out and nobody can sign in to mend it: no connection is chosen any
 /// more, and `Do not send any email` is off. The connections stay as they are, to be chosen
-/// again under Email, Settings.
+/// again under Email, Settings. Everybody who manages users is told by email.
 #[derive(clap::Parser)]
 #[command(name = "mailer:own")]
-pub(crate) struct Own;
+pub(crate) struct Own<U: AdminUser> {
+    #[arg(skip)]
+    user: PhantomData<fn() -> U>,
+}
 
-impl Command for Own {
+/// How long the command waits for the managers to be told, in seconds. What is left then is brought by the
+/// site itself, with its next mail.
+const TELLS: u64 = 20;
+
+impl<U: AdminUser> Command for Own<U> {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
-        let set_up = store::state(None).await?.was_set_up();
-        let changed = store::settings_row()
-            .update(values! {
-                main_id: None::<i64>,
-                backup_id: None::<i64>,
-                stopped: false,
-                // It stays a site that sent mail: nobody comes in without a code because none goes out.
-                set_up: set_up,
-                changed_at: now(),
-            })
-            .await?;
-        if changed == 0 {
-            console.error("The mail settings have no row in the database. Run the application's migrations.");
-            return Ok(1);
-        }
+        let set_up = transaction_within(HOLDS, async |_| put_back::<U>().await).await?;
         tracing::info!("Email: the application's own mailer was put back from the console");
+        match tokio::time::timeout(Duration::from_secs(TELLS), notice::tell_all()).await {
+            Ok(Ok(_)) | Err(_) => {}
+            Ok(Err(error)) => tracing::error!(
+                error = format!("{error:#}"),
+                "Email: whether somebody who manages users is to be told of a change can't be read"
+            ),
+        }
         let Some(own) = config::without_connections() else {
             console.warn(
                 "No connection is chosen any more, and the application names no mailer of its own: MAIL_MAILER is \
@@ -123,6 +131,32 @@ impl Command for Own {
 
         Ok(0)
     }
+}
+
+/// Takes the connections and the stop out of the settings, and writes down that the managers have to hear of
+/// it. Says whether the site ever had a connection.
+async fn put_back<U: AdminUser>() -> laravel::Result<bool> {
+    let before = store::shown().await?;
+    if before.is_lost {
+        store::put_back().await?;
+    }
+    let set_up = before.was_set_up();
+    store::settings_row()
+        .update(values! {
+            main_id: None::<i64>,
+            backup_id: None::<i64>,
+            stopped: false,
+            // It stays a site that sent mail: nobody comes in without a code because none goes out.
+            set_up: set_up,
+            changed_at: now(),
+        })
+        .await?;
+    let choices = &before.choices;
+    if before.is_lost || choices.main.is_some() || choices.backup.is_some() || choices.stopped {
+        notice::owe::<U>(None, before, vec!["the site's own mailer sends its email again"]).await?;
+    }
+
+    Ok(set_up)
 }
 
 /// Delete the old entries of the email log.

@@ -26,6 +26,11 @@ pub struct MailerConfig {
     /// those the system trusts: for a server of one's own with a certificate of one's own.
     #[env("MAILER_CA_FILE", default = String::new())]
     pub ca_file: String,
+    /// The names of other mailers of the application, with commas between them, whose mail goes through the
+    /// connections as well: one that was `MAIL_MAILER` until lately, say. A mail that waits in the queue names
+    /// the mailer it was queued with, and would go past the connections and past "Do not send any email".
+    #[env("MAILER_INSTEAD_OF", default = String::new())]
+    pub instead_of: String,
     /// The time zone the email screens show times in, by its name in the time zone database, such
     /// as `Europe/Rome`.
     #[env("MAILER_TIMEZONE", default = "UTC")]
@@ -68,30 +73,56 @@ pub fn take_over(config: &mut Config) {
         .get(&config.mail.default)
         .is_none_or(|mailer| !is_the_connections(mailer));
     if is_theirs && config.section::<MailerConfig>().take_over {
+        give_back(config);
         let own = std::mem::replace(&mut config.mail.default, MAILER.to_owned());
         config.set(Own(Some(own)));
-    } else if config.get::<Own>().is_none() {
+    } else if config.section::<MailerConfig>().take_over {
+        // The application named its mailer once more, and the connections stand under that name by now.
+        MAILER.clone_into(&mut config.mail.default);
+    }
+    if config.get::<Own>().is_none() {
         config.set(Own::default());
     }
 
-    // A job in the queue names the mailer it was queued with, and one that was queued before names the
-    // application's own.
-    let Some(own) = config.get::<Own>().and_then(|own| own.0.clone()) else {
-        return;
-    };
     if config.mail.default != MAILER {
         return;
     }
-    if let Some(mailer) = config
-        .mail
-        .mailers
-        .get(&own)
-        .filter(|mailer| !is_the_connections(mailer))
-        .cloned()
+    // A job in the queue names the mailer it was queued with, and one that was queued before names the
+    // application's own.
+    if let Some(own) = config.get::<Own>().and_then(|own| own.0.clone())
+        && let Some(mailer) = config.mail.mailers.get(&own).cloned()
+        && !is_the_connections(&mailer)
     {
         config.mail.add_mailer(BEHIND, mailer);
         config.mail.add_mailer(own, Definition::custom(MAILER));
     }
+    for name in others(&config.section::<MailerConfig>().instead_of) {
+        config.mail.add_mailer(name, Definition::custom(MAILER));
+    }
+}
+
+/// Gives the mailer that stood behind the connections its name back, before another one takes its place: a
+/// mail that names it is meant for it, and `log` may be what it is.
+fn give_back(config: &mut Config) {
+    let Some(name) = config.get::<Own>().and_then(|own| own.0.clone()) else {
+        return;
+    };
+    // The application may have set up another under that name meanwhile.
+    if !config.mail.mailers.get(&name).is_some_and(is_the_connections) {
+        return;
+    }
+    if let Some(mailer) = config.mail.mailers.remove(BEHIND) {
+        config.mail.add_mailer(name, mailer);
+    }
+}
+
+/// The names in a list with commas.
+fn others(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 /// Whether `mailer` is the connections, under whatever name.
@@ -163,6 +194,26 @@ pub(crate) fn most_kept() -> i64 {
 /// What is wrong with the settings, in words for whoever wrote them.
 pub(crate) fn problem(config: &Config) -> Option<String> {
     let settings = config.section::<MailerConfig>();
+    let own = config.get::<Own>().and_then(|own| own.0.as_deref());
+    // The framework looks for the default one alone, and that is the connections now.
+    if let Some(own) = own.filter(|own| !config.mail.mailers.contains_key(*own)) {
+        return Some(format!(
+            "MAIL_MAILER names the mailer `{own}`, and the application has none of that name"
+        ));
+    }
+    let instead = others(&settings.instead_of);
+    if let Some(name) = instead
+        .iter()
+        .find(|name| Some(name.as_str()) == own || **name == config.mail.default)
+    {
+        return Some(format!(
+            "MAILER_INSTEAD_OF names `{name}`, which is the mailer the application sends with: the connections stand \
+             in front of that one already"
+        ));
+    }
+    if !instead.is_empty() && config.mail.default != MAILER {
+        return Some("MAILER_INSTEAD_OF is set, and the connections aren't this application's mailer".to_owned());
+    }
     if let Err(problem) = Inside::read(&settings.hosts_inside) {
         return Some(problem);
     }

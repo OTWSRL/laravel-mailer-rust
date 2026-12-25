@@ -85,7 +85,9 @@ as on a fresh site, may the package that asks for codes let people in without on
 | with another mailer by its name, `mail::mailer("ses")` | **no** | **no** | **goes all the same** | **no** |
 
 **The last line is the application's own choice, and this package doesn't see those mails.** Look for `mail::mailer(` in
-the application before you rely on "Do not send any email" or on the log.
+the application before you rely on "Do not send any email" or on the log. A mail in the queue names the mailer that was the
+default when it was queued. When `MAIL_MAILER` had another value until lately, name that one in `MAILER_INSTEAD_OF`: its
+mails then go through the connections, and are held, like all others.
 
 **Picking by hand.** With `MAILER_TAKE_OVER=false` the application sends as `MAIL_MAILER` says, and the mailer
 `connections` is there beside the others: for one mail, `mail::mailer("connections")`, or for all, `MAIL_MAILER=connections`.
@@ -94,8 +96,10 @@ of a `failover`: the next member has its turn when the connection and its backup
 
 **While no connection is chosen** a mail goes through the mailer that `MAIL_MAILER` names, whatever it is, also one of the
 application's own in the place of the framework's `log` or `resend`. The framework doesn't let one mailer hand a mail to
-another, so it gets a copy, which has another id and carries no transport options but the private mark, `Template` and
-`Topic`. Resend knows by its id a mail that it had before, so there a queued mail that it took without an answer may come
+another, so it gets a copy, which has another id. What a package told the mailer about the mail (a transport option) is
+carried over when its type is known: the private mark, `Template` and `Topic` are, and yours is once the application names
+it, `app.mailer().carries::<Sandbox>()`. A mail with one that isn't known fails and says so: it may be what keeps the mail
+from the person it is addressed to. Resend knows by its id a mail that it had before, so there a queued mail that it took without an answer may come
 twice.
 
 ## When a connection fails
@@ -290,12 +294,14 @@ cargo run -- mailer:status
   ```
 
   No connection is chosen any more, "Do not send any email" is off, and mail goes through the application's own mailer
-  again. The connections stay, to be chosen again. The command says when that mailer reaches nobody either, as `log` does:
+  again. The connections stay, to be chosen again. Whoever manages users is told by email. The command says when that mailer reaches nobody either, as `log` does:
   then sign in with a backup code, or set `MAIL_MAILER` to one that sends and start the application again. A role that must
   use a code still must: only a site where no connection was ever chosen counts as one that sends no mail. With
   [two-step sign-in](https://crates.io/crates/otwdesign-laravel-otp), `OTP_DISABLED=true` in the environment and a restart
   let everybody in on their password, until it is taken out again. Its `otp:reset` isn't enough for somebody whose role must
   use a code: they are asked for one by email.
+- **"The mail settings have no row in the database":** part of a backup was put back, say. No email goes out, and nobody
+  comes in without a code for it. Save Email, Settings, or run `mailer:own`: both write the row anew.
 - **Nothing is wrong and nothing arrives:** look at the log's entry. "Sent" with a number of the service's means that the
   service has it: look for that number in your account there.
 
@@ -304,12 +310,14 @@ cargo run -- mailer:status
 | | |
 | --- | --- |
 | `MAILER_TAKE_OVER` | `true` at first. With `false` the application's mail goes as `MAIL_MAILER` says, and [the connections are picked by hand](#what-goes-through-a-connection) |
+| `MAILER_INSTEAD_OF` | Other mailers of the application whose mail goes through the connections too, by their names with commas between them: one that was `MAIL_MAILER` until lately, whose mails may still wait in the queue |
 | `MAILER_HOSTS_INSIDE` | Your own mail servers that aren't on the public internet, each with its port, with commas between them: `mail.corp:587,127.0.0.1:1025`. Only these are reached inside the network, and only to these may a password go unencrypted |
 | `MAILER_CA_FILE` | A file of certificates (PEM) that a mail server's certificate may be signed with, beside those the system trusts |
 | `MAILER_CONTENTS_MB` | 500 at first: how much of what emails said is kept, all of it together, where the settings ask for keeping it |
 | `MAILER_TIMEZONE` | The time zone the email screens show times in, `UTC` at first, such as `Europe/Rome` |
 
-One that can't be read stops the application when it starts, and says which. No password belongs here: they are typed in the
+One that can't be read stops the application when it starts, and says which, and so does a `MAIL_MAILER` that names no
+mailer. No password belongs here: they are typed in the
 admin.
 
 The package keeps nothing on the disk and nothing in memory between two mails, so the application may run in as many

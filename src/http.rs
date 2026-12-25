@@ -312,6 +312,7 @@ mod tests {
                 config.set(config::MailerConfig {
                     take_over: true,
                     hosts_inside: String::new(),
+                    instead_of: String::new(),
                     ca_file: String::new(),
                     timezone: "UTC".to_owned(),
                     contents_mb: 500,

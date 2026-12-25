@@ -260,7 +260,7 @@ async fn a_word_waits_for_no_place() -> laravel::Result<()> {
                 })
             })
             .collect();
-        until(async || world.state().asked == 1).await;
+        until(async || world.state().asked == 2).await;
         world.loft("Coop", Mood::Well);
         browser
             .save(
@@ -449,9 +449,9 @@ async fn on_a_site_that_sent_no_mail_the_word_goes_todays_way() -> laravel::Resu
     .await
 }
 
-/// A save that found no row to write to says so, and nobody is told of a change that wasn't made.
+/// A save that finds no row writes it anew, and the managers hear of it.
 #[laravel::test]
-async fn settings_that_have_no_row_are_not_saved() -> laravel::Result<()> {
+async fn settings_that_have_no_row_are_written_anew_and_said() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
@@ -469,10 +469,46 @@ async fn settings_that_have_no_row_are_not_saved() -> laravel::Result<()> {
                 &[("main", &coop.to_string()), ("days", "30")],
             )
             .await;
-        assert!(said(browser.last()).contains("no row"), "{}", said(browser.last()));
-        assert_eq!((rows("mailer_changes").await?, world.arrived().len()), (0, 0));
+        assert_eq!(said(browser.last()), "");
+        let chosen: Option<i64> = db::table("mailer_settings").value("main_id").await?;
+        assert_eq!(chosen, Some(coop));
+        until(async || !world.state().arrived.is_empty()).await;
+        let word = world.arrived().remove(0);
+        assert_eq!((word.by.as_str(), word.to[0].as_str()), ("own", "ada@example.test"));
+        assert!(word.text.contains("gone from the database"), "{}", word.text);
 
         Ok(())
     })
     .await
+}
+
+/// Whoever may run a command on the server puts the site's mail on another way too.
+#[laravel::test]
+async fn the_command_that_puts_the_own_mailer_back_is_told_as_well() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        account("Ada", "administrator").await?;
+        choose(Some(loft("Coop").await?), None).await
+    })
+    .await?;
+    let own = app.command("mailer:own").await;
+    own.assert_successful();
+    let word = world.arrived().remove(0);
+    assert_eq!((word.by.as_str(), word.to[0].as_str()), ("Coop", "ada@example.test"));
+    for part in [
+        "- the site's own mailer sends its email again",
+        "- somebody on the server, with the command mailer:own",
+        "You get this because you manage the users of the site.",
+    ] {
+        assert!(word.text.contains(part), "{part}: {}", word.text);
+    }
+    app.scope(async || until(async || owed().await.unwrap() == 0).await)
+        .await;
+
+    // Nothing changes the second time.
+    app.command("mailer:own").await.assert_successful();
+    assert!(world.arrived().is_empty());
+
+    Ok(())
 }

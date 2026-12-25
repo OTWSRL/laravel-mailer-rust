@@ -681,6 +681,10 @@ async fn a_deleted_user_takes_every_entry_that_names_them_with_them() -> laravel
 #[laravel::test]
 async fn the_commands_say_how_mail_stands_and_put_the_own_mailer_back() -> laravel::Result<()> {
     let world = World::default();
+    let picked = with(&world).with_env("MAILER_TAKE_OVER", "false").create();
+    let said = picked.command("mailer:status").await;
+    said.assert_output_contains("The application's own mailer sends: own");
+    drop(picked);
     let app = with(&world).create();
     let said = app.command("mailer:status").await;
     said.assert_successful();

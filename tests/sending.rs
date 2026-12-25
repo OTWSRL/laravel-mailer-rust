@@ -12,6 +12,7 @@ use laravel::mail;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::Private;
+use otwdesign_mailer::RegistersMailer;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
@@ -216,6 +217,182 @@ async fn what_was_queued_before_goes_the_way_mail_goes_now() -> laravel::Result<
     assert_eq!(world.brought_by(), ["own"]);
 
     Ok(())
+}
+
+/// What a package tells its own mailer about a mail: that it isn't for the person it is addressed to, say.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Sandbox {
+    only: bool,
+}
+
+impl mail::TransportOption for Sandbox {
+    const NAME: &'static str = "sandbox";
+}
+
+/// The application's own mailer gets a copy of each mail, and the framework tells nobody which options a mail
+/// carries.
+#[laravel::test]
+async fn what_a_package_told_its_mailer_is_carried_over_or_the_mail_stays() -> laravel::Result<()> {
+    #[derive(Clone, Default)]
+    struct Careful(std::sync::Arc<std::sync::Mutex<Vec<(bool, bool, Option<String>)>>>);
+
+    impl mail::Transport for Careful {
+        async fn send(&self, email: &mail::Email) -> laravel::Result<mail::SentMessage> {
+            let sandbox = email.option::<Sandbox>()?.is_some_and(|sandbox| sandbox.only);
+            let template = email
+                .option::<mail::resend::Template>()?
+                .map(|one| serde_json::to_string(&one).unwrap());
+            self.0.lock().unwrap().push((sandbox, Private::marks(email), template));
+
+            Ok(mail::SentMessage::default())
+        }
+    }
+
+    for is_named in [false, true] {
+        let careful = Careful::default();
+        let (world, given) = (World::default(), careful.clone());
+        let app = with(&world)
+            .with_services(move |app| {
+                let careful = careful.clone();
+                app.mail().extend("own", move |_, _| {
+                    let careful = careful.clone();
+                    async move { Ok(careful) }
+                });
+                if is_named {
+                    app.mailer().carries::<Sandbox>();
+                }
+            })
+            .create();
+        app.scope(async || {
+            let send = async |message| mail::to("ada@example.test").send(message).await;
+            let sandbox = Sandbox { only: true };
+            let said = send(note("Not for Ada").with(sandbox).with(Private)).await;
+            if is_named {
+                said?;
+                assert_eq!(*given.0.lock().unwrap(), [(true, true, None)]);
+            } else {
+                let said = said.unwrap_err().to_string();
+                assert!(said.contains("app.mailer().carries::<TheOption>()"), "{said}");
+                assert!(given.0.lock().unwrap().is_empty());
+            }
+            given.0.lock().unwrap().clear();
+            let template = mail::resend::Template::new("order").variable("name", "Ada");
+            send(note("For Ada").with(template)).await?;
+            send(note("For Ada too")).await?;
+            let given = given.0.lock().unwrap().clone();
+            assert!(given[0].2.as_ref().unwrap().contains("order") && !given[0].0 && !given[0].1);
+            assert_eq!(given[1], (false, false, None));
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// The connections stand in front of the mailer the application sends with, and of no other: a mail that names
+/// `log` is for the log.
+#[laravel::test]
+async fn a_mailer_the_application_sends_with_no_more_has_its_name_back() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world)
+        .with_env("MAIL_MAILER", "log")
+        .with_config(|config, _| {
+            config.mail.default = "own".into();
+            otwdesign_mailer::take_over(config);
+        })
+        .create();
+    app.scope(async || {
+        mail::mailer("log")
+            .to("ada@example.test")
+            .send(note("For the log"))
+            .await?;
+        assert_eq!(world.asked(), 0);
+        mail::mailer("own").to("ada@example.test").send(note("One")).await?;
+        send("Two").await?;
+        assert_eq!(world.brought_by(), ["own", "own"]);
+        choose(Some(loft("Coop").await?), None).await?;
+        mail::mailer("log")
+            .to("ada@example.test")
+            .send(note("For the log"))
+            .await?;
+        mail::mailer("own").to("ada@example.test").send(note("One")).await?;
+        assert_eq!(world.brought_by(), ["Coop"]);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Named once more: the connections stand under that name by now.
+    keep_the_log();
+    let app = with(&world)
+        .with_config(|config, _| {
+            otwdesign_mailer::take_over(config);
+            config.mail.default = "own".into();
+            otwdesign_mailer::take_over(config);
+        })
+        .create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        send("Three").await?;
+        assert_eq!(world.brought_by(), ["Coop"]);
+        choose(None, None).await?;
+        send("Four").await?;
+        assert_eq!(world.brought_by(), ["own"]);
+        assert_eq!(laravel::config().mail.default, "connections");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A job names the mailer it was queued with. One that was the default until lately can be named too.
+#[laravel::test]
+async fn what_waits_for_a_mailer_of_before_is_held_with_the_rest() -> laravel::Result<()> {
+    let world = World::default();
+    let old = |builder: laravel::foundation::ApplicationBuilder| {
+        builder
+            .with_env("QUEUE_CONNECTION", "database")
+            .with_env("MAILER_INSTEAD_OF", "old, older")
+            .with_config(|config, _| {
+                let own = laravel::config::mail::MailerConfig::custom("own");
+                config.mail.add_mailer("old", own);
+                otwdesign_mailer::take_over(config);
+            })
+    };
+    let app = old(with(&world)).create();
+    app.scope(async || {
+        settings(values! { stopped: true }).await?;
+        for mailer in ["old", "older"] {
+            mail::mailer(mailer).to("ada@example.test").queue(note(mailer)).await?;
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.command("queue:work --stop-when-empty").await;
+    app.scope(async || {
+        assert_eq!((world.asked(), rows("jobs").await?), (0, 0));
+        let held: Vec<String> = entries().await?.into_iter().map(|entry| entry.status).collect();
+        assert_eq!(held, ["stopped", "stopped"]);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// The framework finds a mailer that isn't there when the application starts, and so it stays.
+#[laravel::test]
+async fn a_mailer_that_is_not_there_is_found_when_the_application_starts() {
+    for (name, value, named) in [
+        ("MAIL_MAILER", "arry", "MAIL_MAILER names the mailer `arry`"),
+        ("MAILER_INSTEAD_OF", "ses, own", "MAILER_INSTEAD_OF names `own`"),
+    ] {
+        let app = with(&World::default()).with_env(name, value).create();
+        let said = app.boot().await.expect_err("it doesn't start").to_string();
+        assert!(said.contains(named), "{said}");
+    }
 }
 
 // ── On a database that others use at the same time ──────────────────────────────────────────────

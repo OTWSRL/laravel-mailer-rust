@@ -6,11 +6,10 @@
 //! framework's, and nothing here can tell. A mail the framework has handed to one mailer can't be
 //! handed on to another, so it is given one made anew from this one, which has another id.
 
-use laravel::mail::resend::{Template, Topic};
 use laravel::mail::{self, Email, Message, SentMessage};
-use otwdesign_admin::mail::Private;
 
-use crate::config;
+use crate::config::{self, Behind};
+use crate::service::Mailer;
 
 tokio::task_local! {
     /// There while a mail is with the application's own mailer.
@@ -33,11 +32,11 @@ pub(crate) async fn send(email: &Email) -> laravel::Result<SentMessage> {
         )));
     }
 
-    HANDED_ON.scope((), anew(&own.name, email)).await
+    HANDED_ON.scope((), anew(own, email)).await
 }
 
 /// The same mail once more, for a mailer that takes only what the framework hands it.
-async fn anew(name: &str, email: &Email) -> laravel::Result<SentMessage> {
+async fn anew(own: Behind, email: &Email) -> laravel::Result<SentMessage> {
     let mut message = Message::new()
         .from(email.from().clone())
         .reply_to(email.reply_to().to_vec())
@@ -60,18 +59,17 @@ async fn anew(name: &str, email: &Email) -> laravel::Result<SentMessage> {
     for (tag, value) in email.tags() {
         message = message.tag(tag, value);
     }
-    // The options that are known here. Another package's can't be read without its type.
-    if Private::marks(email) {
-        message = message.with(Private);
-    }
-    if let Some(template) = email.option::<Template>()? {
-        message = message.with(template);
-    }
-    if let Some(topic) = email.option::<Topic>()? {
-        message = message.with(topic);
-    }
+    let mailer = laravel::resolve::<Mailer>().await?;
+    let Some(message) = mailer.options().put_on(message, email)? else {
+        return Err(laravel::Error::msg(format!(
+            "the mail carries what a package told its mailer about it (a transport option), and none that this one can \
+             hand on to the application's own mailer `{}`, so it wasn't sent. Name the option with \
+             `app.mailer().carries::<TheOption>()`",
+            own.called
+        )));
+    };
 
-    mail::mailer(name)
+    mail::mailer(own.name)
         .to(email.to().to_vec())
         .cc(email.cc().to_vec())
         .bcc(email.bcc().to_vec())

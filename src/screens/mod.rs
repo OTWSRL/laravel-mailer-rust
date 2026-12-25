@@ -110,6 +110,12 @@ async fn standing(state: &State) -> laravel::Result<Standing> {
              Whoever runs the site can change that."
         )));
     }
+    if state.is_lost {
+        return Ok(Standing::warning(
+            "The email settings are gone from the database, so no email leaves this site. Look through them under Email, \
+             Settings and save them: that writes them anew.",
+        ));
+    }
     let choices = &state.choices;
     if choices.stopped {
         return Ok(Standing::warning(

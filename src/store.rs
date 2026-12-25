@@ -176,9 +176,28 @@ pub(crate) struct State {
     /// The newest change that somebody hasn't heard of yet: see [`notice`](crate::notice).
     #[serde(skip)]
     pub(crate) owed: Option<i64>,
+    /// Whether the settings had no row, so that nobody can say what they were.
+    #[serde(skip)]
+    pub(crate) is_lost: bool,
 }
 
+/// What is said while the settings have no row. The migration makes that row, so a table without it is no new
+/// site: part of a backup was put back, say, and "Do not send any email" may have been on.
+pub(crate) const LOST: &str = "the mail settings have no row in the database, so nobody can tell how this site's \
+                               email goes, and none does. Save Email, Settings in the admin, or run the command \
+                               mailer:own";
+
 impl State {
+    /// What a screen shows where the settings have no row: those of a new site. It counts as one that sent mail:
+    /// nobody comes in without a code because a row is gone.
+    fn lost() -> Self {
+        Self {
+            is_set_up: true,
+            is_lost: true,
+            ..Self::default()
+        }
+    }
+
     /// Whether a connection was ever chosen, or is.
     pub(crate) const fn was_set_up(&self) -> bool {
         self.is_set_up || self.choices.main.is_some()
@@ -235,15 +254,33 @@ const THEIRS: [&str; 5] = ["id", "name", "service", "settings", "secrets"];
 ///
 /// Inside a transaction of the caller's it stands in a savepoint, since on PostgreSQL a statement
 /// that fails would take the caller's transaction with it.
+///
+/// Settings without a row fail: see [`LOST`].
 pub(crate) async fn state(also: Option<i64>) -> laravel::Result<State> {
-    if db::in_transaction()? {
-        return db::transaction(async move |_| read(also).await).await;
-    }
+    let state = if db::in_transaction()? {
+        db::transaction(async move |_| read(also).await).await?
+    } else {
+        read(also).await?
+    };
 
-    read(also).await
+    state.ok_or_else(|| laravel::Error::msg(LOST))
 }
 
-async fn read(also: Option<i64>) -> laravel::Result<State> {
+/// The same for a screen where somebody can write the settings anew: it opens without the row too.
+pub(crate) async fn shown() -> laravel::Result<State> {
+    Ok(read(None).await?.unwrap_or_else(State::lost))
+}
+
+/// Puts the settings' row back where there is none.
+pub(crate) async fn put_back() -> laravel::Result<()> {
+    db::table(SETTINGS)
+        .insert_or_ignore(vec![values! { id: ROW, set_up: true }])
+        .await?;
+
+    Ok(())
+}
+
+async fn read(also: Option<i64>) -> laravel::Result<Option<State>> {
     let ours = |column: &str| col(format!("{SETTINGS}.{column}"));
     let theirs = |column: &str| col(format!("{CONNECTIONS}.{column}"));
     let named = db::any([
@@ -261,10 +298,10 @@ async fn read(also: Option<i64>) -> laravel::Result<State> {
         .get()
         .await?;
     let Some(first) = rows.first() else {
-        return Ok(State::default());
+        return Ok(None);
     };
 
-    Ok(State {
+    Ok(Some(State {
         choices: Choices {
             main: first.main_id,
             backup: first.backup_id,
@@ -279,6 +316,7 @@ async fn read(also: Option<i64>) -> laravel::Result<State> {
         },
         is_set_up: first.set_up,
         owed: first.owed,
+        is_lost: false,
         connections: rows
             .into_iter()
             .filter_map(|row| {
@@ -291,7 +329,7 @@ async fn read(also: Option<i64>) -> laravel::Result<State> {
                 })
             })
             .collect(),
-    })
+    }))
 }
 
 fn rows() -> Builder {

@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use crate::gate::Gates;
 use crate::letter::Letter;
 use crate::notice::Notices;
+use crate::options::Options;
 use crate::readers::Readers;
 use crate::secret;
 use crate::sweep::Turns;
@@ -598,6 +599,7 @@ pub struct Mailer {
     lanes: Lanes,
     readers: Readers,
     notices: Notices,
+    options: Options,
     /// Writes down who manages users: the provider alone knows the application's user type.
     looks: Option<fn() -> Pending<'static, laravel::Result<()>>>,
 }
@@ -637,6 +639,25 @@ impl Mailer {
     pub fn service(&mut self, service: impl Service) -> &mut Self {
         self.services.push(Arc::new(Offered::of(service)));
         self
+    }
+
+    /// Carries the transport option `T` over to the application's own mailer, which gets a copy of each mail
+    /// while no connection is chosen.
+    ///
+    /// The framework gives an option of a mail only to whoever knows its type. A mail with one that nobody
+    /// named here isn't sent through that mailer: the option may be what keeps it from the person it is
+    /// addressed to. The private mark, `resend::Template` and `resend::Topic` are known.
+    ///
+    /// ```ignore
+    /// app.mailer().carries::<Sandbox>();
+    /// ```
+    pub fn carries<T: laravel::mail::TransportOption>(&mut self) -> &mut Self {
+        self.options.add::<T>();
+        self
+    }
+
+    pub(crate) const fn options(&self) -> &Options {
+        &self.options
     }
 
     /// Whose turn it is to clean the log up.

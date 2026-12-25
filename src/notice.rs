@@ -45,6 +45,9 @@ const MANAGERS: &str = "mailer_managers";
 /// The changes that somebody hasn't heard of yet.
 const CHANGES: &str = "mailer_changes";
 
+/// What stands in the place of an address when a change was made by a command. It has no `@`.
+const ON_THE_SERVER: &str = "somebody on the server, with the command mailer:own";
+
 /// How long somebody who manages users no more is still told, in days.
 const KNOWN_FOR: i64 = 30;
 
@@ -143,11 +146,27 @@ enum Way {
 /// Writes down that the managers have to hear of a change, inside the transaction that makes it, and tells
 /// them once it is kept. `before` is how mail stood before, and `about` each thing that was changed, in words
 /// of ours.
-pub(crate) async fn after<U: AdminUser>(by: &Person, mut before: State, about: Vec<&str>) -> laravel::Result<()> {
+pub(crate) async fn after<U: AdminUser>(by: &Person, before: State, about: Vec<&str>) -> laravel::Result<()> {
+    owe::<U>(Some(by), before, about).await?;
+    let mailer = laravel::resolve::<Mailer>().await?;
+
+    db::after_commit(async move || {
+        begin(&mailer);
+        Ok(())
+    })
+    .await
+}
+
+/// The first half of [`after`]: writes it down, and leaves the telling to whoever calls. `by` is `None` when the
+/// change is made on the server, by a command.
+pub(crate) async fn owe<U: AdminUser>(by: Option<&Person>, mut before: State, about: Vec<&str>) -> laravel::Result<()> {
     // "Do not send any email" holds back everything but this: it would be the first thing to switch on.
     before.choices.stopped = false;
     let mut people = addresses::<U>().await?;
-    people.insert(mark(by.email()), by.email().to_owned());
+    if let Some(by) = by {
+        people.insert(mark(by.email()), by.email().to_owned());
+    }
+    let by = by.map_or_else(|| ON_THE_SERVER.to_owned(), |by| in_a_line(by.email()));
     let is_kept = db::table(CHANGES).use_write_connection().count().await? < WAYS;
     let mut way = if is_kept {
         Some(serde_json::to_string(&before)?)
@@ -159,7 +178,7 @@ pub(crate) async fn after<U: AdminUser>(by: &Person, mut before: State, about: V
         id = db::table(CHANGES)
             .insert_get_id(
                 values! {
-                    by_address: in_a_line(by.email()),
+                    by_address: by.as_str(),
                     about: about,
                     // Of several that were made together the first has it.
                     before: way.take(),
@@ -176,14 +195,7 @@ pub(crate) async fn after<U: AdminUser>(by: &Person, mut before: State, about: V
     // First this row, then the managers': whoever else writes several of those does it in this order.
     store::settings_row().update(values! { owed: id }).await?;
     // Everybody who is known is told of it, those of now and those from before.
-    remember(people, first - 1).await?;
-    let mailer = laravel::resolve::<Mailer>().await?;
-
-    db::after_commit(async move || {
-        begin(&mailer);
-        Ok(())
-    })
-    .await
+    remember(people, first - 1).await
 }
 
 /// Those who manage users now, by the hash of their address.

@@ -4,12 +4,11 @@
 //! when somebody switched that on, in a table of its own, and never for a mail that is private or
 //! that carries what lets its reader in.
 
-use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::Duration;
 
 use laravel::db::{self, Builder, col, values};
-use laravel::mail::{Address, Email, Message, SentMessage, TransportOption};
+use laravel::mail::{Address, Email, Message, SentMessage};
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::Private;
 use otwdesign_admin::transaction_within;
@@ -21,7 +20,7 @@ use crate::names::MAILER;
 use crate::service::{Mailer, cleaned, in_a_line};
 use crate::sight::Sight;
 use crate::store::{self, Choices, now};
-use crate::{sweep, token};
+use crate::{options, sweep, token};
 
 pub(crate) const LOG: &str = "mailer_log";
 pub(crate) const CONTENTS: &str = "mailer_contents";
@@ -542,25 +541,9 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
     if kept.parts().chain(senders()).any(|part| token::is_in(part, own)) {
         return (Content::Link, None);
     }
-    kept.envelope.is_instructed = is_instructed(email);
+    kept.envelope.is_instructed = options::is_instructed(email);
 
     (Content::Kept, Some(kept))
-}
-
-/// Whether the mail carries options of other packages than this. The framework gives an option only to
-/// whoever knows its type. All of them stand in what it writes of a mail for a developer, at the end; should
-/// it write that in another way one day, each mail counts as one that has some.
-fn is_instructed(email: &Email) -> bool {
-    let ours: BTreeMap<&str, serde_json::Value> = email
-        .option::<Repeats>()
-        .ok()
-        .flatten()
-        .and_then(|repeats| serde_json::to_value(repeats).ok())
-        .map(|repeats| (Repeats::NAME, repeats))
-        .into_iter()
-        .collect();
-
-    !format!("{email:?}").ends_with(&format!("options: {ours:?} }}"))
 }
 
 /// An address as the log keeps it: in small letters and no longer than its column.

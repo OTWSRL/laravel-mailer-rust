@@ -29,6 +29,7 @@ mod letter;
 mod log;
 mod names;
 mod notice;
+mod options;
 mod own;
 mod presses;
 mod readers;
@@ -94,7 +95,7 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
         screens::add_to::<U>(admin);
         app.commands()
             .add::<console::Status>()
-            .add::<console::Own>()
+            .add::<console::Own<U>>()
             .add::<console::Clean>()
             .add::<console::Forget>();
         // At an hour of its own, for a site whose other work begins on the hour.
