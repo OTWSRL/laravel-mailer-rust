@@ -5,7 +5,7 @@ use laravel::config::{Config, Section};
 
 use crate::host::Inside;
 use crate::names::MAILER;
-use crate::when;
+use crate::{services, when};
 
 /// This package's settings that aren't on its screens. An application overrides them with
 /// environment variables or with `config.section_mut::<MailerConfig>()` in `with_config`.
@@ -181,6 +181,9 @@ pub(crate) fn problem(config: &Config) -> Option<String> {
             // would say why.
             Ok(written) if !String::from_utf8_lossy(&written).contains("-----BEGIN CERTIFICATE-----") => {
                 return named("holds no certificate in PEM".to_owned());
+            }
+            Ok(written) if !services::reads_certificates(&written) => {
+                return named("holds a certificate that can't be read".to_owned());
             }
             Ok(_) => {}
         }

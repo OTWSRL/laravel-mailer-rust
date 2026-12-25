@@ -30,6 +30,18 @@ pub(crate) fn add_to(mailer: &mut Mailer) {
         .service(brevo::Brevo);
 }
 
+/// Whether every certificate in `written` (PEM) is one that a connection can be set up with.
+#[cfg(feature = "smtp")]
+pub(crate) fn reads_certificates(written: &[u8]) -> bool {
+    smtp::reads_certificates(written)
+}
+
+/// The same without SMTP: nothing uses them.
+#[cfg(not(feature = "smtp"))]
+pub(crate) const fn reads_certificates(_: &[u8]) -> bool {
+    true
+}
+
 /// The field of a service's key, with where a person finds one.
 fn key_field(key: &str, label: &str, help: &str) -> Field {
     Field::password(key, label).required().max(500).help(help)

@@ -1,5 +1,6 @@
 //! The mailer `connections`: what happens to a mail the application sends.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
@@ -14,7 +15,8 @@ use crate::letter::Letter;
 use crate::log::{self, Outcome, Status};
 use crate::notice;
 use crate::own;
-use crate::service::{End, Failure, Mailer, Offered, Settings};
+use crate::secret;
+use crate::service::{End, Failure, Mailer, Offered, Settings, not_repeating, without_subject};
 use crate::store::{self, Choices, Connection, State};
 use crate::work;
 
@@ -39,6 +41,9 @@ const FOR_A_SECOND: usize = 1_500_000;
 /// The most it has for a mail with large files, and for the answer to an ordinary one that is out of the
 /// house: a queue's worker gives a mail a minute.
 const LONGEST_TRY: Duration = Duration::from_secs(25);
+
+/// How many addresses a mail didn't go to are named with one reason.
+const MOST_LISTED: usize = 100;
 
 /// The driver, which holds nothing: what is set up is read with every mail, so a change counts
 /// at once in every copy of the application and in every worker.
@@ -258,10 +263,19 @@ async fn through(
     for one in named {
         letter.is_back();
         match attempt(mailer, one, &letter, turn).await {
-            Ok(sent) => {
+            Ok(Taken { sent, left_out }) => {
+                if !left_out.is_empty() {
+                    tracing::warn!(
+                        mail = email.id(),
+                        connection = one.name(),
+                        left_out = left_out.len(),
+                        "Email: a mail went to some of its recipients and not to others. The email log names them, when \
+                         one is kept"
+                    );
+                }
                 let problem = [
                     (!tried.is_empty()).then(|| told(&tried)),
-                    letter.whom_left_out().map(|whom| format!("{}: {whom}", one.name())),
+                    (!left_out.is_empty()).then(|| format!("{}: {}", one.name(), listed(&left_out))),
                 ];
                 let problem = problem.into_iter().flatten().collect::<Vec<_>>().join(" ");
                 let outcome = Outcome {
@@ -305,9 +319,39 @@ struct Turn {
     rank: Rank,
 }
 
+/// A mail that a connection took.
+struct Taken {
+    sent: SentMessage,
+    /// Whom it didn't take it for, and why each.
+    left_out: Vec<(String, String)>,
+}
+
+/// Whom a mail didn't go to, in words for people: those with one reason together.
+fn listed(left_out: &[(String, String)]) -> String {
+    let mut by_reason: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (address, why) in left_out {
+        by_reason.entry(why).or_default().push(address);
+    }
+    let lines: Vec<String> = by_reason
+        .into_iter()
+        .map(|(why, addresses)| {
+            let more = match addresses.len().saturating_sub(MOST_LISTED) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            let addresses = addresses[..addresses.len().min(MOST_LISTED)].join(", ");
+
+            format!("Not to {addresses}{more}: {why}")
+        })
+        .collect();
+
+    lines.join(" ")
+}
+
 /// One connection's turn. Its service is another's code: it may fail, take for ever or panic, and
-/// each of them is a failure to go on from.
-async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: Turn) -> Result<SentMessage, Failure> {
+/// each of them is a failure to go on from. What it says of a mail is read by people who aren't shown the
+/// mail's subject or the connection's key, so neither stays in it.
+async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: Turn) -> Result<Taken, Failure> {
     let connection = named
         .connection
         .ok_or_else(|| Failure::not_now("The connection the mail settings name isn't there any more."))?;
@@ -316,7 +360,7 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
     let _place = if turn.rank == Rank::Word {
         None
     } else {
-        let places = service.at_once(&settings);
+        let places = service.at_once(&settings)?;
         let is_first = turn.rank == Rank::First;
         let place = mailer.gates().place(connection.id, places, is_first, turn.patience / 2);
 
@@ -330,7 +374,7 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
 
     loop {
         let failure = match once(&service, &settings, letter, turn, end).await {
-            Ok(sent) => return Ok(sent),
+            Ok(sent) => return Ok(taken(sent, letter, &service, &settings)),
             Err(failure) => failure,
         };
         if !(failure.is_busy() && turn.rank != Rank::Ordinary) || tokio::time::Instant::now() + PAUSE * 2 > end {
@@ -339,6 +383,27 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
                 .without_secrets(service.secrets_in(&settings)));
         }
         tokio::time::sleep(PAUSE).await;
+    }
+}
+
+fn taken(sent: SentMessage, letter: &Letter<'_>, service: &Offered, settings: &Settings) -> Taken {
+    let is_clean = |text: &str| !service.secrets_in(settings).any(|secret| secret::is_in(text, secret));
+    let left_out = letter
+        .whom_left_out()
+        .into_iter()
+        .map(|(address, why)| {
+            let why = without_subject(&why, letter.subject());
+
+            (address, not_repeating(why, service.secrets_in(settings)))
+        })
+        .collect();
+
+    Taken {
+        sent: match sent.id() {
+            Some(id) if !is_clean(id) => SentMessage::default(),
+            _ => sent,
+        },
+        left_out,
     }
 }
 

@@ -88,6 +88,8 @@ pub enum Mood {
     Later,
     /// It took it, and nobody knows whether it went.
     Unsure,
+    /// It took it for the others and not for the first, and says why with the mail's own words and its key.
+    LeavesOut,
     /// It will never take this mail, and says so with the mail's own words.
     Quotes,
     /// It can't take it now, and says why in a few sentences.
@@ -141,6 +143,25 @@ pub struct Outside {
     pub out: (usize, usize),
     /// A sender the pigeons carry nothing for.
     pub unwanted: Option<String>,
+    /// Whether they break down when they are asked how many they carry at once.
+    pub cant_count: bool,
+    /// How many judge what was typed at the moment, and the most there were.
+    pub judges: (usize, usize),
+    /// Which version of the pigeons an application is made with.
+    pub version: Version,
+}
+
+/// The versions of the pigeons.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Version {
+    #[default]
+    First,
+    /// The note says where the whistle goes.
+    TellingNote,
+    /// The loft doesn't say so any more.
+    FreeLoft,
+    /// They hear a bell.
+    WithABell,
 }
 
 pub type Meanwhile = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, laravel::Result<()>> + Send>;
@@ -210,7 +231,19 @@ impl Transport for Own {
 }
 
 /// An email service that another package adds.
-pub struct Pigeons(pub World);
+pub struct Pigeons {
+    world: World,
+    version: Version,
+}
+
+impl Pigeons {
+    fn of(world: &World) -> Self {
+        Self {
+            world: world.clone(),
+            version: world.state().version,
+        }
+    }
+}
 
 impl Service for Pigeons {
     fn id(&self) -> &str {
@@ -225,22 +258,31 @@ impl Service for Pigeons {
         vec![
             Field::text("loft", "Loft").required(),
             Field::text("note", "Note"),
-            Field::password("whistle", "Whistle"),
+            match self.version {
+                Version::WithABell => Field::password("bell", "Bell").required(),
+                _ => Field::password("whistle", "Whistle"),
+            },
         ]
     }
 
     fn free(&self) -> &[&str] {
-        &["note"]
+        match self.version {
+            Version::TellingNote => &[],
+            Version::FreeLoft => &["note", "loft"],
+            Version::First | Version::WithABell => &["note"],
+        }
     }
 
     fn at_once(&self, _: &Settings) -> usize {
-        self.0.state().room.unwrap_or(10)
+        let state = self.world.state();
+        assert!(!state.cant_count, "a pigeon that can't count");
+        state.room.unwrap_or(10)
     }
 
     async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Problem>> {
         let whistle = settings.get("whistle").to_owned();
         let (mood, meanwhile) = {
-            let mut state = self.0.state();
+            let mut state = self.world.state();
             state.judged = (settings.get("note").to_owned(), whistle.clone());
             (state.judging, state.meanwhile.take())
         };
@@ -252,7 +294,7 @@ impl Service for Pigeons {
                 Ok(Err(Problem::field("loft", "No pigeon knows that loft.")))
             }
             Mood::Well => Ok(Ok(())),
-            Mood::Refuses => Ok(Err(Problem::form("The pigeons are on strike."))),
+            Mood::Refuses | Mood::LeavesOut => Ok(Err(Problem::form("The pigeons are on strike."))),
             Mood::Quotes => Ok(Err(Problem::field(
                 "whistle",
                 format!("Nobody hears {whistle} up here."),
@@ -263,7 +305,13 @@ impl Service for Pigeons {
             Mood::Later | Mood::Explains => Err(laravel::Error::msg(format!("no judge for {whistle}"))),
             Mood::Hangs | Mood::Crowded | Mood::Dawdles => std::future::pending().await,
             Mood::Blocks => {
+                {
+                    let mut state = self.world.state();
+                    state.judges.0 += 1;
+                    state.judges.1 = state.judges.1.max(state.judges.0);
+                }
                 std::thread::sleep(Duration::from_secs(8));
+                self.world.state().judges.0 -= 1;
                 Ok(Ok(()))
             }
             Mood::Panics => panic!("a cat with {whistle}"),
@@ -272,14 +320,14 @@ impl Service for Pigeons {
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
         let loft = settings.get("loft").to_owned();
-        self.0.state().asked += 1;
+        self.world.state().asked += 1;
         assert_eq!(
             settings.get("whistle"),
             format!("whistle of {loft}"),
             "the secret is this loft's"
         );
         let (mood, meanwhile) = {
-            let mut state = self.0.state();
+            let mut state = self.world.state();
             (
                 state.lofts.get(&loft).copied().unwrap_or_default(),
                 state.meanwhile.take(),
@@ -288,11 +336,24 @@ impl Service for Pigeons {
         if let Some(meanwhile) = meanwhile {
             meanwhile().await.expect("what happens meanwhile works");
         }
-        if self.0.state().unwanted.as_deref() == Some(letter.from().email()) {
+        if self.world.state().unwanted.as_deref() == Some(letter.from().email()) {
             return Err(Failure::not_now("The pigeons don't know this sender."));
         }
         match mood {
             Mood::Well => {}
+            Mood::LeavesOut => {
+                let first = letter
+                    .to()
+                    .first()
+                    .map(laravel::mail::Address::email)
+                    .unwrap_or_default();
+                let why = format!("no loft for {}, says {}", letter.subject(), settings.get("whistle"));
+                letter.left_out(first, &why);
+                return Ok(SentMessage::new(format!(
+                    "id-{}",
+                    settings.get("whistle").to_uppercase()
+                )));
+            }
             Mood::Refuses => {
                 return Err(
                     Failure::refused("The pigeons refused the mail (feather 5).").said(format!(
@@ -313,7 +374,7 @@ impl Service for Pigeons {
             Mood::Panics => panic!("a cat with {}", settings.get("whistle")),
             Mood::Crowded => {
                 {
-                    let mut state = self.0.state();
+                    let mut state = self.world.state();
                     if state.out.0 >= state.room.unwrap_or(10) {
                         return Err(Failure::not_now("There is no pigeon left."));
                     }
@@ -321,7 +382,7 @@ impl Service for Pigeons {
                     state.out.1 = state.out.1.max(state.out.0);
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                self.0.state().out.0 -= 1;
+                self.world.state().out.0 -= 1;
             }
             Mood::Blocks => std::thread::sleep(Duration::from_secs(8)),
             Mood::Dawdles => {
@@ -331,7 +392,7 @@ impl Service for Pigeons {
         }
         let bare = |addresses: &[laravel::mail::Address]| addresses.iter().map(|one| one.email().to_owned()).collect();
         let files = letter.files().await?;
-        self.0.state().arrived.push(Arrived {
+        self.world.state().arrived.push(Arrived {
             by: loft,
             id: letter.id().to_owned(),
             from: letter.from().to_string(),
@@ -463,7 +524,7 @@ fn installed(builder: ApplicationBuilder, world: &World) -> ApplicationBuilder {
             providers.add(otwdesign_mailer::service_provider::<Account>());
         })
         .with_services(move |app| {
-            app.mailer().service(Pigeons(pigeons.clone()));
+            app.mailer().service(Pigeons::of(&pigeons));
         })
 }
 

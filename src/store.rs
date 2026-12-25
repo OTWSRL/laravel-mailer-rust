@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use laravel::db::{self, Builder, col, values};
 use laravel::time::Timestamp;
+use otwdesign_admin::Field;
 use serde::{Deserialize, Serialize};
 
-use crate::secret::{self, Values};
+use crate::secret::{self, Opened, Values};
 use crate::service::{Mailer, Offered, Settings};
 
 pub(crate) const CONNECTIONS: &str = "mailer_connections";
@@ -91,8 +92,12 @@ pub(crate) enum Unusable {
     NoService,
     /// Its settings can't be read.
     Settings,
-    /// Its passwords and keys can't be read, or were typed for other settings than these.
+    /// Its passwords and keys can't be read.
     Secrets,
+    /// They were typed for other settings than it has.
+    Elsewhere,
+    /// Its service asks for a password or a key that was never typed.
+    Missing,
 }
 
 impl Unusable {
@@ -105,6 +110,11 @@ impl Unusable {
                 "Its password or key can't be read any more, since the site's own key (APP_KEY) is another one. Open it \
                  and type them again."
             }
+            Self::Elsewhere => {
+                "Its password or key was typed for other settings than it has now, so it isn't used. Open it and type \
+                 them again."
+            }
+            Self::Missing => "Its service asks for a password or a key that it doesn't have. Open it and type it.",
         }
     }
 }
@@ -114,35 +124,27 @@ impl Connection {
     pub(crate) fn ready(&self, mailer: &Mailer) -> Result<(Arc<Offered>, Settings), Unusable> {
         let service = mailer.find(&self.service).ok_or(Unusable::NoService)?;
         let settings = self.settings().ok_or(Unusable::Settings)?;
-        let secrets = self.secrets_for(&bound(&service, &settings)).ok_or(Unusable::Secrets)?;
+        let opened = self.opened()?;
+        if !opened.is_for(&settings, service.telling()) {
+            return Err(Unusable::Elsewhere);
+        }
+        let is_there = |field: &Field| opened.secrets.get(&field.key).is_some_and(|value| !value.is_empty());
+        if service.secrets().any(|field| field.required && !is_there(field)) {
+            return Err(Unusable::Missing);
+        }
 
-        Ok((service, settings.into_iter().chain(secrets).collect()))
+        Ok((service, settings.into_iter().chain(opened.secrets).collect()))
     }
 
-    /// Its secrets, when they were typed for the settings `bound`.
-    pub(crate) fn secrets_for(&self, bound: &Values) -> Option<Values> {
-        secret::open(self.secrets.as_deref(), &self.service, bound)
-    }
-
-    /// Its secrets, for the settings it has.
-    pub(crate) fn secrets_as_kept(&self, service: &Offered) -> Option<Values> {
-        self.secrets_for(&bound(service, &self.settings()?))
+    /// Its secrets, whatever they were typed for.
+    pub(crate) fn opened(&self) -> Result<Opened, Unusable> {
+        secret::open(self.secrets.as_deref(), &self.service).ok_or(Unusable::Secrets)
     }
 
     /// What was typed for it that is no secret.
     pub(crate) fn settings(&self) -> Option<Values> {
         serde_json::from_str(&self.settings).ok()
     }
-}
-
-/// The settings a connection's secrets were typed for: all but those that say nothing of where
-/// the secrets go.
-pub(crate) fn bound(service: &Offered, settings: &Values) -> Values {
-    settings
-        .iter()
-        .filter(|(key, _)| !service.free.contains(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }
 
 /// What is written of a connection, beside its name and its service.
@@ -155,16 +157,12 @@ pub(crate) struct Stored {
 impl Stored {
     /// Whether it is what `connection` holds already. The same secret, encrypted twice, is not the
     /// same text, so what is compared is what was typed.
-    pub(crate) fn is_as_in(&self, connection: &Connection, service: &Offered) -> bool {
-        let new = secret::open(
-            self.secrets.as_deref(),
-            &connection.service,
-            &bound(service, &self.settings),
-        );
-        let held = connection.settings().zip(connection.secrets_as_kept(service));
+    pub(crate) fn is_as_in(&self, connection: &Connection) -> bool {
+        let new = secret::open(self.secrets.as_deref(), &connection.service);
+        let held = connection.settings().zip(connection.opened().ok());
 
-        held.zip(new).is_some_and(|((settings, secrets), new)| {
-            secret::same(&settings, &self.settings) && secret::same(&secrets, &new)
+        held.zip(new).is_some_and(|((settings, held), new)| {
+            secret::same(&settings, &self.settings) && secret::same(&held.secrets, &new.secrets)
         })
     }
 }

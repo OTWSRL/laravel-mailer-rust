@@ -43,9 +43,9 @@ const WRITING_BEHIND: Duration = Duration::from_secs(15);
 /// code across its end need, and little enough to be read in no time, whoever wrote it.
 const MOST_READ: usize = 1_000;
 
-/// The longest reason why a mail failed, in characters: two connections' names and what each said
-/// come to more.
-const LONGEST_PROBLEM: usize = 600;
+/// The longest text about what went wrong with a mail, in characters: whom it didn't go to can be a hundred
+/// addresses.
+const LONGEST_PROBLEM: usize = 16_000;
 
 /// With one mail in so many the old entries are looked for, for an application that runs no
 /// scheduler. It goes by chance: some databases give only every second id, or every tenth.

@@ -77,7 +77,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.string("content").length(10);
             // The id the service gave the mail.
             table.string("service_id").length(250).nullable();
-            table.string("problem").length(600).nullable();
+            // Why it didn't go, or whom it didn't go to: a mail has many recipients.
+            table.text("problem").nullable();
             // The entry of the mail this one repeats.
             table.big_integer("repeats").nullable();
             // When somebody last sent it again, so that two presses at once send it once.
@@ -116,6 +117,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.id();
             table.big_integer("user_id");
             table.string("what").length(16);
+            // The address it went to, hashed: whoever can make accounts writes to one all the same.
+            table.string("about").length(64).nullable();
             table.timestamp("created_at");
             table.index(["user_id", "what", "created_at"]);
             table.index(["created_at"]);

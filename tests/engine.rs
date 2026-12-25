@@ -5,12 +5,21 @@ mod common;
 
 use std::time::Instant;
 
+use common::post_office::PostOffice;
 use common::*;
 use laravel::db::{self, col, values};
 use laravel::mail::{self, Attachment, Message};
 use laravel::testing::prelude::*;
 use otwdesign_admin::mail::{Private, Reach, reaches_people};
 use serde_json::json;
+
+const COOP: [(&str, &str); 5] = [
+    ("name", "Coop"),
+    ("service", "pigeons"),
+    ("pigeons_loft", "Coop"),
+    ("pigeons_note", "by the barn"),
+    ("pigeons_whistle", "whistle of Coop"),
+];
 
 #[laravel::test]
 async fn installing_changes_nothing_until_a_connection_is_chosen() -> laravel::Result<()> {
@@ -505,12 +514,162 @@ async fn a_secret_goes_nowhere_but_where_it_was_typed_for() -> laravel::Result<(
     .await
 }
 
+/// Whom a service left out and the number it gave a mail stand in the log, which people read who are shown
+/// neither the mail's subject nor the connection's key.
+#[laravel::test]
+async fn what_a_service_says_of_a_mail_that_went_holds_no_key_and_no_subject() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        world.loft("Coop", Mood::LeavesOut);
+        let mail = note("Your code is 482913").with(Private);
+        mail::to(["bo@example.test", "ada@example.test"]).send(mail).await?;
+        let entry = entries().await?.pop().expect("an entry");
+        let problem = entry.problem.unwrap_or_default();
+        assert_eq!(entry.status, "sent");
+        assert_eq!(entry.service_id, None, "it held the key");
+        assert!(problem.contains("Coop: Not to bo@example.test: "), "{problem}");
+        assert!(!problem.contains("whistle") && !problem.contains("482913"), "{problem}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A service is another's code, also where it says how many mails it takes at once.
+#[laravel::test]
+async fn a_service_that_breaks_down_before_the_mail_leaves_it_to_the_backup() -> laravel::Result<()> {
+    let world = World::default();
+    let own = PostOffice::open().await;
+    let app = with_office(&world, &own).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), Some(smtp(&own, json!({}), "").await?)).await?;
+        world.state().cant_count = true;
+        send("By the backup").await?;
+        assert_eq!(own.taken().len(), 1);
+        let entry = entries().await?.pop().expect("an entry");
+        assert_eq!(entry.status, "sent");
+        let problem = entry.problem.unwrap_or_default();
+        assert!(problem.contains("Coop: Pigeon post broke down before"), "{problem}");
+
+        choose(entry.connection_id.and(None).or(Some(1)), None).await?;
+        assert!(send("By nobody").await.is_err());
+        assert_eq!(entries().await?.len(), 2, "it is in the log");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A service's next version may say something else of its fields, or ask for another key.
+#[laravel::test]
+async fn a_connection_outlives_a_new_version_of_its_service() -> laravel::Result<()> {
+    let world = World::default();
+    let with_the_key = |site: laravel::foundation::ApplicationBuilder| {
+        site.with_env("APP_KEY", "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=")
+    };
+    let app = apart(&world, "version", with_the_key).await;
+    let edit = app
+        .scope(async || {
+            let ada = account("Ada", "administrator").await?;
+            let mut browser = Browser::of(&app, &ada).await;
+            browser.save("/admin/email-connections/new", PASSWORD, &COOP).await;
+            assert_eq!(said(browser.last()), "");
+            choose(Some(1), None).await?;
+
+            Ok::<_, laravel::Error>("/admin/email-connections/1/edit")
+        })
+        .await?;
+    drop(app);
+
+    let status = async |browser: &mut Browser<'_>| {
+        browser.page("/admin/email-connections").await["props"]["rows"][0]["cells"]["status"].to_string()
+    };
+    for (version, note, says) in [
+        (Version::TellingNote, None, "\"Ready\""),
+        (Version::FreeLoft, None, "\"Ready\""),
+        (Version::First, Some("by the pond"), "\"Ready\""),
+        (Version::TellingNote, None, "typed for other settings"),
+        (
+            Version::WithABell,
+            None,
+            "asks for a password or a key that it doesn't have",
+        ),
+    ] {
+        world.state().version = version;
+        let app = another(&world, "version", with_the_key);
+        app.scope(async || {
+            let ada: Account = Account::query().first().await?.expect("Ada is there");
+            let mut browser = Browser::of(&app, &ada).await;
+            if let Some(note) = note {
+                browser.save(edit, PASSWORD, &[("pigeons_note", note)]).await;
+                assert_eq!(said(browser.last()), "", "a field that is free changes alone");
+            }
+            let is = status(&mut browser).await;
+            assert!(is.contains(says), "{version:?}: {is}");
+            let is_ready = says == "\"Ready\"";
+            assert_eq!(send("A mail").await.is_ok(), is_ready, "{version:?}");
+            let arrived = world.arrived().iter().filter(|one| one.subject == "A mail").count();
+            assert_eq!(arrived, usize::from(is_ready));
+            if !is_ready {
+                assert_eq!(reaches_people().await, Reach::CantTell);
+                browser.save(edit, PASSWORD, &[]).await;
+                let why = said(browser.last());
+                let asks = if version == Version::WithABell {
+                    "This is needed"
+                } else {
+                    "typed for other settings"
+                };
+                assert!(why.contains(asks), "{version:?}: {why}");
+            }
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        drop(app);
+    }
+
+    Ok(())
+}
+
+/// A check that blocks its thread can't be ended, and a password is hashed on such a thread, too.
+#[laravel::test]
+async fn a_check_that_blocks_takes_four_threads_and_no_more() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        world.state().judging = Mood::Blocks;
+        let mut browsers = Vec::new();
+        for name in ["Ada", "Bo", "Cy", "Dee", "Eve", "Flo"] {
+            browsers.push(Browser::of(&app, &account(name, "administrator").await?).await);
+        }
+        let saves = browsers.iter_mut().map(|browser| async {
+            browser.save("/admin/email-connections/new", PASSWORD, &COOP).await;
+            said(browser.last())
+        });
+        for why in futures_util::future::join_all(saves).await {
+            assert!(why.contains("couldn't be checked now"), "{why}");
+        }
+        assert_eq!(world.state().judges.1, 4);
+        assert_eq!(rows("mailer_connections").await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
 /// What whoever runs the site says about it is true, or the site doesn't start.
 #[laravel::test]
 async fn a_setting_that_can_not_be_true_stops_the_start() {
     let world = World::default();
     let here = env!("CARGO_MANIFEST_DIR");
     let (folder, no_certificate) = (format!("{here}/tests"), format!("{here}/Cargo.toml"));
+    let good = std::fs::read_to_string(&PostOffice::open().await.authority).unwrap();
+    let broken = std::env::temp_dir().join(format!("mailer-{}-broken.pem", std::process::id()));
+    let written = format!("{good}\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+    std::fs::write(&broken, written).unwrap();
+    let broken = broken.display().to_string();
     for (setting, value, told) in [
         ("MAILER_HOSTS_INSIDE", "mail.corp", "isn't a mail server and its port"),
         (
@@ -522,6 +681,7 @@ async fn a_setting_that_can_not_be_true_stops_the_start() {
         ("MAILER_CA_FILE", "/nowhere/authority.pem", "can't be read"),
         ("MAILER_CA_FILE", &folder, "can't be read"),
         ("MAILER_CA_FILE", &no_certificate, "holds no certificate"),
+        ("MAILER_CA_FILE", &broken, "holds a certificate that can't be read"),
         ("MAILER_CONTENTS_MB", "lots", "is invalid"),
         ("MAILER_TAKE_OVER", "maybe", "is invalid"),
     ] {

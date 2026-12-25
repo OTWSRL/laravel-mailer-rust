@@ -197,7 +197,8 @@ async fn addresses<U: AdminUser>() -> laravel::Result<BTreeMap<String, String>> 
         .collect())
 }
 
-fn mark(address: &str) -> String {
+/// An address in small letters, hashed: databases don't agree on which letters are the same.
+pub(crate) fn mark(address: &str) -> String {
     let hash = Sha256::digest(lowered(address).as_bytes());
 
     hash.iter().fold(String::with_capacity(64), |mut mark, byte| {

@@ -131,7 +131,7 @@ impl<U: AdminUser> Resource for Log<U> {
             laravel::abort!(403);
         }
         let who = number(&now::<U>(request).await?)?;
-        if !presses::may(who, What::Delete).await? {
+        if !presses::may(who, What::Delete, None).await? {
             return Ok(Notice::error(What::Delete.refused()));
         }
         let ids: Vec<i64> = ids.iter().filter_map(|id| id.parse().ok()).collect();
@@ -192,7 +192,7 @@ impl<U: AdminUser> Resource for Log<U> {
 impl<U: AdminUser> Log<U> {
     async fn clear(&self, request: &Request) -> laravel::Result<Answer> {
         let who = number(&now::<U>(request).await?)?;
-        if !presses::may(who, What::Delete).await? {
+        if !presses::may(who, What::Delete, None).await? {
             return Ok(Answer::refused(Invalid::form(What::Delete.refused())));
         }
         work::to_its_end(async move {
@@ -220,7 +220,7 @@ impl<U: AdminUser> Log<U> {
                 "This site's email reaches nobody now. Look at Email, Settings, then send it again.".to_owned(),
             );
         }
-        if !presses::may(who, What::Again).await? {
+        if !presses::may(who, What::Again, Some(&entry.to_address)).await? {
             return refused(What::Again.refused().to_owned());
         }
         // Before it goes: whoever sends it may leave while it does.

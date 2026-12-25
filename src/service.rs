@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use std::time::Duration;
 use laravel::container::Registrar;
 use laravel::mail::SentMessage;
 use otwdesign_admin::Field;
+use tokio::sync::Semaphore;
 
 use crate::gate::Gates;
 use crate::letter::Letter;
@@ -35,6 +37,10 @@ const LANE: usize = 3;
 
 /// How long a service has to judge what was typed. Somebody waits for the form.
 const JUDGING: Duration = Duration::from_secs(5);
+
+/// How many judgements of one service are under way at once, with those that nobody waits for any more. One
+/// that blocks its thread can't be ended, and the threads are those that passwords are hashed on.
+const JUDGES: usize = 4;
 
 /// An email service, or another way out for mail, that a connection can be made with.
 ///
@@ -92,7 +98,8 @@ pub trait Service: Send + Sync + 'static {
     ///
     /// Any other field, once changed, asks for the secrets again: a password was typed for one
     /// server, and whoever may change the server's name must not be able to send it to another.
-    /// So name a field here only when nothing in it says where the secrets go.
+    /// So name a field here only when nothing in it says where the secrets go. Another version of the service
+    /// may name others: a field that is free no longer has to be as it was when the secrets were typed.
     fn free(&self) -> &[&str] {
         &[]
     }
@@ -242,11 +249,7 @@ impl Failure {
     /// The same without the mail's own `subject`, which a service may have repeated in its reason:
     /// that is read by people who aren't shown a subject.
     pub(crate) fn without(mut self, subject: &str) -> Self {
-        let subject = in_a_line(subject);
-        // Shorter ones stand in half the words there are, and hold nothing.
-        if subject.chars().count() >= SHORTEST_SUBJECT && self.why.contains(&subject) {
-            self.why = self.why.replace(&subject, "…");
-        }
+        self.why = without_subject(&self.why, subject);
 
         self
     }
@@ -327,10 +330,26 @@ pub(crate) fn in_a_line(text: &str) -> String {
 }
 
 /// The reason `why`, or a word in its place when it repeats one of `secrets`.
-fn not_repeating<'a>(why: String, mut secrets: impl Iterator<Item = &'a str>) -> String {
-    // A shorter one may well stand in a sentence that has nothing to do with it.
-    if secrets.any(|secret| secret.len() >= secret::PART && secret::is_in(&why, secret)) {
+pub(crate) fn not_repeating<'a>(why: String, mut secrets: impl Iterator<Item = &'a str>) -> String {
+    if secrets.any(|secret| secret::is_telling(secret) && secret::is_in(&why, secret)) {
         return "It gave a reason that repeats the password or key, so it isn't shown.".to_owned();
+    }
+
+    why
+}
+
+/// `why` without the mail's `subject`, and without each word of it that may be a code.
+pub(crate) fn without_subject(why: &str, subject: &str) -> String {
+    let subject = in_a_line(subject);
+    let mut why = why.to_owned();
+    let words = subject
+        .split(|letter: char| !letter.is_alphanumeric())
+        .filter(|word| word.contains(char::is_numeric));
+    for part in std::iter::once(subject.as_str()).chain(words) {
+        // Shorter ones stand in half the words there are, and hold nothing.
+        if part.chars().count() >= SHORTEST_SUBJECT && why.contains(part) {
+            why = why.replace(part, "…");
+        }
     }
 
     why
@@ -453,6 +472,7 @@ pub(crate) struct Offered {
     pub(crate) fields: Vec<Field>,
     pub(crate) free: Vec<String>,
     works: Box<dyn Works>,
+    judges: Arc<Semaphore>,
 }
 
 impl Offered {
@@ -463,15 +483,25 @@ impl Offered {
             fields: service.fields(),
             free: service.free().iter().map(|key| (*key).to_owned()).collect(),
             works: Box::new(service),
+            judges: Arc::new(Semaphore::new(JUDGES)),
         }
     }
 
     /// What the service says of `settings`. It is another's code: it may fail, take for ever, block its
     /// thread or panic, and none of them says that the settings are right.
     pub(crate) async fn check(self: &Arc<Self>, settings: &Settings) -> Result<(), Problem> {
+        let place = tokio::time::timeout(JUDGING, Arc::clone(&self.judges).acquire_owned()).await;
+        let Ok(Ok(place)) = place else {
+            tracing::error!(
+                service = self.id,
+                "Email: a service is still at work on what was typed for it before, and takes no more"
+            );
+            return Err(self.cant_judge());
+        };
         let (service, typed) = (Arc::clone(self), settings.clone());
         // On a thread of its own: one that blocks it keeps nobody else waiting, and is not waited for.
         let judging = laravel::task::spawn_blocking(move || {
+            let _place = place;
             let judging = async { tokio::time::timeout(JUDGING, service.works.check(&typed)).await };
 
             tokio::runtime::Handle::current().block_on(judging)
@@ -493,15 +523,20 @@ impl Offered {
             "Email: a service couldn't judge what was typed for it: {why}"
         );
 
-        Err(Problem::form(format!(
-            "What you typed for {} couldn't be checked now, so nothing was saved. Try again in a moment.",
-            self.label
-        )))
+        Err(self.cant_judge())
     }
 
-    /// How many mails it takes at once.
-    pub(crate) fn at_once(&self, settings: &Settings) -> usize {
-        self.works.at_once(settings)
+    fn cant_judge(&self) -> Problem {
+        Problem::form(format!(
+            "What you typed for {} couldn't be checked now, so nothing was saved. Try again in a moment.",
+            self.label
+        ))
+    }
+
+    /// How many mails it takes at once. It is another's code, too, and may panic: the mail hasn't left then.
+    pub(crate) fn at_once(&self, settings: &Settings) -> Result<usize, Failure> {
+        std::panic::catch_unwind(AssertUnwindSafe(|| self.works.at_once(settings)))
+            .map_err(|_| Failure::not_now(format!("{} broke down before the mail was handed to it.", self.label)))
     }
 
     pub(crate) async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
@@ -517,6 +552,14 @@ impl Offered {
     /// The fields that hold its passwords and keys.
     pub(crate) fn secrets(&self) -> impl Iterator<Item = &Field> {
         self.fields.iter().filter(|field| is_secret(field))
+    }
+
+    /// The keys of its fields that say where the secrets go.
+    pub(crate) fn telling(&self) -> impl Iterator<Item = &str> {
+        self.fields
+            .iter()
+            .filter(|field| !is_secret(field) && !self.free.contains(&field.key))
+            .map(|field| field.key.as_str())
     }
 
     /// Its passwords and keys in `settings`.

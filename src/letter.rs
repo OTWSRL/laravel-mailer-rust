@@ -9,7 +9,7 @@ use mail_builder::headers::address::Address as Written;
 use tokio::sync::OnceCell;
 
 use crate::http;
-use crate::service::{Failure, in_a_line};
+use crate::service::{Failure, cleaned, in_a_line};
 
 /// The most the files of one mail may weigh together, in bytes. The framework's own limit for a
 /// mail it writes itself, which a service that is handed the files one by one is held to here.
@@ -27,7 +27,7 @@ pub struct Letter<'a> {
     files: OnceCell<Vec<File>>,
     mime: OnceCell<Vec<u8>>,
     is_out: AtomicBool,
-    left_out: Mutex<Vec<String>>,
+    left_out: Mutex<Vec<(String, String)>>,
 }
 
 /// A file that goes with a mail, read and ready to be handed over.
@@ -113,15 +113,13 @@ impl<'a> Letter<'a> {
     /// Says that the service took the mail for the others and not for `address`, and `why`, in words as for
     /// [`Failure::refused`]. The email log names it. When nobody gets the mail, fail instead.
     pub fn left_out(&self, address: &str, why: &str) {
-        let line = format!("Not to {}: {}", in_a_line(address), in_a_line(why));
-        self.left_out.lock().unwrap_or_else(PoisonError::into_inner).push(line);
+        let one = (in_a_line(address), cleaned(why));
+        self.left_out.lock().unwrap_or_else(PoisonError::into_inner).push(one);
     }
 
-    /// Whom the service that had its turn left out, in a line for people.
-    pub(crate) fn whom_left_out(&self) -> Option<String> {
-        let lines = std::mem::take(&mut *self.left_out.lock().unwrap_or_else(PoisonError::into_inner));
-
-        (!lines.is_empty()).then(|| lines.join(" "))
+    /// Whom the service that had its turn left out, and why each.
+    pub(crate) fn whom_left_out(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.left_out.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Whether the service that has its turn was handed the mail.

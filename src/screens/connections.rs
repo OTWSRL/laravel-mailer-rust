@@ -202,7 +202,7 @@ impl<U: AdminUser> Resource for Connections<U> {
                 Ok(stored) => {
                     what.push_str(&recorded(&service, values, Some(&held), &stored));
                     // A new name takes no mail anywhere else.
-                    about = (!stored.is_as_in(&held, &service))
+                    about = (!stored.is_as_in(&held))
                         .then(|| format!("what was typed for it (connection {}, {})", held.id, service.label));
                     Some(stored)
                 }
@@ -323,7 +323,7 @@ impl<U: AdminUser> Resource for Connections<U> {
             laravel::abort!(403);
         }
         let who = number(&now)?;
-        if !presses::may(who, What::Test).await? {
+        if !presses::may(who, What::Test, Some(to)).await? {
             return Ok(Answer::refused(Invalid::form(What::Test.refused())));
         }
         // Before it goes: whoever sends it may leave while it does.
@@ -583,7 +583,11 @@ async fn judged(
     values: &Values,
     held: Option<&Connection>,
 ) -> laravel::Result<Result<Stored, Invalid>> {
-    let (settings, secrets) = match taken_apart(service, values, held) {
+    let Typed {
+        settings,
+        secrets,
+        typed_with,
+    } = match taken_apart(service, values, held) {
         Ok(typed) => typed,
         Err(invalid) => return Ok(Err(invalid)),
     };
@@ -592,7 +596,7 @@ async fn judged(
         return Ok(Err(on_the_form(service, &problem)));
     }
     let stored = Stored {
-        secrets: secret::seal(&service.id, &store::bound(service, &settings), &secrets)?,
+        secrets: secret::seal(&service.id, &typed_with, &secrets)?,
         settings,
     };
     // Weighed as it is written: a quote takes two letters there, and what is encrypted a third more.
@@ -615,9 +619,18 @@ fn on_the_form(service: &Offered, problem: &Problem) -> Invalid {
     }
 }
 
+/// What the form brought.
+struct Typed {
+    settings: Values,
+    secrets: Values,
+    /// The settings the secrets were typed with. One that says nothing of where they go may have changed
+    /// since, and says it with the service's next version, perhaps.
+    typed_with: Values,
+}
+
 /// The settings and the secrets the form brought. A secret that was left empty is the one there is,
 /// as long as nothing changed that says where it goes.
-fn taken_apart(service: &Offered, values: &Values, held: Option<&Connection>) -> Result<(Values, Values), Invalid> {
+fn taken_apart(service: &Offered, values: &Values, held: Option<&Connection>) -> Result<Typed, Invalid> {
     let typed = |field: &Field| values.get(&service.form_key(&field.key)).cloned().unwrap_or_default();
     let settings: Values = service
         .fields
@@ -626,40 +639,64 @@ fn taken_apart(service: &Offered, values: &Values, held: Option<&Connection>) ->
         .map(|field| (field.key.clone(), typed(field)))
         .collect();
 
-    let bound = store::bound(service, &settings);
-    let there = held.and_then(|held| held.secrets_for(&bound));
-    let missing = match held {
-        Some(held) if held.secrets_as_kept(service).is_some() => {
-            "Type it again: you changed something that says where it goes, and it is sent only where it was typed for."
+    let there = held.and_then(|held| held.opened().ok());
+    let is_for = |settings: &Values| {
+        there
+            .as_ref()
+            .is_some_and(|there| there.is_for(settings, service.telling()))
+    };
+    let is_kept = is_for(&settings);
+    let kept = |field: &Field| {
+        let there = there.as_ref()?;
+
+        there.secrets.get(&field.key).filter(|value| !value.is_empty())
+    };
+    let missing = |field: &Field| match held {
+        Some(_) if there.is_none() => "Type it again: the one there was can't be read any more.",
+        Some(held) if kept(field).is_some() => {
+            if held.settings().is_some_and(|settings| is_for(&settings)) {
+                "Type it again: you changed something that says where it goes, and it is sent only where it was typed \
+                 for."
+            } else {
+                "Type it again: it was typed for other settings than these."
+            }
         }
-        Some(_) => "Type it again: the one there was can't be read any more.",
-        None => NEEDED,
+        _ => NEEDED,
     };
     let mut secrets = Values::new();
+    let mut is_all_new = true;
     let mut problems: Option<Invalid> = None;
     for field in service.secrets() {
         let mut value = typed(field);
-        if value.is_empty() {
-            value = there
-                .as_ref()
-                .and_then(|there| there.get(&field.key))
-                .cloned()
-                .unwrap_or_default();
+        if value.is_empty()
+            && let Some(kept) = kept(field).filter(|_| is_kept)
+        {
+            is_all_new = false;
+            value.clone_from(kept);
         }
         if value.is_empty() && field.required {
             let key = service.form_key(&field.key);
             problems = Some(match problems {
-                Some(others) => others.and(key, missing),
-                None => Invalid::field(key, missing),
+                Some(others) => others.and(key, missing(field)),
+                None => Invalid::field(key, missing(field)),
             });
         }
         secrets.insert(field.key.clone(), value);
     }
-
-    match problems {
-        Some(invalid) => Err(invalid),
-        None => Ok((settings, secrets)),
+    if let Some(invalid) = problems {
+        return Err(invalid);
     }
+
+    let mut typed_with = settings.clone();
+    if let Some(there) = there.as_ref().filter(|_| !is_all_new) {
+        typed_with.extend(there.typed_with().clone());
+    }
+
+    Ok(Typed {
+        settings,
+        secrets,
+        typed_with,
+    })
 }
 
 /// Whether `text` is one address. The mail server says whether there is such a one.

@@ -557,7 +557,7 @@ async fn what_is_kept_has_a_bound_and_the_oldest_goes_first() -> laravel::Result
 
 /// Two connections with long names, each of a service that gives its reason in a few sentences.
 #[laravel::test]
-async fn a_long_reason_is_cut_and_the_entry_is_there() -> laravel::Result<()> {
+async fn long_reasons_of_two_connections_are_all_in_the_entry() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
@@ -582,7 +582,8 @@ async fn a_long_reason_is_cut_and_the_entry_is_there() -> laravel::Result<()> {
             problem.starts_with(&name('a')) && problem.contains(&name('b')),
             "{problem}"
         );
-        assert_eq!(problem.chars().count(), 600);
+        // Each has 250 letters at most, the name in front of it a hundred.
+        assert_eq!(problem.chars().count(), 2 * (100 + 2 + 250) + 1);
 
         Ok(())
     })

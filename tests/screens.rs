@@ -827,12 +827,12 @@ async fn test_emails_have_a_limit_that_is_each_persons_own() -> laravel::Result<
             answer
                 .json()
                 .to_string()
-                .contains("You sent 20 test emails in the last hour.")
+                .contains("You sent 20 test emails in the last hour, or")
         );
         assert_eq!(world.arrived().len(), 20);
         let mut other = Browser::of(&app, &eve).await;
         other
-            .press(&path, "test", json!({ "to": "bo@example.test" }))
+            .press(&path, "test", json!({ "to": "cy@example.test" }))
             .await
             .assert_ok();
         app.travel(61.minutes());
@@ -1580,7 +1580,7 @@ async fn sixty_emails_an_hour_are_sent_again_by_one_person() -> laravel::Result<
             answer
                 .json()
                 .to_string()
-                .contains("You sent 60 emails again in the last hour.")
+                .contains("You sent 60 emails again in the last hour, or")
         );
         assert_eq!(world.arrived().len(), 0);
         Browser::of(&app, &bo)
@@ -1592,6 +1592,36 @@ async fn sixty_emails_an_hour_are_sent_again_by_one_person() -> laravel::Result<
         app.travel(61.minutes());
         let mut later = Browser::of(&app, &ada).await;
         later.press(&path, "again", json!({})).await.assert_ok();
+        assert_eq!(world.arrived().len(), 1);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever manages users can make themselves as many accounts as they like, with a limit each.
+#[laravel::test]
+async fn one_address_gets_twenty_test_emails_an_hour_whoever_sends_them() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let path = card(&edit(loft("Coop").await?));
+        for (name, sent) in [("Ada", 12), ("Bo", 8)] {
+            let account = account(name, "administrator").await?;
+            let mut browser = Browser::of(&app, &account).await;
+            for _ in 0..sent {
+                let answer = browser.press(&path, "test", json!({ "to": "eve@example.test" })).await;
+                answer.assert_ok();
+            }
+        }
+        assert_eq!(world.arrived().len(), 20);
+        let cy = account("Cy", "administrator").await?;
+        let mut browser = Browser::of(&app, &cy).await;
+        let answer = browser.press(&path, "test", json!({ "to": "Eve@Example.test" })).await;
+        answer.assert_status(422);
+        assert!(answer.text().contains("this address got as many"), "{}", answer.text());
+        let answer = browser.press(&path, "test", json!({ "to": "dee@example.test" })).await;
+        answer.assert_ok();
         assert_eq!(world.arrived().len(), 1);
 
         Ok(())

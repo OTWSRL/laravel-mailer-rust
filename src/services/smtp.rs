@@ -242,9 +242,29 @@ impl Server {
         }
 
         parameters.build().map_err(|_| {
-            Failure::not_now("The encryption couldn't be set up: this system's certificates can't be read.")
+            Failure::not_now(
+                "The encryption couldn't be set up: this system's certificates, or those in MAILER_CA_FILE, can't be \
+                 read.",
+            )
         })
     }
+}
+
+/// Whether every certificate in `written` is one that a connection can be set up with. Reading the file
+/// doesn't tell: a broken one is found when the connection is.
+pub(super) fn reads_certificates(written: &[u8]) -> bool {
+    let set_up = |own: Option<Certificate>| {
+        let parameters = TlsParameters::builder("localhost".to_owned());
+        let parameters = match own {
+            Some(own) => parameters.add_root_certificate(own),
+            None => parameters,
+        };
+
+        parameters.build().is_ok()
+    };
+
+    // When this system's own can't be read, the file isn't at fault.
+    Certificate::from_pem(written).is_ok_and(|own| set_up(Some(own)) || !set_up(None))
 }
 
 /// The certificates of `MAILER_CA_FILE`.

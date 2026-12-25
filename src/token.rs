@@ -222,6 +222,47 @@ fn entities(content: &str) -> String {
     read
 }
 
+/// `text` with the letters that addresses, HTML and programs write as numbers written out: `%73`, `&#115;`,
+/// `\u0073`, `\x73`.
+pub(crate) fn written_out(text: &str) -> String {
+    let mut read = entities(text);
+    for _ in 0..3 {
+        let again = escapes(&percents(&read));
+        if again == read {
+            break;
+        }
+        read = again;
+    }
+
+    read
+}
+
+/// `\u002F` and `\x2F` as the letter they stand for.
+fn escapes(text: &str) -> String {
+    let mut read = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        read.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let length = match rest.chars().next() {
+            Some('u') => 4,
+            Some('x') => 2,
+            _ => continue,
+        };
+        let digits = rest.get(1..=length);
+        let letter = digits
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .and_then(char::from_u32);
+        if let Some(letter) = letter {
+            read.push(letter);
+            rest = &rest[length + 1..];
+        }
+    }
+    read.push_str(rest);
+
+    read
+}
+
 /// `%2F` as the letter it stands for.
 fn percents(content: &str) -> String {
     let bytes = content.as_bytes();
