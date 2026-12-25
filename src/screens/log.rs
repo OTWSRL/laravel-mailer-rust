@@ -29,7 +29,6 @@ const CLEAR: &str = "clear";
 
 const NOT_SHOWN: &str = "The subject of an email, and what it says, are shown only to people who manage users.";
 const GONE_FOR_GOOD: &str = "This can't be undone.";
-const BUSY: &str = "The email log is being searched already. Try again in a moment.";
 
 pub(super) struct Log<U> {
     user: PhantomData<fn() -> U>,
@@ -107,7 +106,8 @@ impl<U: AdminUser> Resource for Log<U> {
         let mailer = laravel::resolve::<Mailer>().await?;
         let Some(place) = mailer.readers().place(number(&access)?, is_dear).await else {
             // The asker's own doing, and no error of the site's: that would be a line in its log each time.
-            laravel::abort!(429, BUSY);
+            // The admin's page for it says to try again.
+            laravel::abort!(429);
         };
         // Whoever leaves doesn't stop the statement, so its place is taken until it has ended.
         let (entries, total) = work::to_its_end(async move {

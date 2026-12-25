@@ -1045,10 +1045,14 @@ async fn the_word_to_the_managers_and_a_test_wait_behind_no_flood() -> laravel::
         };
 
         let crowd = flood().await;
+        let begun = std::time::Instant::now();
         browser
             .press(&card(&edit(coop)), "test", json!({ "to": "bo@example.test" }))
             .await
             .assert_ok();
+        // Three at once take a second each: behind the crowd it would have been eight.
+        let took = begun.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
         for mail in crowd {
             let _ = mail.await;
         }

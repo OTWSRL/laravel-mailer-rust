@@ -82,8 +82,8 @@ async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> lara
         );
         for tab in &tabs {
             tab.assert_status(429);
-            // The error page, as a person reads it.
-            assert!(tab.text().contains("being searched already"), "{}", tab.text());
+            // The admin's own page, which has words for it.
+            assert!(tab.text().contains("\"error\":{\"status\":429"), "{}", tab.text());
         }
         hers.assert_ok();
         assert!(
