@@ -299,13 +299,14 @@ async fn a_service_that_can_not_judge_stops_the_save_and_nothing_else() -> larav
         ] {
             world.state().judging = mood;
             {
+                world.state().judged = Default::default();
                 let saving = browser.save(NEW, PASSWORD, &COOP);
                 tokio::pin!(saving);
                 // Others work on meanwhile: nothing is held for it.
                 if mood == Mood::Hangs {
                     tokio::select! {
                         _ = &mut saving => panic!("it hangs"),
-                        () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                        () = until(async || !world.state().judged.1.is_empty()) => {}
                     }
                     let page = app.get("/admin/login").await;
                     page.assert_ok();
@@ -1051,6 +1052,16 @@ async fn entries_are_deleted_one_by_one_and_all_at_once() -> laravel::Result<()>
         assert_eq!(answer.json(), json!({ "leave": LOG }));
         assert_eq!(browser.notice(LOG).await, "1 email deleted from the log.");
         assert_eq!(rows("mailer_log").await?, 3);
+
+        // A button somewhere else than on its own page, and one there isn't.
+        let entry = format!("{LOG}/{}/card", ids[2]);
+        let all = format!("{LOG}/card");
+        for (path, action) in [(&all, "again"), (&all, "delete"), (&all, "test"), (&entry, "test")] {
+            browser.press(path, action, json!({})).await.assert_status(404);
+        }
+        let body = json!({ "action": "clear", "password": serde_json::to_string(PASSWORD).unwrap() });
+        browser.send(app.post(&entry).json(body)).await.assert_status(404);
+        assert_eq!(list(&mut browser, LOG).await.len(), 3);
 
         // All of it takes the password, however lately it was typed.
         let answer = browser.press(&format!("{LOG}/card"), "clear", json!({})).await;
