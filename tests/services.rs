@@ -1,5 +1,6 @@
 //! The six services with an HTTP API: what each is asked, and what is made of its answers. The
-//! framework's own fake stands in for them; no service is contacted.
+//! framework's own fake stands in for them; no service is contacted. What only a connection can
+//! do, such as break, is tried with a server of the test's own.
 
 mod common;
 
@@ -9,7 +10,10 @@ use common::*;
 use laravel::http::client::{self, response};
 use laravel::mail::{self, Attachment, Message, resend};
 use otwdesign_admin::mail::{Reach, reaches_people};
+use otwdesign_mailer::{End, Failure, http};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 const KEY: &str = "k3y-of-the-service";
 
@@ -400,6 +404,64 @@ async fn a_services_no_is_told_by_its_number_and_its_words_stay_out() -> laravel
         let why = send("Hello").await.unwrap_err().to_string();
         assert!(why.contains("Resend"), "{why}");
         assert!(world.arrived().is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+/// A service on this machine that reads one request and then does what `answer` does.
+async fn service<F: Future<Output = ()> + Send + 'static>(
+    answer: impl FnOnce(TcpStream) -> F + Send + 'static,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut read = Vec::new();
+        while !read.ends_with(b"{}") {
+            assert!(stream.read_buf(&mut read).await.unwrap() > 0);
+        }
+        answer(stream).await;
+    });
+
+    format!("http://{address}/fly")
+}
+
+async fn asked(url: &str) -> Result<http::Answer, Failure> {
+    let request = http::client().post(url).json(json!({}));
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), http::ask("Pigeon post", request))
+        .await
+        .expect("it ends")
+}
+
+#[laravel::test]
+async fn an_answer_that_never_ends_is_read_up_to_a_limit() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        let url = service(async |mut stream| {
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+            stream.write_all(head).await.unwrap();
+            while stream.write_all(&[b' '; 8192]).await.is_ok() {}
+        })
+        .await;
+        assert_eq!(asked(&url).await?.status(), 200);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_connection_that_breaks_before_the_answer_leaves_it_open() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        let url = service(async |stream| drop(stream)).await;
+        assert_eq!(asked(&url).await.unwrap_err().end(), End::NotKnown);
+
+        // Nobody listens there any more, so nothing was handed over.
+        assert_eq!(asked(&url).await.unwrap_err().end(), End::NotNow);
 
         Ok(())
     })
