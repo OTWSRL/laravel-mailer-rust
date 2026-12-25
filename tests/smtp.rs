@@ -485,6 +485,12 @@ async fn a_file_named_by_an_address_is_fetched_from_the_public_internet_only() -
                     .header("Location", "/file.txt"),
             )
             .with(
+                "https://files.example.com/round",
+                laravel::http::client::response()
+                    .status(302)
+                    .header("Location", "/round"),
+            )
+            .with(
                 "https://files.example.com/file.txt",
                 laravel::http::client::response().body("what it holds"),
             )
@@ -495,6 +501,12 @@ async fn a_file_named_by_an_address_is_fetched_from_the_public_internet_only() -
             .to_string();
         assert!(why.contains("leads nowhere this site may go"), "{why}");
         http.assert_sent_count(1);
+        let why = export("https://files.example.com/round".to_owned())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("couldn't be fetched"), "{why}");
+        http.assert_sent_count(1 + 4);
         assert!(office.taken().is_empty());
 
         export("https://files.example.com/once".to_owned()).await?;

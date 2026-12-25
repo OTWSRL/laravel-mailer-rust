@@ -290,6 +290,34 @@ mod tests {
         }
     }
 
+    #[laravel::test]
+    async fn a_file_is_read_no_further_than_it_may_weigh() -> laravel::Result<()> {
+        let app = laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_config(|config, _| {
+                config.set(config::MailerConfig {
+                    take_over: true,
+                    hosts_inside: String::new(),
+                    ca_file: String::new(),
+                    timezone: "UTC".to_owned(),
+                    contents_mb: 500,
+                });
+            })
+            .create();
+        app.scope(async || {
+            let url = "https://files.example.com/file.txt";
+            let _http = laravel::http::client::fake()
+                .with(url, laravel::http::client::response().body("eleven byte"))
+                .prevent_stray_requests();
+            let weighs = async |most| file(url, most).await.map(|data| data.map(|data| data.len()));
+            assert_eq!(weighs(11).await.unwrap(), Some(11));
+            assert_eq!(weighs(10).await.unwrap(), None);
+
+            Ok(())
+        })
+        .await
+    }
+
     #[test]
     fn a_status_says_how_a_try_ended() {
         for (status, end) in [
