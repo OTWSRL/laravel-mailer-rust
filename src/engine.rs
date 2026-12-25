@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::letter::Letter;
 use crate::log::{self, Outcome, Status};
+use crate::notice;
 use crate::own;
 use crate::service::{End, Failure, Mailer, Offered, Settings};
 use crate::store::{self, Choices, Connection, State};
@@ -99,7 +100,13 @@ async fn send(email: &Email) -> laravel::Result<SentMessage> {
             test,
             known: known.take(),
             in_transaction: place.as_ref().is_some_and(log::Place::is_in_transaction),
-            is_first: is_word || test.is_some() || Private::marks(email),
+            rank: if is_word {
+                Rank::Word
+            } else if test.is_some() || Private::marks(email) {
+                Rank::First
+            } else {
+                Rank::Ordinary
+            },
             begun,
         };
         match work::to_its_end(delivery.run(place.take())).await? {
@@ -121,11 +128,19 @@ struct Delivery {
     /// The settings and connections, when they are known already: see [`store::settled`].
     known: Option<laravel::Result<Option<State>>>,
     in_transaction: bool,
-    /// Whether it goes before the ordinary mails: a private one, which somebody waits for; a test email,
-    /// with which a connection is mended; and the word that where mail goes was changed, which whoever
-    /// changed it could hold back with a flood of others.
-    is_first: bool,
+    rank: Rank,
     begun: Instant,
+}
+
+/// Which mails go before which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rank {
+    Ordinary,
+    /// A private one, which somebody waits for, and a test email, with which a connection is mended.
+    First,
+    /// The word that where mail goes was changed. It takes no place: whoever changed it could fill them all
+    /// with a flood of others, or with a server that never answers. A copy sends one of them at a time.
+    Word,
 }
 
 /// How it goes on with a mail.
@@ -174,6 +189,9 @@ impl Delivery {
                 ));
             }
         };
+        if self.rank != Rank::Word {
+            notice::beside_a_mail(&mailer, state.owed);
+        }
         let (email, choices) = (&self.email, &state.choices);
         let place = place.unwrap_or_default();
 
@@ -192,7 +210,7 @@ impl Delivery {
             }
         }
 
-        Next::Ended(through(&mailer, email, choices, &named, place, self.is_first, self.begun).await)
+        Next::Ended(through(&mailer, email, choices, &named, place, self.rank, self.begun).await)
     }
 }
 
@@ -227,13 +245,13 @@ async fn through(
     choices: &Choices,
     named: &[Named<'_>],
     place: log::Place,
-    is_first: bool,
+    rank: Rank,
     begun: Instant,
 ) -> laravel::Result<SentMessage> {
     let letter = Letter::new(email, sender(choices, email.from(), &laravel::config().mail.from));
     let turn = Turn {
         patience: patience(letter.weight().await, named.len(), begun.elapsed()),
-        is_first,
+        rank,
     };
 
     let mut tried = Vec::with_capacity(named.len());
@@ -284,8 +302,7 @@ async fn through(
 struct Turn {
     /// How long there is for it.
     patience: Duration,
-    /// Whether it goes before the ordinary mails, as in [`Delivery`].
-    is_first: bool,
+    rank: Rank,
 }
 
 /// One connection's turn. Its service is another's code: it may fail, take for ever or panic, and
@@ -296,28 +313,27 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
         .ok_or_else(|| Failure::not_now("The connection the mail settings name isn't there any more."))?;
     let (service, settings) = connection.ready(mailer).map_err(|why| Failure::not_now(why.said()))?;
     let end = tokio::time::Instant::now() + turn.patience;
-    let _place = mailer
-        .gates()
-        .place(
-            connection.id,
-            service.at_once(&settings),
-            turn.is_first,
-            turn.patience / 2,
-        )
-        .await
-        .ok_or_else(|| {
+    let _place = if turn.rank == Rank::Word {
+        None
+    } else {
+        let places = service.at_once(&settings);
+        let is_first = turn.rank == Rank::First;
+        let place = mailer.gates().place(connection.id, places, is_first, turn.patience / 2);
+
+        Some(place.await.ok_or_else(|| {
             Failure::busy(format!(
                 "{} sends as many emails as it takes at once, and this one waited in vain.",
                 service.label
             ))
-        })?;
+        })?)
+    };
 
     loop {
         let failure = match once(&service, &settings, letter, turn, end).await {
             Ok(sent) => return Ok(sent),
             Err(failure) => failure,
         };
-        if !(failure.is_busy() && turn.is_first) || tokio::time::Instant::now() + PAUSE * 2 > end {
+        if !(failure.is_busy() && turn.rank != Rank::Ordinary) || tokio::time::Instant::now() + PAUSE * 2 > end {
             return Err(failure
                 .without(letter.subject())
                 .without_secrets(service.secrets_in(&settings)));
@@ -338,7 +354,7 @@ async fn once(
     let sending = AssertUnwindSafe(async { service.send(settings, letter).await }).catch_unwind();
     let mut sending = std::pin::pin!(sending);
     let mut ended = tokio::time::timeout_at(end, &mut sending).await;
-    if ended.is_err() && letter.is_out() && !turn.is_first {
+    if ended.is_err() && letter.is_out() && turn.rank != Rank::First {
         // The service has the mail and says nothing. Whoever waits for a code gets it from the backup
         // now, though it may come twice. For any other mail the answer is worth more.
         ended = tokio::time::timeout_at(begun + LONGEST_TRY, &mut sending).await;

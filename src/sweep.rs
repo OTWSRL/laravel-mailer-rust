@@ -1,5 +1,6 @@
 //! What ends: the log's old entries, all of them after "Delete all", those of a deleted user, and
-//! the marks of the limits per person.
+//! the marks of the limits per person. Beside it, who manages users is written down, and whoever is
+//! still owed the word about a change is told.
 //!
 //! It runs once a day by the application's scheduler, with one mail in a hundred, and after what
 //! asks for it. Each statement takes a stretch of ids and no list of them, and each stretch is a
@@ -18,7 +19,7 @@ use otwdesign_admin::{AdminUser, transaction_within};
 use crate::log::{self, CONTENTS, LOG, lowered};
 use crate::service::Mailer;
 use crate::store::{self, now};
-use crate::{config, presses};
+use crate::{config, notice, presses};
 
 const FORGET: &str = "mailer_forget";
 
@@ -109,6 +110,7 @@ pub(crate) fn in_the_background() {
 /// Deletes what has to go, and says how many entries that were.
 pub(crate) async fn sweep() -> laravel::Result<u64> {
     presses::sweep().await?;
+    laravel::resolve::<Mailer>().await?.looks().await?;
     let forgotten = forget_all().await?;
     let choices = store::state(None).await?.choices;
     let old = now() - (choices.days.clamp(1, store::MOST_DAYS) * 24).hours();
@@ -128,6 +130,8 @@ pub(crate) async fn sweep() -> laravel::Result<u64> {
     } else {
         forget_contents().await?;
     }
+    // Last, for a mail server may keep it waiting.
+    notice::tell_all().await?;
 
     Ok(forgotten + gone)
 }

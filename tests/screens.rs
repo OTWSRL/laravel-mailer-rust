@@ -5,6 +5,7 @@ mod common;
 use common::*;
 use laravel::db::{self, col, values};
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use otwdesign_mailer::{MANAGE_MAIL, READ_MAIL_LOG};
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
@@ -891,6 +892,7 @@ async fn the_settings_are_kept_as_they_are_typed() -> laravel::Result<()> {
         );
 
         // The backup is told of by the connections as they were: this one through Coop.
+        app.travel(5.minutes());
         browser
             .save(SETTINGS, PASSWORD, &[("main", &backup), ("backup", "")])
             .await;
@@ -949,13 +951,17 @@ async fn whoever_changes_where_mail_goes_is_told_the_way_it_went() -> laravel::R
             ("Coop", &vec!["ada@example.test".to_owned()])
         );
         assert!(
-            arrived[0].text.contains("the main connection “Coop 2”"),
+            arrived[0].text.contains(&format!(
+                "the main connection: what was typed for it (connection {coop}, Pigeon post)"
+            )),
             "{}",
             arrived[0].text
         );
         send("Now").await?;
         assert_eq!(world.brought_by(), ["Eves"]);
 
+        // The next word waits until five minutes after the last.
+        app.travel(5.minutes());
         browser.save(SETTINGS, PASSWORD, &[("stopped", "1")]).await;
         until(async || !world.state().arrived.is_empty()).await;
         assert_eq!(
@@ -1001,14 +1007,12 @@ async fn everybody_who_manages_users_is_told_and_switching_mail_off_first_hides_
             assert_eq!(to, ["ada@example.test", "bo@example.test"], "{about}");
             // The old way, which is Barn's only once it was changed.
             let by = if nth < 2 { "Coop" } else { "Barn" };
-            for (one, who) in arrived
-                .iter()
-                .zip(["somebody signed in as you", "Ada (ada@example.test)"])
-            {
+            for (one, who) in arrived.iter().zip(["somebody signed in as you", "- ada@example.test"]) {
                 assert_eq!(one.by, by);
                 assert!(one.text.contains(about) && one.text.contains(who), "{}", one.text);
                 assert!(one.text.contains("Acme Site"), "{}", one.text);
             }
+            app.travel(5.minutes());
         }
 
         // One of them can't be reached: the others are told all the same.
@@ -1062,7 +1066,7 @@ async fn the_word_to_the_managers_and_a_test_wait_behind_no_flood() -> laravel::
         for mail in crowd {
             let _ = mail.await;
         }
-        let is_word = |one: &&common::Arrived| one.text.contains("changed how Acme Site");
+        let is_word = |one: &&common::Arrived| one.text.contains("How Acme Site");
         let told = world.arrived().iter().filter(is_word).count();
         assert_eq!(told, 2, "it waited in vain");
 

@@ -139,6 +139,8 @@ pub struct Outside {
     pub room: Option<usize>,
     /// How many are out from a loft that is crowded, and the most there were.
     pub out: (usize, usize),
+    /// A sender the pigeons carry nothing for.
+    pub unwanted: Option<String>,
 }
 
 pub type Meanwhile = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, laravel::Result<()>> + Send>;
@@ -286,6 +288,9 @@ impl Service for Pigeons {
         if let Some(meanwhile) = meanwhile {
             meanwhile().await.expect("what happens meanwhile works");
         }
+        if self.0.state().unwanted.as_deref() == Some(letter.from().email()) {
+            return Err(Failure::not_now("The pigeons don't know this sender."));
+        }
         match mood {
             Mood::Well => {}
             Mood::Refuses => {
@@ -378,10 +383,15 @@ pub fn without(world: &World) -> ApplicationBuilder {
 /// The same with this package, in a database called `name` that is this test's alone and that many
 /// connections can use at once. It stays there afterwards, and is emptied when the test runs again.
 pub async fn apart(world: &World, name: &str, build: impl Fn(ApplicationBuilder) -> ApplicationBuilder) -> Application {
-    let app = build(installed(host(world, &database_called(name)), world)).create();
+    let app = another(world, name, build);
     app.command("migrate:fresh --force").await.assert_successful();
 
     app
+}
+
+/// Another copy of the application of [`apart`], beside it or after it.
+pub fn another(world: &World, name: &str, build: impl Fn(ApplicationBuilder) -> ApplicationBuilder) -> Application {
+    build(installed(host(world, &database_called(name)), world)).create()
 }
 
 /// The address of another database on the server the tests run on, or of another file.

@@ -13,6 +13,7 @@ use otwdesign_admin::Field;
 
 use crate::gate::Gates;
 use crate::letter::Letter;
+use crate::notice::Notices;
 use crate::readers::Readers;
 use crate::secret;
 use crate::sweep::Turns;
@@ -420,7 +421,7 @@ impl Problem {
     }
 }
 
-type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub(crate) type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// What of a [`Service`] runs while the application does.
 trait Works: Send + Sync {
@@ -537,6 +538,9 @@ pub struct Mailer {
     gates: Gates,
     lanes: Lanes,
     readers: Readers,
+    notices: Notices,
+    /// Writes down who manages users: the provider alone knows the application's user type.
+    looks: Option<fn() -> Pending<'static, laravel::Result<()>>>,
 }
 
 /// The places for what is asked of the database on a mail's way, so that a table that is held keeps
@@ -590,6 +594,21 @@ impl Mailer {
     /// The places to read the log at.
     pub(crate) const fn readers(&self) -> &Readers {
         &self.readers
+    }
+
+    /// The words that are owed to the managers.
+    pub(crate) const fn notices(&self) -> &Notices {
+        &self.notices
+    }
+
+    pub(crate) fn look_with(&mut self, looks: fn() -> Pending<'static, laravel::Result<()>>) {
+        self.looks = Some(looks);
+    }
+
+    /// Writes down who manages users now.
+    pub(crate) fn looks(&self) -> Pending<'static, laravel::Result<()>> {
+        self.looks
+            .map_or_else(|| Box::pin(async { Ok(()) }) as _, |looks| looks())
     }
 
     /// The services, in the order they were added.

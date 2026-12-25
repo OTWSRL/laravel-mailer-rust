@@ -5,8 +5,9 @@ use laravel::console::{Command, Console, clap};
 use laravel::db::values;
 use otwdesign_admin::mail::{Reach, mailer_reaches_people};
 
-use crate::config;
+use crate::config::{self, Behind};
 use crate::names::MAILER;
+use crate::notice;
 use crate::service::Mailer;
 use crate::store::{self, now};
 use crate::sweep;
@@ -78,11 +79,14 @@ pub(crate) struct Own;
 
 impl Command for Own {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let set_up = store::state(None).await?.was_set_up();
         let changed = store::settings_row()
             .update(values! {
                 main_id: None::<i64>,
                 backup_id: None::<i64>,
                 stopped: false,
+                // It stays a site that sent mail: nobody comes in without a code because none goes out.
+                set_up: set_up,
                 changed_at: now(),
             })
             .await?;
@@ -91,17 +95,14 @@ impl Command for Own {
             return Ok(1);
         }
         tracing::info!("Email: the application's own mailer was put back from the console");
-        // What sends without the connections: the mailer behind them, or the default one where they
-        // were never put in front of it.
-        let default = laravel::config().mail.default.clone();
-        let own = config::own().map(|own| (own.called, own.name));
-        let Some((own, name)) = own.or((default != MAILER).then(|| (default.clone(), default))) else {
+        let Some(own) = config::without_connections() else {
             console.warn(
                 "No connection is chosen any more, and the application names no mailer of its own: MAIL_MAILER is \
                  `connections`. Set MAIL_MAILER to a mailer that sends and start the application again.",
             );
             return Ok(1);
         };
+        let Behind { called: own, name } = own;
         console.success(format!("Mail goes through the application's own mailer `{own}` again."));
         match mailer_reaches_people(&name).await {
             Reach::People => {}
@@ -112,6 +113,12 @@ impl Command for Own {
             Reach::CantTell => console.warn(format!(
                 "Whether `{own}` reaches people can't be told now. The application's log says why."
             )),
+        }
+        if set_up && !mailer_reaches_people(MAILER).await.is_people() {
+            console.line(
+                "Whoever needs a code to sign in is still asked for one. With two-step sign-in, OTP_DISABLED=true in the \
+                 environment and a restart let everybody in on their password until it is taken out again.",
+            );
         }
 
         Ok(0)
@@ -135,9 +142,11 @@ impl Command for Clean {
     }
 }
 
-/// Delete every entry of the email log that names an address.
+/// Delete every entry of the email log that names an address, and what else is kept of it.
 ///
-/// For somebody who asks for what is kept about them. A deleted user's entries go by themselves.
+/// For somebody who asks for what is kept about them. A deleted user's entries go by themselves. The address
+/// of somebody who managed users is kept for a month after that, to tell them when somebody changes where the
+/// site's mail goes: this lets it go at once.
 #[derive(clap::Parser)]
 #[command(name = "mailer:forget")]
 pub(crate) struct Forget {
@@ -152,6 +161,7 @@ impl Command for Forget {
             console.error("Name a whole email address, such as ada@example.com. Nothing was deleted.");
             return Ok(1);
         }
+        notice::forget(std::iter::once(address)).await?;
         let gone = sweep::forget(std::iter::once(address)).await?;
         console.success(deleted(gone));
 

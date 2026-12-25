@@ -22,7 +22,8 @@ pub(crate) struct Reaches;
 
 impl MailCheck for Reaches {
     /// Yes when the main connection or its backup has all it needs. While no connection is chosen it is
-    /// what the application's own mailer says. Everything else is a failure, which is neither yes nor no.
+    /// what the application's own mailer says, but for a no where one was ever chosen. Everything else is a
+    /// failure, which is neither yes nor no.
     async fn reaches_people(&self) -> laravel::Result<bool> {
         let Some(state) = store::settled(None).await? else {
             return own().await;
@@ -33,7 +34,16 @@ impl MailCheck for Reaches {
             ));
         }
         if state.choices.main.is_none() {
-            return own().await;
+            let reaches = own().await?;
+            // A site that had a connection and has none now isn't one that was never set up. People got their
+            // codes by it, and nobody may come in without one because somebody took it away.
+            if !reaches && state.was_set_up() {
+                return Err(laravel::Error::msg(
+                    "no connection is chosen in the mail settings any more, and the application's own mailer reaches \
+                     nobody, so no email goes out at the moment",
+                ));
+            }
+            return Ok(reaches);
         }
         let mailer = laravel::resolve::<Mailer>().await?;
         let is_ready = [state.choices.main, state.choices.backup]

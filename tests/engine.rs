@@ -374,6 +374,37 @@ async fn an_application_can_pick_the_way_by_hand() -> laravel::Result<()> {
     .await
 }
 
+/// A site that never sent a mail lets people in who can't be sent a code, or nobody could set its mail up. One
+/// whose connection was taken away is no such site: there people had their codes.
+#[laravel::test]
+async fn a_connection_that_is_taken_away_again_opens_no_door() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("MAIL_MAILER", "log").create();
+    app.scope(async || {
+        assert_eq!(reaches_people().await, Reach::Nobody, "a new site");
+        let ada = account("Ada", "administrator").await?;
+        let coop = loft("Coop").await?;
+        assert_eq!(reaches_people().await, Reach::Nobody, "a connection nobody chose");
+        let mut browser = Browser::of(&app, &ada).await;
+        let settings = "/admin/settings/email";
+        browser.save(settings, PASSWORD, &[("main", &coop.to_string())]).await;
+        assert_eq!(said(browser.last()), "");
+        assert_eq!(reaches_people().await, Reach::People);
+        browser.save(settings, PASSWORD, &[("main", "")]).await;
+        assert_eq!(said(browser.last()), "");
+        assert_eq!(reaches_people().await, Reach::CantTell, "chosen no more");
+
+        choose(Some(coop), None).await?;
+        let own = app.command("mailer:own").await;
+        own.assert_successful();
+        assert!(own.output().contains("still asked for one"), "{}", own.output());
+        assert_eq!(reaches_people().await, Reach::CantTell, "put back from the console");
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn an_own_mailer_that_comes_round_to_the_connections_ends() -> laravel::Result<()> {
     let world = World::default();

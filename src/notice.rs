@@ -1,0 +1,603 @@
+//! The word to everybody who manages users about a change to where this site's mail goes, by the way it
+//! went before.
+//!
+//! Whoever takes over a manager's session and turns the site's mail to themselves receives every
+//! password link from then on. The one whose session it was is the last who would tell the others, so
+//! each manager gets a mail about it, by the old way, which the new settings can't stop. That mail is
+//! worth as much as its weakest moment, so nothing of it hangs on one:
+//!
+//! - **It is owed, and written down with the change itself,** in the same transaction: the change and
+//!   the way mail went before it ([`CHANGES`]). A mail server that is out, a service whose day is used up
+//!   and an application that is stopped put it off. It is tried again for three days, by whichever copy
+//!   of the application comes to it.
+//! - **It goes to who managed users before, too** ([`MANAGERS`]). Otherwise whoever changes the others'
+//!   addresses or takes their role away first would be the only one to hear.
+//! - **It stands in no line** with the site's other mail, which whoever changed something may fill.
+//! - **It holds nobody's own words,** no name of a connection and no name of a person: it comes from the
+//!   site itself, and whoever changed something would have a letter to every manager to write.
+//! - **It comes once for the changes of five minutes,** so that nobody can fill the managers' mailboxes
+//!   with it.
+
+use laravel::container::Inject;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
+
+use futures_util::FutureExt;
+use laravel::db::{self, Builder, col, values};
+use laravel::mail::{self, Message};
+use laravel::time::{Timestamp, ToSpan};
+use otwdesign_admin::mail::{Reach, mailer_reaches_people, managers};
+use otwdesign_admin::{AdminUser, Person, transaction_within};
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
+
+use crate::log::lowered;
+use crate::names::MAILER;
+use crate::service::{Mailer, in_a_line};
+use crate::store::{self, State, now};
+use crate::sweep::HOLDS;
+use crate::{config, engine, when, work};
+
+/// Who manages users, and who did until lately.
+const MANAGERS: &str = "mailer_managers";
+/// The changes that somebody hasn't heard of yet.
+const CHANGES: &str = "mailer_changes";
+
+/// How long somebody who manages users no more is still told, in days.
+const KNOWN_FOR: i64 = 30;
+
+/// How long after a word the next one waits, for the changes that come meanwhile, in minutes.
+const COLLECTED: i64 = 5;
+
+/// How long whoever tells somebody has them alone, in minutes: longer than any mail takes by both ways.
+const CLAIMED: i64 = 3;
+
+/// How long the word is put off when it couldn't be brought, in minutes, one time after the other. From
+/// then on it is the last of them.
+const PUT_OFF: [i64; 6] = [1, 5, 15, 60, 240, 480];
+
+/// From which try on the word goes today's way as well. Whoever changed something may have done so because
+/// the way before was broken. But it doesn't count as told: today's way may be somebody else's.
+const BESIDES: i64 = 3;
+
+/// How long a word is tried, in days.
+const TRIED_FOR: i64 = 3;
+
+/// How many people one look at the table brings.
+const FEW: u64 = 20;
+
+/// How many ways before are kept at most. One for each change is what an ordinary site has; whoever saves a
+/// thousand times fills no disk with them.
+const WAYS: u64 = 50;
+
+/// How many different changes, and how many people who made them, one mail names.
+const NAMED: u64 = 200;
+
+/// How often each copy of the application looks who manages users while it sends mail, in seconds.
+const LOOKS: i64 = 600;
+
+/// The longest a copy waits before it looks again whether somebody can be told, in seconds.
+const LONGEST_WAIT: i64 = 600;
+
+/// What this copy of the application does about the words that are owed.
+pub(crate) struct Notices {
+    /// Whether a task of this copy is at it, which sleeps between two tries.
+    is_at_it: AtomicBool,
+    /// Wakes that task: a word was written down.
+    owed: Notify,
+    /// When this copy last looked who manages users, in seconds since 1970.
+    looked: AtomicI64,
+}
+
+impl Default for Notices {
+    fn default() -> Self {
+        Self {
+            is_at_it: AtomicBool::new(false),
+            owed: Notify::new(),
+            looked: AtomicI64::new(i64::MAX),
+        }
+    }
+}
+
+/// The task ended, or broke down: the next word finds another.
+struct AtIt<'a>(&'a AtomicBool);
+
+impl Drop for AtIt<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(db::FromRow)]
+struct Known {
+    id: i64,
+    address: String,
+    seen_at: Timestamp,
+    told: i64,
+    told_besides: i64,
+    tries: i64,
+    sender: Option<String>,
+}
+
+/// The changes that somebody hasn't heard of.
+struct Unheard {
+    first: i64,
+    /// When the first of them was made, and the last.
+    from: Timestamp,
+    to: Timestamp,
+    /// Whoever made them, by their addresses.
+    by: BTreeSet<String>,
+    /// What they were about.
+    about: Vec<String>,
+}
+
+/// Which way a word goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Before,
+    Today,
+}
+
+/// Writes down that the managers have to hear of a change, inside the transaction that makes it, and tells
+/// them once it is kept. `before` is how mail stood before, and `about` each thing that was changed, in words
+/// of ours.
+pub(crate) async fn after<U: AdminUser>(by: &Person, mut before: State, about: Vec<&str>) -> laravel::Result<()> {
+    // "Do not send any email" holds back everything but this: it would be the first thing to switch on.
+    before.choices.stopped = false;
+    let mut people = addresses::<U>().await?;
+    people.insert(mark(by.email()), by.email().to_owned());
+    let is_kept = db::table(CHANGES).use_write_connection().count().await? < WAYS;
+    let mut way = if is_kept {
+        Some(serde_json::to_string(&before)?)
+    } else {
+        None
+    };
+    let (mut first, mut id) = (None, 0);
+    for about in about {
+        id = db::table(CHANGES)
+            .insert_get_id(
+                values! {
+                    by_address: in_a_line(by.email()),
+                    about: about,
+                    // Of several that were made together the first has it.
+                    before: way.take(),
+                    created_at: now(),
+                },
+                "id",
+            )
+            .await?;
+        first.get_or_insert(id);
+    }
+    let Some(first) = first else {
+        return Ok(());
+    };
+    // First this row, then the managers': whoever else writes several of those does it in this order.
+    store::settings_row().update(values! { owed: id }).await?;
+    // Everybody who is known is told of it, those of now and those from before.
+    remember(people, first - 1).await?;
+    let mailer = laravel::resolve::<Mailer>().await?;
+
+    db::after_commit(async move || {
+        begin(&mailer);
+        Ok(())
+    })
+    .await
+}
+
+/// Those who manage users now, by the hash of their address.
+async fn addresses<U: AdminUser>() -> laravel::Result<BTreeMap<String, String>> {
+    let people = managers::<U>().await?;
+
+    Ok(people
+        .iter()
+        .map(|person| (mark(person.email()), person.email().to_owned()))
+        .filter(|(_, address)| address.contains('@'))
+        .collect())
+}
+
+fn mark(address: &str) -> String {
+    let hash = Sha256::digest(lowered(address).as_bytes());
+
+    hash.iter().fold(String::with_capacity(64), |mut mark, byte| {
+        let _ = write!(mark, "{byte:02x}");
+        mark
+    })
+}
+
+/// Writes down that `people` manage users now. Those who weren't known yet have heard of every change up
+/// to `told`.
+async fn remember(people: BTreeMap<String, String>, told: i64) -> laravel::Result<()> {
+    let marks: Vec<String> = people.keys().cloned().collect();
+    let theirs = db::table(MANAGERS)
+        .filter(col("mark").is_in(marks))
+        .use_write_connection();
+    let at = now();
+    theirs.clone().update(values! { seen_at: at }).await?;
+    let known: Vec<String> = theirs.pluck("mark").await?;
+    let new: Vec<db::Values> = people
+        .into_iter()
+        .filter(|(mark, _)| !known.contains(mark))
+        .map(|(mark, address)| values! { mark: mark, address: address, seen_at: at, told: told, next_at: at })
+        .collect();
+    if !new.is_empty() {
+        db::table(MANAGERS).insert_or_ignore(new).await?;
+    }
+
+    Ok(())
+}
+
+/// Writes down who manages users now, and lets go who did a month ago.
+pub(crate) async fn look<U: AdminUser>() -> laravel::Result<()> {
+    let people = addresses::<U>().await?;
+    transaction_within(HOLDS, async move |_| {
+        // Behind the same row as a change, so that neither waits for the other in a circle.
+        let owed: Option<Option<i64>> = store::settings_row().lock_for_update().value("owed").await?;
+        // Whoever is new has heard of nothing, and is owed nothing: they came after the change.
+        remember(people, owed.flatten().unwrap_or(0)).await
+    })
+    .await?;
+    db::table(MANAGERS)
+        .filter(col("seen_at").le(forgotten()))
+        .delete()
+        .await?;
+
+    Ok(())
+}
+
+/// Whoever managed users before this is told no more.
+fn forgotten() -> Timestamp {
+    now() - (KNOWN_FOR * 24).hours()
+}
+
+/// Forgets these addresses.
+pub(crate) async fn forget(addresses: impl Iterator<Item = &str>) -> laravel::Result<()> {
+    let marks: Vec<String> = addresses.map(mark).collect();
+    if !marks.is_empty() {
+        db::table(MANAGERS).filter(col("mark").is_in(marks)).delete().await?;
+    }
+
+    Ok(())
+}
+
+/// With each mail that goes: tells whoever is owed a word, `owed` says whether somebody is, and looks now
+/// and then who manages users. Nobody waits for either, and mostly there is nothing to do.
+pub(crate) fn beside_a_mail(mailer: &Inject<Mailer>, owed: Option<i64>) {
+    let notices = mailer.notices();
+    if owed.is_some() && !notices.is_at_it.load(Ordering::Acquire) {
+        begin(mailer);
+    }
+    let at = now().as_second();
+    let looked = notices.looked.load(Ordering::Acquire);
+    // The first mail only sets the clock: a copy that lives for a mail or two has nothing to add.
+    if looked == i64::MAX || at - looked >= LOOKS {
+        let is_mine = notices
+            .looked
+            .compare_exchange(looked, at, Ordering::AcqRel, Ordering::Acquire);
+        if is_mine.is_ok() && looked != i64::MAX {
+            let looking = mailer.looks();
+            // Refused while the application stops.
+            let _ = laravel::task::background(looking);
+        }
+    }
+}
+
+/// Has a task of this copy tell whoever is owed a word, now and until nobody is.
+fn begin(mailer: &Inject<Mailer>) {
+    let mailer = mailer.clone();
+    mailer.notices().owed.notify_one();
+    if mailer.notices().is_at_it.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Not the application's own work: that would have its end wait for the next try, hours away.
+    drop(laravel::task::spawn(async move {
+        let notices = mailer.notices();
+        loop {
+            let at_it = AtIt(&notices.is_at_it);
+            while let Some(wait) = until_the_next().await {
+                let _ = tokio::time::timeout(wait, notices.owed.notified()).await;
+            }
+            drop(at_it);
+            // One that was written down between the last look and here found this task at it.
+            let is_asked = notices.owed.notified().now_or_never().is_some();
+            if !is_asked || notices.is_at_it.swap(true, Ordering::AcqRel) {
+                break;
+            }
+        }
+    }));
+}
+
+/// Tells everybody whose turn it is, and says how long there is to wait for the next of them, or `None`
+/// when nobody is owed anything.
+async fn until_the_next() -> Option<Duration> {
+    let told = work::to_its_end(tell_all()).await.and_then(|told| told);
+    let seconds = match told {
+        Ok(None) => return None,
+        Ok(Some(next)) => (next.as_second() - now().as_second()).clamp(1, LONGEST_WAIT),
+        Err(error) => {
+            tracing::error!(
+                error = format!("{error:#}"),
+                "Email: whether somebody who manages users is to be told of a change can't be read"
+            );
+            60
+        }
+    };
+
+    Some(Duration::from_secs(seconds.unsigned_abs()))
+}
+
+/// Those who haven't heard of the change `newest` yet, or of one before it.
+fn owing(newest: i64) -> Builder {
+    db::table(MANAGERS)
+        .filter(col("told").lt(newest))
+        .filter(col("seen_at").gt(forgotten()))
+        .use_write_connection()
+}
+
+/// Tells everybody whose turn it is. Says when the next one's is, or `None` when nobody is owed a word.
+pub(crate) async fn tell_all() -> laravel::Result<Option<Timestamp>> {
+    let Some(newest) = store::settings_row().value::<Option<i64>>("owed").await?.flatten() else {
+        return Ok(None);
+    };
+    loop {
+        let due: Vec<Known> = owing(newest)
+            .filter(col("next_at").le(now()))
+            .select(["id", "address", "seen_at", "told", "told_besides", "tries", "sender"])
+            // Whoever is known longest first: whoever makes managers of a thousand strangers puts them behind.
+            .order_by(col("id").asc())
+            .limit(FEW)
+            .get()
+            .await?;
+        if due.is_empty() {
+            break;
+        }
+        // One after the other: they take no place at the connection, and it has one that is kept free of
+        // the ordinary mails.
+        for one in &due {
+            tell(one, newest).await?;
+        }
+    }
+    let next: Option<Timestamp> = owing(newest)
+        .order_by(col("next_at").asc())
+        .limit(1)
+        .value("next_at")
+        .await?;
+    if next.is_some() {
+        return Ok(next);
+    }
+    let is_newest = transaction_within(HOLDS, async move |_| {
+        let ended = store::settings_row()
+            .filter(col("owed").eq(newest))
+            .update(values! { owed: None::<i64> })
+            .await?;
+        db::table(CHANGES).filter(col("id").le(newest)).delete().await?;
+
+        Ok(ended > 0)
+    })
+    .await?;
+
+    // Another change was made meanwhile.
+    Ok((!is_newest).then(now))
+}
+
+/// Tells one of them of what they haven't heard, unless somebody else is at it.
+async fn tell(one: &Known, newest: i64) -> laravel::Result<()> {
+    let row = || db::table(MANAGERS).filter(col("id").eq(one.id));
+    let is_mine = row()
+        .filter(col("told").eq(one.told))
+        .filter(col("tries").eq(one.tries))
+        .update(values! { tries: one.tries + 1, next_at: now() + CLAIMED.minutes() })
+        .await?;
+    if is_mine == 0 {
+        return Ok(());
+    }
+    let Some(changes) = unheard(one.told, newest).await? else {
+        row().update(values! { told: newest, tries: 0 }).await?;
+        return Ok(());
+    };
+    let is_told = async |up_to: i64| {
+        row()
+            .update(values! { told: up_to, tries: 0, next_at: now() + COLLECTED.minutes() })
+            .await
+    };
+    let went_with = async |sender: &str| row().update(values! { sender: sender }).await;
+    let message = |way| message(one, &changes, way);
+    let today = || (laravel::config().mail.default.clone(), None);
+
+    let went = match way_before(changes.first).await? {
+        Some((mailer, mut before)) => {
+            let choices = &mut before.choices;
+            if let Some(sender) = sender_of(one, &choices.from_address) {
+                (choices.from_address, choices.from_name) = (sender, String::new());
+            }
+            let sender = choices.from_address.clone();
+            let went = goes((mailer, Some(before)), &one.address, message(Way::Before)).await;
+            if went && one.sender.as_ref() != Some(&sender) {
+                went_with(&sender).await?;
+            }
+            went
+        }
+        // Mail never reached anybody before, so there is no better way than today's.
+        None => goes(today(), &one.address, message(Way::Today)).await,
+    };
+    if went {
+        is_told(newest).await?;
+        return Ok(());
+    }
+    if one.tries + 1 >= BESIDES && one.told_besides < newest && goes(today(), &one.address, message(Way::Today)).await {
+        row().update(values! { told_besides: newest }).await?;
+    }
+    let old = now() - (TRIED_FOR * 24).hours();
+    let given_up: Option<i64> = db::table(CHANGES)
+        .filter(col("id").between(changes.first, newest))
+        .filter(col("created_at").lt(old))
+        .max("id")
+        .await?;
+    if let Some(given_up) = given_up {
+        tracing::error!(
+            manager = one.id,
+            change = given_up,
+            "Email: for {TRIED_FOR} days somebody who manages users couldn't be told, by the way email went before, that \
+             where this site's email goes was changed. It isn't tried any more"
+        );
+        is_told(given_up).await?;
+        return Ok(());
+    }
+    let tries = usize::try_from(one.tries).unwrap_or(usize::MAX);
+    let wait = PUT_OFF.get(tries).or(PUT_OFF.last()).copied().unwrap_or(1);
+    row().update(values! { next_at: now() + wait.minutes() }).await?;
+    tracing::warn!(
+        manager = one.id,
+        "Email: somebody who manages users couldn't be told by email yet that where this site's email goes was \
+         changed. It is tried again in {wait} minutes"
+    );
+
+    Ok(())
+}
+
+/// What was changed after the change `told`, up to `newest`.
+async fn unheard(told: i64, newest: i64) -> laravel::Result<Option<Unheard>> {
+    #[derive(db::FromRow)]
+    struct When {
+        id: i64,
+        created_at: Timestamp,
+    }
+
+    let changes = || {
+        db::table(CHANGES)
+            .filter(col("id").gt(told))
+            .filter(col("id").le(newest))
+            .use_write_connection()
+    };
+    let when = changes().select(["id", "created_at"]).limit(1);
+    let first: Option<When> = when.clone().order_by(col("id").asc()).first().await?;
+    let last: Option<When> = when.order_by(col("id").desc()).first().await?;
+    let Some((first, last)) = first.zip(last) else {
+        return Ok(None);
+    };
+    // Each of them once, however often it was made: whoever makes many small ones hides no other behind them.
+    let by: Vec<String> = changes().distinct().limit(NAMED).pluck("by_address").await?;
+    let about: Vec<String> = changes()
+        .distinct()
+        .order_by(col("about").asc())
+        .limit(NAMED)
+        .pluck("about")
+        .await?;
+
+    Ok(Some(Unheard {
+        first: first.id,
+        from: first.created_at,
+        to: last.created_at,
+        by: by.into_iter().collect(),
+        about,
+    }))
+}
+
+/// Another sender than the settings named before the change, when the word didn't go with that one. A server
+/// takes no mail from an address it doesn't know, and whoever is about to change the connection could name
+/// one first. So the tries take turns: the sender of then, the one the last word went with, the
+/// application's own.
+fn sender_of(one: &Known, of_then: &str) -> Option<String> {
+    let mut others: Vec<&str> = one.sender.iter().map(String::as_str).chain([""]).collect();
+    others.retain(|other| *other != of_then);
+    others.dedup();
+    let turn = usize::try_from(one.tries).unwrap_or(0) % (others.len() + 1);
+
+    turn.checked_sub(1).map(|nth| others[nth].to_owned())
+}
+
+/// The mailer the site's mail went through before a change, and how it stood, or `None` when that brought
+/// mail to nobody, as on a new site.
+async fn way_before(change: i64) -> laravel::Result<Option<(String, State)>> {
+    let written: Option<String> = db::table(CHANGES)
+        .filter(col("id").le(change))
+        .filter(col("before").is_not_null())
+        .use_write_connection()
+        .order_by(col("id").desc())
+        .limit(1)
+        .value("before")
+        .await?;
+    let Some(before) = written.and_then(|written| serde_json::from_str::<State>(&written).ok()) else {
+        return Ok(None);
+    };
+    if before.choices.main.is_some() {
+        return Ok(Some((MAILER.to_owned(), before)));
+    }
+    let Some(own) = config::without_connections() else {
+        return Ok(None);
+    };
+    let reaches = mailer_reaches_people(&own.name).await;
+
+    Ok((reaches != Reach::Nobody).then_some((own.name, before)))
+}
+
+/// Whether the mail went that way.
+async fn goes((mailer, before): (String, Option<State>), address: &str, message: Message) -> bool {
+    let sending = async { mail::mailer(&mailer).to(address).send(message).await };
+    let sent = match before {
+        Some(before) => engine::as_before(before, sending).await,
+        None => sending.await,
+    };
+
+    sent.is_ok()
+}
+
+/// What they read. It holds no word that somebody chose but the addresses of those who made the changes.
+fn message(one: &Known, changes: &Unheard, way: Way) -> Message {
+    let app = &laravel::config().app;
+    let site = in_a_line(&app.name);
+    let (from, to) = (when::shown(changes.from), when::shown(changes.to));
+    let at = if from == to {
+        format!("on {from}")
+    } else {
+        format!("between {from} and {to}")
+    };
+    let mut text = format!("How {site} ({}) sends its email was changed {at}.\n\n", app.url);
+    let own = lowered(&one.address);
+    let is_theirs = changes.by.iter().all(|by| lowered(by) == own);
+    // Whoever manages users no more is told that something was changed, and not by whom or what.
+    let is_manager = one.seen_at >= changes.from;
+    if is_manager {
+        text.push_str("What was changed:\n");
+        for about in &changes.about {
+            let _ = writeln!(text, "- {about}");
+        }
+        text.push_str("\nWho changed it:\n");
+        for by in &changes.by {
+            let _ = if lowered(by) == own {
+                writeln!(text, "- somebody signed in as you ({by})")
+            } else {
+                writeln!(text, "- {by}")
+            };
+        }
+        text.push('\n');
+    }
+    let why = match (is_manager, is_theirs) {
+        (true, true) => {
+            "If that was you, there is nothing to do.\n\nIf it wasn't, choose a new password now and tell whoever runs \
+             the site"
+        }
+        (true, false) => {
+            "You get this because you manage the users of the site. If you know of it, there is nothing to do.\n\nIf \
+             you don't, ask them, and not by email. If it wasn't them, look at Email, Settings, give their account a \
+             new password and tell whoever runs the site"
+        }
+        (false, _) => {
+            "You get this because you managed the users of the site until lately. If you know why you don't any more, \
+             there is nothing to do.\n\nIf you don't, tell whoever runs the site, and not by email"
+        }
+    };
+    let which = match way {
+        Way::Before => "This email went the way the site's email went before the change.",
+        Way::Today => "This email went the way the site's email goes since the change.",
+    };
+    let _ = write!(
+        text,
+        "{why}: links to choose a new password and sign-in codes may be going to somebody else.\n\n{which}\n"
+    );
+
+    Message::new()
+        .subject(format!("The email settings of {site} were changed"))
+        .text(text)
+}

@@ -28,6 +28,7 @@ pub mod http;
 mod letter;
 mod log;
 mod names;
+mod notice;
 mod own;
 mod presses;
 mod readers;
@@ -84,6 +85,7 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
     fn register(&self, app: &mut Registrar) {
         app.migrations().add(migrations());
         services::add_to(app.mailer());
+        app.mailer().look_with(|| Box::pin(notice::look::<U>()));
         app.mail().extend(MAILER, async |_, _| Ok(engine::Connections));
         let admin = app.admin();
         admin.mail_driver(MAILER, check::Reaches);

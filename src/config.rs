@@ -115,6 +115,19 @@ pub(crate) fn own() -> Option<Behind> {
     Some(behind(&config, called))
 }
 
+/// What sends where no connection is chosen: the mailer behind the connections, or the default one where
+/// they were never put in front of it. `None` when that is the connections themselves.
+pub(crate) fn without_connections() -> Option<Behind> {
+    own().or_else(|| {
+        let default = laravel::config().mail.default.clone();
+
+        (default != MAILER).then(|| Behind {
+            called: default.clone(),
+            name: default,
+        })
+    })
+}
+
 fn behind(config: &Config, called: String) -> Behind {
     let is_moved =
         config.mail.mailers.get(&called).is_some_and(is_the_connections) && config.mail.mailers.contains_key(BEHIND);

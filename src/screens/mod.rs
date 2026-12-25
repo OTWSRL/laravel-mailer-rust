@@ -6,7 +6,6 @@
 
 mod connections;
 mod log;
-mod notice;
 mod settings;
 
 use laravel::prelude::*;

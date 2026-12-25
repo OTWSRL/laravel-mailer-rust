@@ -187,9 +187,24 @@ Without the crate's feature `smtp` (`default-features = false`) the six services
 | Days an entry is kept | 30 at first, 365 at most |
 
 Each change is a line in the application's log that names who changed what, from what and to what, and of a password or a
-key only that it was typed. When a change sends mail another way, **everybody who manages users is told**, by a mail of their
-own that still goes the old way, also while "Do not send any email" is on. Whoever has one manager's session can turn the
-site's mail to themselves, but not without the other managers hearing of it. On a site with one manager nobody else does.
+key only that it was typed.
+
+**When a change sends mail another way, everybody who manages users is told,** by a mail of their own that goes the way mail
+went before the change, also while "Do not send any email" is on. Whoever has one manager's session can turn the site's mail
+to themselves, but not without the others hearing of it:
+
+- **It is written down with the change** and brought by whichever copy of the application comes to it. When it doesn't go, it
+  is tried again for three days, and from the third time on it goes the new way as well. The application's log says when it
+  is given up.
+- **Whoever managed users until lately is told too,** for a month, by the address they had then: somebody could change the
+  others' addresses or roles first, or delete them. They read that something was changed, and not by whom or what.
+  `mailer:forget` lets such an address go. The managers are written down every night and with each change, and every ten
+  minutes while mail goes: one who was made after that and is gone before the change isn't known.
+- **It holds no name that somebody chose.** A connection stands there by its number and its service, and whoever changed it
+  by their email address.
+- **The changes of five minutes come in one mail,** so nobody's mailbox is filled with them.
+
+On a site with one manager nobody else hears of anything.
 
 ## The log
 
@@ -275,8 +290,9 @@ cargo run -- mailer:status
   ```
 
   No connection is chosen any more, "Do not send any email" is off, and mail goes through the application's own mailer
-  again. The connections stay, to be chosen again. The command says when that mailer reaches nobody either: then sign in
-  with a backup code, or set `MAIL_MAILER` to one that sends and start the application again. With
+  again. The connections stay, to be chosen again. The command says when that mailer reaches nobody either, as `log` does:
+  then sign in with a backup code, or set `MAIL_MAILER` to one that sends and start the application again. A role that must
+  use a code still must: only a site where no connection was ever chosen counts as one that sends no mail. With
   [two-step sign-in](https://crates.io/crates/otwdesign-laravel-otp), `OTP_DISABLED=true` in the environment and a restart
   let everybody in on their password, until it is taken out again. Its `otp:reset` isn't enough for somebody whose role must
   use a code: they are asked for one by email.

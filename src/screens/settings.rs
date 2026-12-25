@@ -6,8 +6,9 @@ use laravel::db::{self, values};
 use laravel::prelude::*;
 use otwdesign_admin::{AdminUser, Asks, Field, Group, Invalid, Person, SettingsScreen, Values, When};
 
-use super::{SETTINGS, notice, quoted, standing};
+use super::{SETTINGS, quoted, standing};
 use crate::names::MANAGE_MAIL;
+use crate::notice;
 use crate::service::{Mailer, in_a_line};
 use crate::store::{self, Choices, MOST_DAYS, now};
 use crate::sweep;
@@ -150,7 +151,7 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
             }
         }
 
-        store::settings_row()
+        let written = store::settings_row()
             .update(values! {
                 main_id: new.main,
                 backup_id: new.backup,
@@ -161,13 +162,20 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
                 keeps_log: new.keeps_log,
                 keeps_content: new.keeps_content,
                 days: new.days,
+                set_up: before.was_set_up() || new.main.is_some(),
                 changed_at: now(),
             })
             .await?;
+        if written == 0 {
+            return Ok(Err(Invalid::form(
+                "Nothing was saved: the mail settings have no row in the database. Whoever runs the site has to run its \
+                 migrations, or put the row back.",
+            )));
+        }
         said(&before.choices, &new, by).await?;
         if goes_elsewhere(&before.choices, &new) {
-            let changed = named(&changes(&before.choices, &new));
-            notice::after::<U>(by, before, changed).await?;
+            let about = changes(&before.choices, &new).iter().map(|one| one.about).collect();
+            notice::after::<U>(by, before, about).await?;
         }
 
         Ok(Ok(()))
@@ -281,11 +289,6 @@ struct Change {
     after: String,
 }
 
-/// What the changes are about, and no values: for a mail.
-fn named(changes: &[Change]) -> String {
-    changes.iter().map(|one| one.about).collect::<Vec<_>>().join(", ")
-}
-
 /// The changes with their values, for the application's log.
 fn recorded(changes: &[Change]) -> String {
     let one = |change: &Change| {
@@ -367,7 +370,6 @@ mod tests {
         let new = read(&typed(&[(MAIN, ""), (KEEPS_LOG, "")]), &held).unwrap();
         assert_eq!((new.main, new.keeps_log, new.keeps_content), (None, false, true));
         let changed = changes(&held, &new);
-        assert_eq!(named(&changed), "the main connection, whether a log is kept");
         assert_eq!(
             recorded(&changed),
             "the main connection from \u{201c}3\u{201d} to nothing, whether a log is kept from \u{201c}1\u{201d} to nothing"

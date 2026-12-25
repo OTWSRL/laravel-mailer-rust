@@ -11,9 +11,10 @@ use otwdesign_admin::{
     Press, Resource, Row, Values, When, fingerprint, seen, shown,
 };
 
-use super::{TOP, access, managing, notice, now, number, person, quoted, standing};
+use super::{TOP, access, managing, now, number, person, quoted, standing};
 use crate::engine::{Test, Unsent};
 use crate::names::{MAILER, MANAGE_MAIL};
+use crate::notice;
 use crate::presses::{self, What};
 use crate::secret;
 use crate::service::{Mailer, Offered, Problem, Settings, in_a_line, is_secret};
@@ -190,7 +191,8 @@ impl<U: AdminUser> Resource for Connections<U> {
             Ok(name) => name,
             Err(invalid) => return Ok(Some(Err(invalid))),
         };
-        let mut goes_elsewhere = false;
+        // What the managers are told of it, when mail goes elsewhere after it.
+        let mut about = None;
         let mut what = format!("email connection {} {} changed", held.id, quoted(&held.name));
         if name != held.name {
             what.push_str(&format!(", its name to {}", quoted(&name)));
@@ -200,7 +202,8 @@ impl<U: AdminUser> Resource for Connections<U> {
                 Ok(stored) => {
                     what.push_str(&recorded(&service, values, Some(&held), &stored));
                     // A new name takes no mail anywhere else.
-                    goes_elsewhere = !stored.is_as_in(&held, &service);
+                    about = (!stored.is_as_in(&held, &service))
+                        .then(|| format!("what was typed for it (connection {}, {})", held.id, service.label));
                     Some(stored)
                 }
                 Err(invalid) => return Ok(Some(Err(invalid))),
@@ -219,9 +222,9 @@ impl<U: AdminUser> Resource for Connections<U> {
             }
             let before = store::state(None).await?;
             store::change(held.id, &name, stored.as_ref()).await?;
-            if let Some(role) = role(held.id, &before.choices).filter(|_| goes_elsewhere) {
-                let what = format!("the {role} connection \u{201c}{}\u{201d}", held.name);
-                notice::after::<U>(&by, before, what).await?;
+            if let Some((role, about)) = role(held.id, &before.choices).zip(about) {
+                let about = format!("the {role} connection: {about}");
+                notice::after::<U>(&by, before, vec![&about]).await?;
             }
 
             Ok(())

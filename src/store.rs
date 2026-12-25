@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use laravel::db::{self, Builder, col, values};
 use laravel::time::Timestamp;
+use serde::{Deserialize, Serialize};
 
 use crate::secret::{self, Values};
 use crate::service::{Mailer, Offered, Settings};
@@ -20,7 +21,7 @@ pub(crate) fn now() -> Timestamp {
 }
 
 /// What the settings' row says. By default: nothing is set up.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Choices {
     pub(crate) main: Option<i64>,
     pub(crate) backup: Option<i64>,
@@ -59,7 +60,7 @@ impl Default for Choices {
 }
 
 /// A connection as its row holds it.
-#[derive(Clone, PartialEq, Eq, db::FromRow)]
+#[derive(Clone, PartialEq, Eq, db::FromRow, Serialize, Deserialize)]
 pub(crate) struct Connection {
     pub(crate) id: i64,
     pub(crate) name: String,
@@ -169,13 +170,22 @@ impl Stored {
 }
 
 /// The settings, and the connections they name.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct State {
     pub(crate) choices: Choices,
     connections: Vec<Connection>,
+    is_set_up: bool,
+    /// The newest change that somebody hasn't heard of yet: see [`notice`](crate::notice).
+    #[serde(skip)]
+    pub(crate) owed: Option<i64>,
 }
 
 impl State {
+    /// Whether a connection was ever chosen, or is.
+    pub(crate) const fn was_set_up(&self) -> bool {
+        self.is_set_up || self.choices.main.is_some()
+    }
+
     /// The connection with the id `id`, when the settings name it and it is there.
     pub(crate) fn connection(&self, id: Option<i64>) -> Option<&Connection> {
         let id = id?;
@@ -196,6 +206,8 @@ struct Read {
     keeps_content: bool,
     days: i64,
     cleared_to: i64,
+    set_up: bool,
+    owed: Option<i64>,
     id: Option<i64>,
     name: Option<String>,
     service: Option<String>,
@@ -203,7 +215,7 @@ struct Read {
     secrets: Option<String>,
 }
 
-const OURS: [&str; 10] = [
+const OURS: [&str; 12] = [
     "main_id",
     "backup_id",
     "from_address",
@@ -214,6 +226,8 @@ const OURS: [&str; 10] = [
     "keeps_content",
     "days",
     "cleared_to",
+    "set_up",
+    "owed",
 ];
 const THEIRS: [&str; 5] = ["id", "name", "service", "settings", "secrets"];
 
@@ -265,6 +279,8 @@ async fn read(also: Option<i64>) -> laravel::Result<State> {
             days: first.days,
             cleared_to: first.cleared_to,
         },
+        is_set_up: first.set_up,
+        owed: first.owed,
         connections: rows
             .into_iter()
             .filter_map(|row| {
