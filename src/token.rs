@@ -120,6 +120,52 @@ const PARTS_OF_A_PAGE: [&str; 7] = [".css", ".gif", ".jpeg", ".jpg", ".png", ".s
 /// Pictures that a mail holds itself.
 const PICTURES: [&str; 5] = ["gif", "jpeg", "jpg", "png", "webp"];
 
+/// What a mail puts in place of a picture that isn't kept.
+const NOT_KEPT: &str = "(picture not kept)";
+
+/// How much may be drawn in a mail out of what holds no words: the smallest square of dots that a camera reads has
+/// 441 of them. One with a colour of its own counts as four, for a square can leave out the light ones and draw some
+/// dark ones as one.
+const MOST_DOTS: usize = 400;
+const DOTS_OF_ONE_WITH_A_COLOUR: usize = 4;
+
+/// How many letters that are blocks or dots may be in it.
+const MOST_BLOCKS: usize = 100;
+
+/// The longest value in a style or an attribute, in bytes, that isn't looked at. One that is longer and holds many
+/// digits draws something by itself.
+const LONGEST_VALUE: usize = 1_000;
+
+/// Elements that change how a text looks, and don't end an address that goes on in them.
+const LOOKS: [&str; 22] = [
+    "a", "abbr", "b", "bdi", "bdo", "big", "code", "em", "font", "i", "ins", "kbd", "mark", "s", "samp", "small",
+    "span", "strong", "sub", "sup", "u", "wbr",
+];
+
+/// Signs of an address that HTML can write by their names, and the blocks that it can.
+const NAMED: [(&str, char); 20] = [
+    ("amp", '&'),
+    ("AMP", '&'),
+    ("blk12", '▒'),
+    ("blk14", '░'),
+    ("blk34", '▓'),
+    ("block", '█'),
+    ("bsol", '\\'),
+    ("colon", ':'),
+    ("commat", '@'),
+    ("equals", '='),
+    ("lhblk", '▄'),
+    ("lowbar", '_'),
+    ("num", '#'),
+    ("percnt", '%'),
+    ("period", '.'),
+    ("plus", '+'),
+    ("quest", '?'),
+    ("sol", '/'),
+    ("uhblk", '▀'),
+    ("UnderBar", '_'),
+];
+
 /// What an address in a mail ends at, beside a space, where it doesn't say itself where it ends.
 const ENDS: [char; 10] = ['"', '\'', '<', '>', '(', ')', '`', '{', '}', ';'];
 
@@ -171,7 +217,7 @@ fn links(content: &str) -> impl Iterator<Item = &str> {
 /// `content` as its reader's program reads it: an address goes on to where it ends there, the letters that HTML
 /// and addresses write as numbers are letters again, and what the standards write is left out.
 fn read(content: &str) -> String {
-    let content = with_whole_values(content);
+    let content = with_whole_values(&in_one_look(content));
     let mut content = without_closing_tags(&content);
     for standard in STANDARDS {
         if content.contains(standard) {
@@ -189,6 +235,67 @@ fn read(content: &str) -> String {
     }
 
     with_whole_addresses(&read)
+}
+
+/// `content` with each address in its text in one look: `https://example.com/in/<b>k3j9x2q7</b>` is read by whoever
+/// copies it without the element.
+fn in_one_look(content: &str) -> Cow<'_, str> {
+    let ends = |letter: char| letter.is_whitespace() || matches!(letter, '"' | '\'' | '<' | '>');
+    let mut read = String::new();
+    let (mut kept, mut at) = (0, 0);
+    let mut is_address = false;
+    loop {
+        // An address goes on to its end, over those that stand in it.
+        let next = if is_address {
+            content[at..].find(ends)
+        } else {
+            content[at..].find("://").map(|begins| begins + 3)
+        };
+        let Some(length) = next else { break };
+        at += length;
+        if !is_address {
+            is_address = true;
+        } else if let Some(after) = after_a_look(&content[at..]) {
+            read.push_str(&content[kept..at]);
+            at = content.len() - after.len();
+            kept = at;
+        } else {
+            is_address = false;
+        }
+    }
+    if kept == 0 {
+        return Cow::Borrowed(content);
+    }
+    read.push_str(&content[kept..]);
+
+    Cow::Owned(read)
+}
+
+/// What comes after the element's beginning or end that `rest` begins with, if it only changes how a text looks.
+fn after_a_look(rest: &str) -> Option<&str> {
+    let tag = rest.strip_prefix('<')?;
+    let tag = tag.strip_prefix('/').unwrap_or(tag);
+    let name = tag.find(|letter: char| !letter.is_ascii_alphanumeric())?;
+    if !LOOKS.iter().any(|look| tag[..name].eq_ignore_ascii_case(look)) {
+        return None;
+    }
+    // A `>` in an attribute's value ends no element. One that doesn't end is looked at so far and no further.
+    let mut quote = None;
+    let (end, _) = tag[name..]
+        .char_indices()
+        .take(LONGEST_VALUE)
+        .find(|&(_, letter)| match quote {
+            Some(one) => {
+                quote = quote.filter(|_| letter != one);
+                false
+            }
+            None => {
+                quote = Some(letter).filter(|one| matches!(one, '"' | '\''));
+                letter == '>'
+            }
+        })?;
+
+    Some(&tag[name + end + 1..])
 }
 
 /// `address` in one piece: with `~` for what would end one that stands in a text.
@@ -267,8 +374,106 @@ fn with_whole_addresses(content: &str) -> String {
 }
 
 /// `content` without the pictures it holds itself. They are long, and one may be the square of dots that signs its reader
-/// in: nobody but a camera reads it.
+/// in: nobody but a camera reads it. Nothing is left of what draws one out of elements, letters or a style.
 pub(crate) fn without_pictures(content: &str) -> Cow<'_, str> {
+    if draws(content) {
+        return Cow::Owned(NOT_KEPT.to_owned());
+    }
+
+    match without_drawings(content) {
+        Cow::Borrowed(content) => without_data(content),
+        Cow::Owned(content) => Cow::Owned(without_data(&content).into_owned()),
+    }
+}
+
+/// Whether so much of `content` holds no words that it may be a picture.
+fn draws(content: &str) -> bool {
+    let content = entities(content);
+    let is_block =
+        |letter: &char| matches!(letter, '\u{2580}'..='\u{259f}' | '\u{2801}'..='\u{28ff}' | '\u{1fb00}'..='\u{1fbff}');
+    if content.chars().filter(is_block).count() > MOST_BLOCKS {
+        return true;
+    }
+    if !content.contains('<') {
+        return false;
+    }
+    let is_a_drawing = |value: &str| {
+        let digits = value.bytes().filter(u8::is_ascii_digit).count();
+
+        value.len() > LONGEST_VALUE && digits * 8 > value.len()
+    };
+    if content.split(['<', '>', '"', '\'', ';', '{', '}']).any(is_a_drawing) {
+        return true;
+    }
+    let mut elements = content.split('<').skip(1).peekable();
+    let mut dots = 0;
+    while let Some(element) = elements.next() {
+        dots += dots_of(element, elements.peek().copied().unwrap_or("/"));
+    }
+
+    dots > MOST_DOTS
+}
+
+/// What `element`, a tag without its `<` and the text behind it, counts for in a drawing. `next` is the one after it.
+fn dots_of(element: &str, next: &str) -> usize {
+    let (tag, text) = element.split_once('>').unwrap_or((element, ""));
+    let name = tag
+        .find(|letter: char| !letter.is_ascii_alphanumeric())
+        .map_or(tag, |end| &tag[..end]);
+    let is = |name: &str, one: &str| {
+        name.get(..one.len())
+            .is_some_and(|begins| begins.eq_ignore_ascii_case(one))
+    };
+    if name.eq_ignore_ascii_case("img") {
+        return DOTS_OF_ONE_WITH_A_COLOUR;
+    }
+    let is_cell = |name: &str| is(name, "td") || is(name, "th");
+    // Nobody has to write the end of a cell.
+    let ends = next.starts_with(['/', '!']) || (is_cell(name) && (is_cell(next) || is(next, "tr")));
+    if name.is_empty() || !ends {
+        return 0;
+    }
+    let text = text.trim();
+    let tag = tag.to_ascii_lowercase();
+    // A letter can have the colour of what it stands on.
+    if ["background", "bgcolor", "class"].iter().any(|one| tag.contains(one)) && text.chars().nth(1).is_none() {
+        return DOTS_OF_ONE_WITH_A_COLOUR;
+    }
+
+    usize::from(text.is_empty())
+}
+
+/// `content` without what an `<svg>` in it draws.
+fn without_drawings(content: &str) -> Cow<'_, str> {
+    let small = content.to_ascii_lowercase();
+    if !small.contains("<svg") {
+        return Cow::Borrowed(content);
+    }
+    let mut read = String::new();
+    let mut kept = 0;
+    let mut deep = 0;
+    for (at, _) in small.match_indices("svg") {
+        if small[..at].ends_with('<') {
+            if deep == 0 {
+                read.push_str(&content[kept..at - 1]);
+                read.push_str(NOT_KEPT);
+            }
+            deep += 1;
+        } else if deep > 0 && small[..at].ends_with("</") {
+            deep -= 1;
+            kept = small[at..].find('>').map_or(content.len(), |end| at + end + 1);
+        }
+    }
+    // One that doesn't end goes on to the end of the mail.
+    if deep == 0 {
+        read.push_str(&content[kept..]);
+    }
+
+    Cow::Owned(read)
+}
+
+/// `content` without the pictures whose files it holds.
+fn without_data(content: &str) -> Cow<'_, str> {
     const BEGINS: &str = "data:image/";
     if !content.contains(BEGINS) {
         return Cow::Borrowed(content);
@@ -284,7 +489,7 @@ pub(crate) fn without_pictures(content: &str) -> Cow<'_, str> {
             .map(|(_, data)| data.trim_start_matches(is_of_one));
         match data {
             Some(after) => {
-                read.push_str("(picture not kept)");
+                read.push_str(NOT_KEPT);
                 read.push_str(after);
             }
             None => {
@@ -325,7 +530,7 @@ fn without_closing_tags(content: &str) -> Cow<'_, str> {
     Cow::Owned(read)
 }
 
-/// `&#x2F;` and `&#47;` as the letter they stand for, `&amp;` as `&`, and any other name as a space.
+/// `&#x2F;`, `&#47;` and `&sol;` as the letter they stand for, and a name that says nothing here as a space.
 fn entities(content: &str) -> String {
     let mut read = String::with_capacity(content.len());
     let mut rest = content;
@@ -357,10 +562,8 @@ fn entities(content: &str) -> String {
                     .unwrap_or(named.len());
                 // `&token=` of an address that nobody escaped is no name.
                 let ends = named[name..].starts_with(';');
-                (
-                    1 + name,
-                    ends.then_some(if &named[..name] == "amp" { '&' } else { ' ' }),
-                )
+                let stands_for = || NAMED.iter().find(|(one, _)| *one == &named[..name]);
+                (1 + name, ends.then(|| stands_for().map_or(' ', |(_, letter)| *letter)))
             }
         };
         match letter {
@@ -1000,6 +1203,16 @@ mod tests {
             "https://example.com/qr/k3j9x2.png".to_owned(),
             "https://example.com/i/20261399".to_owned(),
             "tel:k3j9x2/7".to_owned(),
+            // An address that is shown in several looks is read as one.
+            "https://example.com/in/<b>k3j9x2q7</b>".to_owned(),
+            "https://example.com/<span class=\"a>\">login</span>/<b style=\"color:red\">kqzvxjwbplmr</b>".to_owned(),
+            "<p>https://example.com/<i></i><wbr>in?<code>token=welcome</code></p>".to_owned(),
+            // A sign can be written by its name.
+            "https:&sol;&sol;example.com&sol;in&sol;k3j9x2q7".to_owned(),
+            "https://example.com/in&quest;token&equals;welcome".to_owned(),
+            "example.com&sol;login&sol;kqzvxjwbplmr".to_owned(),
+            "myapp:in&quest;a=1&AMP;token&equals;welcome".to_owned(),
+            "myapp&colon;k3j9x2q7&sol;".to_owned(),
         ] {
             assert!(is_in(&mail, "example.com"), "{mail}");
         }
@@ -1047,10 +1260,98 @@ mod tests {
             "<img src=\"https://pictures.example.com/2026/12/photo-1024x683.jpg\">",
             "<style>@media(max-width:600px){.a{background:url(https://example.com/x.png);color:#334455}}</style>",
             "<style>.a{background:url('https://example.com/x.png');color:#334455}</style>",
+            "<p>https://example.com/shop <b>Autumn</b> <b>https://example.com/</b><br>Bye</p>",
+            "Fish &amp; chips&colon; 2 &plus; 1 &equals; 3, and&sol;or",
         ] {
             assert!(!is_in(mail, "127.0.0.1"), "{mail}");
         }
         assert!(!is_in("https://b2b4you99999.example/shop", "b2b4you99999.example"));
+    }
+
+    /// The smallest square of dots that a camera reads: 21 rows of 21, half of them dark.
+    fn square(row: (&str, &str), dark: &str, light: &str) -> String {
+        (0..21)
+            .map(|down| {
+                let dots: String = (0..21)
+                    .map(|across| if (down * 7 + across * 5) % 3 < 2 { dark } else { light })
+                    .collect();
+
+                format!("{}{dots}{}", row.0, row.1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_square_of_dots_is_a_picture_however_it_is_drawn() {
+        let rows = ("<tr>", "</tr>");
+        let lines = ("", "\n");
+        let path = "M0 0h7v1H0zM2 3h1v4h-1z".repeat(60);
+        for picture in [
+            "<svg viewBox=\"0 0 21 21\"><path d=\"M0 0h7v7H0z\"/></svg>".to_owned(),
+            "<SVG><svg><rect width=1/></svg><rect width=2/></SVG >".to_owned(),
+            "<svg><rect width=1/>".to_owned(),
+        ] {
+            assert_eq!(
+                without_pictures(&format!("<p>Hello</p>{picture}")),
+                "<p>Hello</p>(picture not kept)",
+                "{picture}"
+            );
+        }
+        assert_eq!(
+            without_pictures("<svg>1</svg><p>Hello</p><svg>2</svg>"),
+            "(picture not kept)<p>Hello</p>(picture not kept)"
+        );
+        for drawn in [
+            square(rows, "<td bgcolor=\"#000\"></td>", "<td></td>"),
+            square(rows, "<td class=a>&nbsp;</td>", "<td>&nbsp;</td>"),
+            square(rows, "<TD BGCOLOR=black><!-- --></TD>", "<TD></TD>"),
+            square(rows, "<td style=background:#000>", "<td>"),
+            square(rows, "<td>&#160;</td>", "<td> </td>"),
+            square(("<div>", "</div>"), "<i style=\"background:#000\"></i>", ""),
+            square(("<div>", "</div>"), "<b style=\"background:#000\">x</b>", ""),
+            square(
+                ("<div>", "</div>"),
+                "<img src=\"https://example.com/black.gif\" width=4>",
+                "",
+            ),
+            square(lines, "██", "  "),
+            square(lines, "&#9608;", "&#x2591;"),
+            square(lines, "&block;", " "),
+            square(lines, "⣿", " "),
+            format!("<div style=\"box-shadow:{}\"></div>", "5px 10px red,".repeat(200)),
+            format!(
+                "<style>.a{{box-shadow:{}}}</style><p class=a>",
+                "5px 10px red,".repeat(200)
+            ),
+            format!("<div style=\"clip-path:path('{path}')\"></div>"),
+            format!("<v:shape path=\"{path}\"></v:shape>"),
+            format!("<p title='>' style=\"clip-path:path('{path}')\"></p>"),
+        ] {
+            assert_eq!(without_pictures(&drawn), "(picture not kept)", "{drawn}");
+        }
+        let svg = "M0%200h7v7H0z".repeat(80);
+        let svg = format!("<img src=\"data:image/svg+xml,%3Csvg%3E%3Cpath%20d='{svg}'/%3E\">");
+        assert!(
+            is_in(&without_pictures(&svg), "example.com") || without_pictures(&svg) != svg,
+            "{svg}"
+        );
+
+        // A table of numbers, stripes, a bar that says how far something is, spaces between the parts, and long texts.
+        let numbers = square(rows, "<td style=\"background:#eee\">1,024.00</td>", "<td>2,048.00</td>");
+        let bar = "<td bgcolor=green></td>".repeat(40);
+        let spaces =
+            "<table><tr><td height=\"20\" style=\"font-size:0\">&nbsp;</td></tr></table><p>Hello</p>".repeat(150);
+        let pictures = "<td><img src=\"https://example.com/a.jpg\"></td><td>Shoes</td>".repeat(60);
+        let words = "<p>We are open again, and all that you asked for in 2026 is here now.</p>".repeat(100);
+        let long = format!(
+            "<p>{}</p>",
+            "We are open again and all that you asked for is here now ".repeat(100)
+        );
+        let hidden = format!("<div style=\"display:none\">{}</div>", "&zwnj;&nbsp;".repeat(300));
+        let line = "─".repeat(60).repeat(10) + &"-".repeat(400);
+        for plain in [numbers, bar, spaces, pictures, words, long, hidden, line] {
+            assert!(matches!(without_pictures(&plain), Cow::Borrowed(_)), "{plain}");
+        }
     }
 
     #[test]

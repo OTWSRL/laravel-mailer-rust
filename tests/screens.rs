@@ -1640,6 +1640,27 @@ async fn the_pictures_a_mail_holds_itself_are_not_kept() -> laravel::Result<()> 
         answer.assert_status(422);
         assert!(answer.json().to_string().contains("had pictures in it"));
 
+        // One can be drawn without a file, too.
+        let cells = "<td bgcolor=\"#000\"></td><td></td>".repeat(220);
+        for drawn in [
+            format!("<table><tr>{cells}</tr></table>"),
+            "<svg><path d=\"M0 0h7v7H0z\"/></svg>".to_owned(),
+        ] {
+            let mail = laravel::mail::Message::new()
+                .subject("Your sign-in")
+                .text("Scan this to sign in")
+                .html(&drawn);
+            laravel::mail::to("ada@example.test").send(mail).await?;
+            assert_eq!(world.arrived().last().unwrap().html, drawn, "it goes as it is");
+            let kept: Vec<String> = db::table("mailer_contents").pluck("html").await?;
+            assert!(
+                kept.iter().all(|one| !one.contains("bgcolor") && !one.contains("M0")),
+                "{kept:?}"
+            );
+            let path = format!("{LOG}/{}/card", entries().await?[0].id);
+            browser.press(&path, "again", json!({})).await.assert_status(422);
+        }
+
         Ok(())
     })
     .await
