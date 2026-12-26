@@ -193,7 +193,7 @@ Without the crate's feature `smtp` (`default-features = false`) the six services
 | Setting | |
 | --- | --- |
 | Main connection, Backup connection | None at first |
-| Do not send any email | For a copy of a site that must not write to anybody. The application is told each mail was sent, and the log holds it as "Not sent on purpose". Codes by email are not offered meanwhile, and nobody's second step falls away: whoever has no other way and no backup code can't get in. Test emails still go, and so does the word to the managers that these settings were changed |
+| Do not send any email | For a copy of a site that must not write to anybody. The application is told each mail was sent, and the log holds it as "Not sent on purpose". Codes by email are not offered meanwhile, and nobody's second step falls away: whoever has no other way and no backup code can't get in. "Lost your password?" says that no email can be sent, and so does a manager's "Send password reset". Test emails still go, and so does the word to the managers that these settings were changed |
 | From address, From name | In the place of the application's own sender (`MAIL_FROM_ADDRESS`). A mail that names another sender keeps it |
 | For every email | Also for a mail that names a sender of its own |
 | Keep a log of emails | On at first |
@@ -316,7 +316,7 @@ cargo run -- mailer:status
   No connection is chosen any more, "Do not send any email" is off, and mail goes through the application's own mailer
   again. The connections stay, to be chosen again. Whoever manages users is told by email. The command says when that
   mailer reaches nobody either, as `log` does: then sign in with a backup code, or set `MAIL_MAILER` to one that sends
-  and start the application again. A role that must use a code still must: only a site where no connection was ever
+  and start the application again. "Lost your password?" makes no link meanwhile, since it would end up in the log. A role that must use a code still must: only a site where no connection was ever
   chosen counts as one that sends no mail. With [two-step sign-in](https://crates.io/crates/otwdesign-laravel-otp),
   `OTP_DISABLED=true` in the environment and a restart let everybody in on their password, until it is taken out again.
   Its `otp:reset` isn't enough for somebody whose role must use a code: they are asked for one by email.
