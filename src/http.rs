@@ -299,11 +299,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::gate::Page;
     use crate::service::End;
 
     fn some_room() -> Kept {
-        Kept::new(Arc::default(), Page::Named(String::new()))
+        Kept::new(Arc::default(), None)
     }
 
     fn answer(status: u16, body: &[u8]) -> Answer {

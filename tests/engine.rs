@@ -683,7 +683,7 @@ async fn large_files_have_so_much_room_together_and_small_ones_need_none() -> la
         small?;
         // Whoever waited for room would have had it from those that went.
         let refused: Vec<_> = large.iter().filter_map(|sent| sent.as_ref().err()).collect();
-        assert_eq!(refused.len(), 8, "four of one page have room: {large:?}");
+        assert_eq!(refused.len(), 9, "three of one page have room: {large:?}");
         for why in refused.iter().map(ToString::to_string) {
             assert!(
                 why.contains("large files at once") && !why.contains("may have gone"),
@@ -836,27 +836,27 @@ async fn a_service_that_passes_on_what_it_was_told_puts_none_of_it_into_the_log(
             "an answer as the address",
             |settings, letter| {
                 let line = format!("bo@example.test: {}", repeated(settings, letter));
-                letter.left_out(&line, &Failure::not_now("no such loft").said(&line));
+                letter.left_out(&line.as_str().into(), &Failure::not_now("no such loft").said(&line));
                 Ok(SentMessage::new("1"))
             },
-            "Coop: Not to an address it named in other words: no such loft",
+            "Coop: The service named somebody the mail isn't for, so nobody can tell who has it.",
         ),
         (
             "an answer as whom it hasn't brought it",
             |settings, letter| {
                 letter.handing_over();
-                letter.went_to_all_but([repeated(settings, letter).as_str()]);
+                letter.went_to_all_but([&repeated(settings, letter).as_str().into()]);
                 Err(Failure::not_now("no wind"))
             },
-            "Coop: Not to an address it named in other words: no wind",
+            "Coop: The service named somebody the mail isn't for, so nobody can tell who has it.",
         ),
         (
             "an address in other letters",
             |_, letter| {
-                letter.left_out(" BO@Example.test", &Failure::not_now("no such loft"));
+                letter.left_out(&" BO@Example.test".into(), &Failure::not_now("no such loft"));
                 Ok(SentMessage::new("1"))
             },
-            "Coop: Not to bo@example.test: no such loft",
+            "Coop: Not to bo@example.test: no such loft An email of its own waits in the queue for 1 of them, and gets an entry of its own.",
         ),
         (
             "an answer as the mail's number",
@@ -1121,7 +1121,8 @@ async fn who_has_a_mail_gets_it_no_more_and_the_others_get_it_from_the_backup() 
         mail::to("a@example.test").send(note("To one")).await?;
         assert_eq!(world.brought_by(), ["Barn"]);
 
-        // When nothing brings it to the others, the log says who they are, and the queue sends it to nobody again.
+        // When nothing brings it to the others, the log says who they are, and it goes on to them as a mail of its own:
+        // whoever has it isn't sent it again, whatever the queue does.
         world.state().room = None;
         world.loft("Barn", Mood::Later);
         db::table("mailer_log").delete().await?;
@@ -1131,16 +1132,19 @@ async fn who_has_a_mail_gets_it_no_more_and_the_others_get_it_from_the_backup() 
     works().await;
     app.scope(async || {
         let arrived: Vec<Vec<String>> = world.arrived().into_iter().map(|one| one.to).collect();
-        assert_eq!(arrived, [&four[..2]]);
-        let entry = entries().await?.pop().expect("an entry");
+        assert_eq!(arrived, [&four[..2], &four[2..]]);
+        let mut all = entries().await?;
+        let (last, entry) = (all.pop().expect("its own entry"), all.pop().expect("an entry"));
         assert_eq!((entry.status.as_str(), entry.tries), ("partly", 1));
         assert_eq!(
             entry.problem.as_deref(),
             Some(
                 "Coop, after 2 had it: The pigeons have too many letters. Barn: Not to c@example.test, \
-                 d@example.test: The pigeons are asleep."
+                 d@example.test: The pigeons are asleep. An email of its own waits in the queue for 2 of them, and gets an entry of its own."
             )
         );
+        assert_eq!((last.status.as_str(), last.tries, last.problem), ("sent", 1, None));
+        assert!(all.is_empty(), "{all:?}");
         assert_eq!(rows("failed_jobs").await?, 0);
 
         Ok(())
@@ -1153,7 +1157,7 @@ static CARRIED: std::sync::Mutex<(usize, Vec<Vec<String>>)> = std::sync::Mutex::
 
 /// Ten at a time, and too many letters at each second call.
 fn ten_at_a_time(settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
-    let all: Vec<String> = letter.recipients().map(|one| one.email().to_owned()).collect();
+    let all: Vec<_> = letter.recipients().cloned().collect();
     let mut carried = CARRIED.lock().unwrap();
     if settings.get("loft") == "Coop" {
         for (nth, ten) in all.chunks(10).enumerate() {
@@ -1161,8 +1165,8 @@ fn ten_at_a_time(settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage
             if nth == 1 {
                 return Err(Failure::busy("The pigeons have too many letters."));
             }
-            carried.1.push(ten.to_vec());
-            letter.went_to_all_but(all[(nth + 1) * 10.min(all.len())..].iter().map(String::as_str));
+            carried.1.push(ten.iter().map(|one| one.email().to_owned()).collect());
+            letter.went_to_all_but(&all[(nth + 1) * 10.min(all.len())..]);
         }
     }
 
@@ -1262,8 +1266,8 @@ async fn whom_a_service_leaves_out_for_now_gets_the_mail_from_the_backup() -> la
     world.state().answer = Some(|settings, letter| {
         let whom = letter.recipients().map(|one| one.email()).collect::<Vec<_>>().join(" ");
         if settings.get("loft") == "Coop" {
-            letter.left_out("ada@example.test", &Failure::not_now("The mailbox is full."));
-            letter.left_out("bo@example.test", &Failure::refused("No such person."));
+            letter.left_out(&"ada@example.test".into(), &Failure::not_now("The mailbox is full."));
+            letter.left_out(&"bo@example.test".into(), &Failure::refused("No such person."));
         } else {
             assert_eq!(whom, "ada@example.test", "the backup is asked for her alone");
         }
@@ -1298,10 +1302,9 @@ async fn a_mail_that_nobody_gets_is_not_sent() -> laravel::Result<()> {
     let world = World::default();
     world.state().answer = Some(|settings, letter| {
         if settings.get("loft") == "Coop" {
-            let left_out = |who: &str, why: &'static str| letter.left_out(who, &Failure::not_now(why));
+            let left_out = |who: &str, why: &'static str| letter.left_out(&who.into(), &Failure::not_now(why));
             left_out("Ada@example.test", "The mailbox is full.");
             left_out("bo@example.test", "No such person.");
-            left_out("somebody@else.test", "Who?");
         }
 
         Ok(SentMessage::new("1"))

@@ -4,16 +4,14 @@
 //! so much room for all of them in each copy of the application, and whoever finds none is told so at once: they would
 //! keep what they have meanwhile, and wait for one another.
 //!
-//! The room is shared as the [places](crate::gate) at a connection are: **a page of the application may hold as much as
-//! is left for the others, and no more.** One page alone comes to half of the room, and however much it is flooded, the
-//! same is there for the next page. A page is known by its [`Line`](otwdesign_admin::mail::Line), or by the subject of
-//! its mails. Subjects can be made up, so [`MOST_KNOWN`] of them have a share of their own at a time and the others one
-//! together: with all of these flooded a sixteenth is still left for the pages whose lines have names.
+//! The room is shared as the [places](crate::gate) at a connection are, by the names of the lines that stand in the
+//! program: **one of these holds as much as is left for the others, and no more,** and all mails without a name are one
+//! of them. So one page alone comes to half of the room, and however much it is flooded, the same is there for the next.
+//! Within a page it is the same with its mails, but for one that is alone: it holds as much as it leaves of the page's
+//! share. So one mail with 25 MB goes at a time, and others with 1 MB go beside it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-
-use crate::gate::{Page, Subjects};
 
 /// The most that the files of all mails take together, in bytes, but for [`SMALL`] of each.
 const ALL: usize = 100 * 1024 * 1024;
@@ -22,14 +20,13 @@ const ALL: usize = 100 * 1024 * 1024;
 /// may have more.
 const SMALL: usize = 256 * 1024;
 
-/// How many pages have a share by the subject of their mails.
-const MOST_KNOWN: usize = 3;
+/// The name of the line that a page's mails stand in. Those without one are one page.
+type Name = Option<&'static str>;
 
 #[derive(Default)]
 pub(crate) struct Room {
-    /// How many bytes each page holds. `None` are those that are known by no name and no subject.
-    held: Mutex<HashMap<Option<Page>, usize>>,
-    pub(crate) subjects: Subjects,
+    /// How many bytes each page holds.
+    held: Mutex<HashMap<Name, usize>>,
 }
 
 /// What a mail keeps of files from the web, with its share of the room until it lets them go.
@@ -38,25 +35,22 @@ pub(crate) struct Room {
 /// lets its bytes drip holds those.
 pub(crate) struct Kept {
     room: Arc<Room>,
-    page: Page,
-    /// Under which name the page holds its share, once it has one.
-    under: Option<Option<Page>>,
+    page: Name,
     bytes: usize,
     share: usize,
 }
 
 impl Room {
-    fn held(&self) -> MutexGuard<'_, HashMap<Option<Page>, usize>> {
+    fn held(&self) -> MutexGuard<'_, HashMap<Name, usize>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Kept {
-    pub(crate) const fn new(room: Arc<Room>, page: Page) -> Self {
+    pub(crate) const fn new(room: Arc<Room>, page: Name) -> Self {
         Self {
             room,
             page,
-            under: None,
             bytes: 0,
             share: 0,
         }
@@ -70,21 +64,15 @@ impl Kept {
             return true;
         }
         let mut held = self.room.held();
-        let under = self.under.get_or_insert_with(|| {
-            let is_by_subject = |page: &Option<Page>| matches!(page, Some(Page::Like(_)));
-            let page = Some(self.page.clone());
-            let is_known = !is_by_subject(&page)
-                || held.contains_key(&page)
-                || held.keys().filter(|page| is_by_subject(page)).count() < MOST_KNOWN;
-
-            page.filter(|_| is_known)
-        });
-        let theirs = held.get(under).copied().unwrap_or(0) + missing;
-        let all = held.values().sum::<usize>() + missing;
-        if theirs > ALL.saturating_sub(all) {
+        let before = held.get(&self.page).copied().unwrap_or(0);
+        let others = held.values().sum::<usize>() - before;
+        let theirs = before + missing;
+        // Of what the other pages leave it has half. Of that the mail has as much as it leaves, or all while it is alone.
+        let share = ALL.saturating_sub(others) / 2;
+        if theirs > share || before > self.share && self.share + missing > share - theirs {
             return false;
         }
-        held.insert(under.clone(), theirs);
+        held.insert(self.page, theirs);
         self.share += missing;
 
         true
@@ -93,14 +81,14 @@ impl Kept {
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        let Some(under) = self.under.take().filter(|_| self.share > 0) else {
+        if self.share == 0 {
             return;
-        };
+        }
         let mut held = self.room.held();
-        if let Some(theirs) = held.get_mut(&under) {
+        if let Some(theirs) = held.get_mut(&self.page) {
             *theirs -= self.share;
             if *theirs == 0 {
-                held.remove(&under);
+                held.remove(&self.page);
             }
         }
     }
@@ -116,15 +104,11 @@ mod tests {
         room.held().values().sum()
     }
 
-    fn named(name: &str) -> Page {
-        Page::Named(name.to_owned())
-    }
-
-    /// As many mails with files of so many bytes as there is room for, a piece at a time.
-    fn flood(room: &Arc<Room>, page: impl Fn(usize) -> Page, bytes: usize) -> Vec<Kept> {
+    /// As many mails of `page` with files of so many bytes as there is room for, a piece at a time.
+    fn flood(room: &Arc<Room>, page: Name, bytes: usize) -> Vec<Kept> {
         let mut kept = Vec::new();
         while kept.len() < 2_000 {
-            let mut one = Kept::new(Arc::clone(room), page(kept.len()));
+            let mut one = Kept::new(Arc::clone(room), page);
             if !(0..bytes.div_ceil(MB / 16)).all(|_| one.takes(MB / 16)) {
                 break;
             }
@@ -137,12 +121,12 @@ mod tests {
     #[test]
     fn a_mail_takes_room_for_what_has_come_and_gives_all_of_it_back() {
         let room = Arc::new(Room::default());
-        let mut kept = Kept::new(Arc::clone(&room), named("a"));
+        let mut kept = Kept::new(Arc::clone(&room), Some("a"));
         assert!(kept.takes(SMALL) && all(&room) == 0, "a small file needs none");
         assert!(kept.takes(1) && all(&room) == 1);
         assert!(kept.takes(10 * MB) && all(&room) == 10 * MB + 1);
 
-        let mut other = Kept::new(Arc::clone(&room), named("a"));
+        let mut other = Kept::new(Arc::clone(&room), Some("a"));
         assert!(!other.takes(41 * MB), "there isn't so much for one page");
         assert_eq!(all(&room), 10 * MB + 1, "and nothing is held for it");
         drop((kept, other));
@@ -152,27 +136,36 @@ mod tests {
     #[test]
     fn a_page_that_is_flooded_leaves_as_much_to_the_others() {
         for bytes in [25 * MB, 5 * MB, MB + SMALL] {
-            let room = Arc::new(Room::default());
-            let flooded = flood(&room, |_| named("flooded"), bytes);
-            assert!(all(&room) <= ALL / 2, "{bytes}: {}", all(&room));
-            assert!(!Kept::new(Arc::clone(&room), named("flooded")).takes(bytes));
-            // The largest mail there is goes from another page meanwhile.
-            assert_eq!(flood(&room, |_| named("shop"), 25 * MB).len(), 1, "{bytes}");
-            drop(flooded);
-            assert!(room.held().is_empty());
+            for (flooded, shop) in [
+                (Some("flooded"), Some("shop")),
+                (None, Some("shop")),
+                (Some("flooded"), None),
+            ] {
+                let room = Arc::new(Room::default());
+                let held = flood(&room, flooded, bytes);
+                assert!(all(&room) <= ALL / 2, "{bytes}: {}", all(&room));
+                assert!(!Kept::new(Arc::clone(&room), flooded).takes(bytes));
+                // The largest mail there is goes from another page meanwhile.
+                assert_eq!(flood(&room, shop, 24 * MB).len(), 1, "{bytes}");
+                drop(held);
+                assert!(room.held().is_empty());
+            }
         }
     }
 
+    /// Whoever has the page fetch the largest files keeps the others of that page from nothing.
     #[test]
-    fn whoever_makes_up_subjects_leaves_room_to_the_pages_with_names() {
-        for bytes in [25 * MB, 5 * MB, MB + SMALL, SMALL + 1] {
+    fn a_large_mail_leaves_room_to_the_others_of_its_page() {
+        for (large, least) in [(1, 5), (3, 5), (8, 2), (16, 1)] {
             let room = Arc::new(Room::default());
-            let made_up = |nth: usize| room.subjects.page(None, &format!("{} wrote", "x".repeat(nth + 1)));
-            let flooded: Vec<Kept> = (0..20).flat_map(|_| flood(&room, made_up, bytes)).collect();
-            assert!(ALL - all(&room) >= ALL / 16, "{bytes}: {}", all(&room));
-            assert!(!flood(&room, |_| named("shop"), 3 * MB).is_empty(), "{bytes}");
-            drop(flooded);
-            assert!(room.held().is_empty());
+            let mut all: Vec<Kept> = (0..large).map(|_| Kept::new(Arc::clone(&room), None)).collect();
+            // They come a piece at a time, all at once, and each stays as large as it could get.
+            for _ in 0..25 * 16 {
+                for one in &mut all {
+                    one.takes(MB / 16);
+                }
+            }
+            assert!(!flood(&room, None, least * MB).is_empty(), "beside {large}");
         }
     }
 }
