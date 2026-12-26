@@ -36,10 +36,8 @@ const REST: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(crate) struct Gates(Mutex<HashMap<i64, Arc<Gate>>>);
 
-struct Gate {
-    places: usize,
-    line: Mutex<Line>,
-}
+#[derive(Default)]
+struct Gate(Mutex<Line>);
 
 /// Which mail asks for a place.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +49,7 @@ pub(crate) enum Asks {
 
 #[derive(Default)]
 struct Line {
-    /// How many mails may be under way together.
+    /// How many mails may be under way together, as the last one that came said.
     places: usize,
     under_way: HashSet<u64>,
     /// How many of them are ordinary ones, and how many private ones are for each address.
@@ -158,26 +156,15 @@ impl Line {
 }
 
 impl Gate {
-    fn new(places: usize) -> Self {
-        let line = Line {
-            places: places.max(2),
-            ..Line::default()
-        };
-
-        Self {
-            places,
-            line: Mutex::new(line),
-        }
-    }
-
     fn line(&self) -> MutexGuard<'_, Line> {
-        self.line.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stands in the line, and says when it is one's turn.
-    fn stand(self: &Arc<Self>, asks: Asks) -> Option<(Place, oneshot::Receiver<()>)> {
+    /// Stands in the line for one of `places`, and says when it is one's turn.
+    fn stand(self: &Arc<Self>, places: usize, asks: Asks) -> Option<(Place, oneshot::Receiver<()>)> {
         let (tell, told) = oneshot::channel();
         let mut line = self.line();
+        line.places = places.clamp(2, MOST_PLACES);
         line.last_number += 1;
         let number = line.last_number;
         let waiting = Waiting {
@@ -223,9 +210,9 @@ impl Gates {
     /// A place at the connection `id`, which sends `places` mails at once, or `None` when there was
     /// none `within` the time.
     pub(crate) async fn place(&self, id: i64, places: usize, asks: Asks, within: Duration) -> Option<Place> {
-        let gate = self.gate(id, places.clamp(1, MOST_PLACES));
+        let gate = self.gate(id);
         let is_ordinary = asks == Asks::Ordinary;
-        let (place, told) = gate.stand(asks)?;
+        let (place, told) = gate.stand(places, asks)?;
         let turn = async {
             told.await.ok()?;
             if is_ordinary {
@@ -237,17 +224,10 @@ impl Gates {
         tokio::time::timeout(within, turn).await.ok()?.map(|()| place)
     }
 
-    /// The gate of the connection `id`. With another number of places than before it is a new one:
-    /// those that are under way through the old one end by themselves.
-    fn gate(&self, id: i64, places: usize) -> Arc<Gate> {
+    fn gate(&self, id: i64) -> Arc<Gate> {
         let mut gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(gate) = gates.get(&id).filter(|gate| gate.places == places) {
-            return Arc::clone(gate);
-        }
-        let gate = Arc::new(Gate::new(places));
-        gates.insert(id, Arc::clone(&gate));
 
-        gate
+        Arc::clone(gates.entry(id).or_default())
     }
 }
 
@@ -358,6 +338,10 @@ mod tests {
         let gates = Gates::default();
         let _held = gates.place(1, 2, Asks::Ordinary, SOON).await.unwrap();
         assert!(gates.place(1, 2, Asks::Ordinary, SOON).await.is_none());
+        let _other = gates.place(1, 3, Asks::Ordinary, SOON).await.unwrap();
+        // Those that are under way are counted, whatever the number was when they came.
+        assert!(gates.place(1, 3, Asks::Ordinary, SOON).await.is_none());
+        assert!(gates.place(1, 2, Asks::Ordinary, SOON).await.is_none());
         assert!(gates.place(1, 5, Asks::Ordinary, SOON).await.is_some());
     }
 
@@ -425,7 +409,7 @@ mod tests {
         let mails = vec![("bo", to("bo")), ("ada", to("ada")), ("ada again", to("ada"))];
         let (went, ()) = tokio::join!(order(&gates, 3, mails), release);
         assert_eq!(went[0], "bo");
-        let line = gates.gate(1, 3);
+        let line = gates.gate(1);
         let line = line.line();
         assert_eq!((line.under_way.len(), line.of.len(), line.first.len()), (0, 0, 0));
     }
@@ -490,7 +474,7 @@ mod tests {
             drop(held);
             waits.await.unwrap();
         }
-        let line = gates.gate(1, 2);
+        let line = gates.gate(1);
         let line = line.line();
         assert_eq!((line.under_way.len(), line.first.len(), line.ordinary), (0, 0, 0));
     }

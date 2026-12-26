@@ -141,7 +141,7 @@ impl<'a> Letter<'a> {
     }
 
     /// Says that the service has the mail for everybody but `others`, when it takes it for a few at a time.
-    /// Should its time be over before it has it for them, they are left out, and nobody gets it twice.
+    /// Should it fail or its time be over before it has it for them, they are left out, and nobody gets it twice.
     pub fn went_to_all_but<'b>(&self, others: impl IntoIterator<Item = &'b str>) {
         let others = others.into_iter().map(in_a_line).collect();
         *self.others.lock().unwrap_or_else(PoisonError::into_inner) = Some(others);
@@ -149,7 +149,10 @@ impl<'a> Letter<'a> {
 
     /// Whom the mail isn't with, when it is with some.
     pub(crate) fn others(&self) -> Option<Vec<String>> {
-        self.others.lock().unwrap_or_else(PoisonError::into_inner).take()
+        let others = self.others.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let has_it = |one: &Address| !others.contains(&in_a_line(one.email()));
+
+        self.recipients().any(has_it).then_some(others)
     }
 
     /// Whether nothing of the mail has left, for certain.

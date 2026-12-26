@@ -794,3 +794,54 @@ async fn a_setting_that_can_not_be_true_stops_the_start() {
         assert!(why.contains(setting) && why.contains(told), "{setting}={value}: {why}");
     }
 }
+
+/// A service that takes a mail for a few at a time says who has it. Whatever ends it then, nobody gets it twice.
+#[laravel::test]
+async fn who_has_a_mail_gets_it_no_more_when_the_service_fails_for_the_others() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    app.scope(async || {
+        world.loft("Coop", Mood::Tires);
+        choose(Some(loft("Coop").await?), Some(loft("Barn").await?)).await?;
+        for is_private in [false, true] {
+            let mut message = note("To four");
+            if is_private {
+                message = message.with(Private);
+            }
+            let four = ["a@example.test", "b@example.test", "c@example.test", "d@example.test"];
+            mail::to(four.map(str::to_owned).to_vec()).queue(message).await?;
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    for _ in 0..4 {
+        app.command("queue:work --stop-when-empty").await;
+        app.travel(2.minutes());
+    }
+    app.scope(async || {
+        let arrived: Vec<Vec<String>> = world.arrived().into_iter().map(|one| one.to).collect();
+        assert_eq!(
+            arrived,
+            [
+                ["a@example.test", "b@example.test"],
+                ["a@example.test", "b@example.test"]
+            ]
+        );
+        for entry in entries().await? {
+            let problem = entry.problem.unwrap_or_default();
+            assert_eq!(entry.status, "sent", "{problem}");
+            assert!(
+                problem.contains("Not to c@example.test, d@example.test: ") && problem.contains("too many letters"),
+                "{problem}"
+            );
+        }
+        // Where it says that nobody has it, the backup brings it to everybody.
+        world.state().room = Some(0);
+        mail::to("a@example.test").send(note("To one")).await?;
+        assert_eq!(world.brought_by(), ["Barn"]);
+
+        Ok(())
+    })
+    .await
+}

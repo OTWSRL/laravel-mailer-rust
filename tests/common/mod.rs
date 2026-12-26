@@ -92,6 +92,8 @@ pub enum Mood {
     GoesRound,
     /// It took it for the others and not for the first, and says why with the mail's own words and its key.
     LeavesOut,
+    /// It took it for the first two, or for as many as there is room for, and has too many then.
+    Tires,
     /// It will never take this mail, and says so with the mail's own words.
     Quotes,
     /// It can't take it now, and says why in a few sentences.
@@ -299,7 +301,9 @@ impl Service for Pigeons {
                 Ok(Err(Problem::field("loft", "No pigeon knows that loft.")))
             }
             Mood::Well => Ok(Ok(())),
-            Mood::Refuses | Mood::LeavesOut | Mood::GoesRound => Ok(Err(Problem::form("The pigeons are on strike."))),
+            Mood::Refuses | Mood::LeavesOut | Mood::GoesRound | Mood::Tires => {
+                Ok(Err(Problem::form("The pigeons are on strike.")))
+            }
             Mood::Quotes => Ok(Err(Problem::field(
                 "whistle",
                 format!("Nobody hears {whistle} up here."),
@@ -384,6 +388,22 @@ impl Service for Pigeons {
                         settings.get("whistle")
                     )),
                 );
+            }
+            Mood::Tires => {
+                letter.handing_over();
+                let mut all: Vec<String> = letter.recipients().map(|one| one.email().to_owned()).collect();
+                let mut state = self.world.state();
+                let others = all.split_off(state.room.unwrap_or(2).min(all.len()));
+                if !all.is_empty() {
+                    state.arrived.push(Arrived {
+                        by: loft,
+                        to: all,
+                        ..Arrived::default()
+                    });
+                }
+                drop(state);
+                letter.went_to_all_but(others.iter().map(String::as_str));
+                return Err(Failure::busy("The pigeons have too many letters."));
             }
             Mood::Quotes => {
                 return Err(Failure::refused(format!("Pigeons that quote: “{}”.", letter.subject())));

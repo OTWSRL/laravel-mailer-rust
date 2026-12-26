@@ -87,7 +87,8 @@ as on a fresh site, may the package that asks for codes let people in without on
 **The last line is the application's own choice, and this package doesn't see those mails.** Look for `mail::mailer(` in
 the application before you rely on "Do not send any email" or on the log. A mail in the queue names the mailer that was the
 default when it was queued. When `MAIL_MAILER` had another value until lately, name that one in `MAILER_INSTEAD_OF`: its
-mails then go through the connections, and are held, like all others.
+mails then go through the connections, and are held, like all others. A `failover` that is the application's mailer today
+still reaches it as a member.
 
 **Picking by hand.** With `MAILER_TAKE_OVER=false` the application sends as `MAIL_MAILER` says, and the mailer
 `connections` is there beside the others: for one mail, `mail::mailer("connections")`, or for all, `MAIL_MAILER=connections`.

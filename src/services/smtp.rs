@@ -37,6 +37,10 @@ const GOODBYE: Duration = Duration::from_millis(500);
 /// How long a server is left alone before it is called again for the rest of a mail's recipients.
 const BETWEEN_CALLS: Duration = Duration::from_millis(500);
 
+/// How many calls in a row may fail before the rest of the recipients are given up, each with twice the pause
+/// before it: a server that starts anew is away for some seconds.
+const IN_VAIN: u32 = 4;
+
 pub(super) struct Smtp;
 
 impl Service for Smtp {
@@ -384,30 +388,36 @@ impl<'a> Way<'a> {
 }
 
 /// Brings a mail to a mail server. One call does for most. A server that takes only so many mails in one,
-/// or that wants to be asked again for one of the recipients, is called again for those, as long as each
-/// call reaches somebody: the others have the mail already, so nobody can send it once more for all.
+/// or that wants to be asked again for one of the recipients, is called again for those: the others have the
+/// mail already, so nobody can send it once more for all.
 async fn deliver(
     server: &Server,
     addresses: &[std::net::SocketAddr],
     mail: &Outgoing<'_>,
 ) -> Result<SentMessage, Failure> {
     let mut way = Way::of(mail);
+    let mut in_vain = 0;
     loop {
         let before = way.reached;
-        if let Err(failure) = a_call(server, addresses, &mut way).await {
-            if way.reached == 0 {
-                return Err(failure);
-            }
-            if way.reached == before {
-                return way.end(Some(&failure));
+        let ended = a_call(server, addresses, &mut way).await;
+        if way.reached > before {
+            in_vain = 0;
+        } else {
+            match ended {
+                Err(failure) if way.reached == 0 => return Err(failure),
+                Err(failure) if failure.end() == End::Refused || in_vain == IN_VAIN => {
+                    return way.end(Some(&failure));
+                }
+                Err(_) => in_vain += 1,
+                Ok(()) => return way.end(None),
             }
         }
-        if way.rest.is_empty() && way.waiting.is_empty() || way.reached == before {
+        if way.rest.is_empty() && way.waiting.is_empty() {
             return way.end(None);
         }
         way.rest
             .extend(std::mem::take(&mut way.waiting).into_iter().map(|(address, _)| address));
-        tokio::time::sleep(BETWEEN_CALLS).await;
+        tokio::time::sleep(BETWEEN_CALLS * 2_u32.pow(in_vain)).await;
     }
 }
 

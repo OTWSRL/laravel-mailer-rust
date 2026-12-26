@@ -482,6 +482,38 @@ async fn a_mail_that_went_to_some_in_time_goes_to_nobody_twice() -> laravel::Res
     .await
 }
 
+/// Nobody else can bring it to the rest of them: the others would get it twice.
+#[laravel::test]
+async fn a_server_that_is_away_between_two_calls_is_called_again() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        for greeting in ["421 4.3.2 shutting down", ""] {
+            {
+                let mut state = office.state();
+                state.calls = 0;
+                (state.most, state.in_a_call) = (Some(2), Some((2, "421 4.7.0 enough for one call")));
+            }
+            let theirs = office.clone();
+            let away = async move {
+                until(async || theirs.state().calls == 3).await;
+                theirs.state().answers = [("GREETING", greeting)].into();
+                sleep(Duration::from_secs(2)).await;
+                theirs.state().answers.clear();
+            };
+            let (sent, ()) = tokio::join!(mail::to(some(12)).send(note("To many")), away);
+            sent?;
+            assert_eq!(whom(&office), some(12), "{greeting}");
+            assert_eq!(entries().await?.pop().unwrap().problem, None);
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// Nothing of the mail has left then, so it comes from the backup once, and the queue may try it again.
 #[laravel::test]
 async fn a_server_that_never_speaks_has_no_mail() -> laravel::Result<()> {

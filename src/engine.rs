@@ -513,17 +513,24 @@ async fn once(
     let took = begun.elapsed().as_secs();
     let label = &service.label;
     let is_over = ended.is_err();
-    if let Ok(Ok(ended)) = ended {
-        return ended;
-    }
+    let failure = match ended {
+        Ok(Ok(Ok(sent))) => return Ok(sent),
+        Ok(Ok(Err(failure))) => Some(failure),
+        _ => None,
+    };
+    // Some have the mail, and whoever is given it next would bring it to them once more.
     if let Some(others) = letter.others() {
+        let why = failure.as_ref().map_or(
+            "There was no time left for this address, so it may not have got the mail.",
+            Failure::why,
+        );
         for address in others {
-            letter.left_out(
-                &address,
-                "There was no time left for this address, so it may not have got the mail.",
-            );
+            letter.left_out(&address, why);
         }
         return Ok(SentMessage::default());
+    }
+    if let Some(failure) = failure {
+        return Err(failure);
     }
 
     Err(match (is_over, letter.is_here()) {
