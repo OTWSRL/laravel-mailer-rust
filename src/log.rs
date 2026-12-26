@@ -4,6 +4,7 @@
 //! when somebody switched that on, in a table of its own, and never for a mail that is private or
 //! that carries what lets its reader in.
 
+use std::borrow::Cow;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::Duration;
 
@@ -202,6 +203,9 @@ pub(crate) struct Envelope {
     /// kept either.
     #[serde(default)]
     pub(crate) is_instructed: bool,
+    /// Whether it held pictures itself, which aren't kept either.
+    #[serde(default)]
+    pub(crate) had_pictures: bool,
 }
 
 /// What a mail said, as it is kept.
@@ -731,12 +735,19 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
                 .map(|file| file.file_name().to_owned())
                 .collect(),
             is_instructed: false,
+            had_pictures: false,
         },
         html: whole(email.html()),
         text: whole(email.text()),
     };
     if kept.weight() > MOST_KEPT {
         return (Content::Large, None);
+    }
+    for part in [&mut kept.html, &mut kept.text].into_iter().flatten() {
+        if let Cow::Owned(without) = token::without_pictures(part) {
+            kept.envelope.had_pictures |= without != *part;
+            *part = without;
+        }
     }
     // An answer that goes to `reply+k3j9...@` is written in its reader's name.
     let senders = || {
@@ -907,6 +918,8 @@ pub(crate) enum Not {
     Kept,
     /// It had files, and they aren't kept: without them it is another mail.
     Whole,
+    /// It held pictures itself, and those aren't kept.
+    Pictures,
     /// Another package told a mailer what to do with it, and that isn't kept.
     Instructed,
     /// Somebody did so a moment ago.
@@ -918,6 +931,7 @@ impl Not {
         match self {
             Self::Kept => "It can't be sent again, because what it said wasn't kept.",
             Self::Whole => "It can't be sent again, because it had files with it and files aren't kept.",
+            Self::Pictures => "It can't be sent again, because it had pictures in it and those aren't kept.",
             Self::Instructed => {
                 "It can't be sent again: another package gave instructions with it for whoever sends it, and those aren't kept."
             }
@@ -930,6 +944,9 @@ impl Not {
 pub(crate) fn not_whole(kept: &Kept) -> Option<Not> {
     if !kept.envelope.files.is_empty() {
         return Some(Not::Whole);
+    }
+    if kept.envelope.had_pictures {
+        return Some(Not::Pictures);
     }
 
     kept.envelope.is_instructed.then_some(Not::Instructed)

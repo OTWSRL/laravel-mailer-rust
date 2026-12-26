@@ -1585,6 +1585,66 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
     .await
 }
 
+/// The square of dots that a camera reads signs its reader in, and no reader of texts sees that. So a picture in a
+/// mail isn't kept, and the mail not sent again without it.
+#[laravel::test]
+async fn the_pictures_a_mail_holds_itself_are_not_kept() -> laravel::Result<()> {
+    keep_the_log();
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        choose(Some(loft("Coop").await?), None).await?;
+        settings(values! { keeps_content: true }).await?;
+        let code = "iVBORw0KGgoAAAANSUhEUgAAACEAAAAhAQMAAADs";
+        let with_a_picture = |of: &str| {
+            laravel::mail::Message::new()
+                .subject("Your sign-in")
+                .text("Scan this to sign in")
+                .html(format!(
+                    "<p>Scan this</p><img alt=\"dots\" src=\"{of}{code}==\"><p>Bye</p>"
+                ))
+        };
+        for of in [
+            "data:image/png;base64,",
+            "data:image/svg+xml;base64,",
+            "data:application/octet-stream;base64,",
+        ] {
+            laravel::mail::to("ada@example.test").send(with_a_picture(of)).await?;
+        }
+        assert!(
+            world.arrived().iter().all(|one| one.html.contains(code)),
+            "it goes as it is"
+        );
+        let html: Vec<String> = db::table("mailer_contents").pluck("html").await?;
+        let envelopes: Vec<String> = db::table("mailer_contents").pluck("envelope").await?;
+        assert_eq!(
+            html.len(),
+            1,
+            "what isn't known as a picture is a text that lets somebody in"
+        );
+        assert!(
+            html[0].contains("(picture not kept)") && html[0].contains("<p>Bye</p>"),
+            "{html:?}"
+        );
+        assert!(!html[0].contains(code) && !envelopes[0].contains(code), "{html:?}");
+
+        let mut browser = Browser::of(&app, &ada).await;
+        let path = format!("{LOG}/{}/card", entries().await?[0].id);
+        let card = browser.page(&path).await.to_string();
+        assert!(
+            card.contains("had pictures in it") && !card.contains("Send again"),
+            "{card}"
+        );
+        let answer = browser.press(&path, "again", json!({})).await;
+        answer.assert_status(422);
+        assert!(answer.json().to_string().contains("had pictures in it"));
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn entries_are_deleted_one_by_one_and_all_at_once() -> laravel::Result<()> {
     keep_the_log();

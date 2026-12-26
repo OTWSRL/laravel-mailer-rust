@@ -288,7 +288,9 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   else in it, or with anything behind a step like `/login/` or `/invite/` but a page everybody has, `/login/help` say, it
   counts as one that lets its reader in. So harmless mails aren't kept either: one with a parcel's or an order's number of
   six digits or more in a link, a video's link, a link with `utm_content=button-1a`, or one to
-  `/activate-your-offer/winter`.
+  `/activate-your-offer/winter`. What a button of a form in a mail sends along counts as a link.
+- **Files aren't kept,** and neither are the pictures that a mail holds itself (`data:image/…`): one of them may be the square
+  of dots that signs somebody in. The entry says so, and such a mail isn't sent again.
 - **That wall has holes:** in the text of a mail that nobody marked, "Your code is 123456" is kept where keeping is switched
   on, and so is a link whose secret looks like a word or a short number, `/go/kqzvxjwbplmr` or `?k=48213`. People who manage
   users can read it. Look at what your packages send, and ask their authors for the mark.

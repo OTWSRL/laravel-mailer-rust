@@ -111,8 +111,8 @@ const PAGES: [&str; 14] = [
     "success", "support",
 ];
 
-/// What in HTML leads somewhere: an address stands behind it, however short.
-const LEADS: [&str; 5] = ["href", "src", "action", "formaction", "url"];
+/// What in HTML leads somewhere: an address stands behind it, however short, or what a button sends there.
+const LEADS: [&str; 6] = ["href", "src", "action", "formaction", "url", "value"];
 
 /// Files a page is made of. Their addresses often end in the time they were last changed, `?v=1613724589`.
 const PARTS_OF_A_PAGE: [&str; 7] = [".css", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"];
@@ -171,7 +171,7 @@ fn links(content: &str) -> impl Iterator<Item = &str> {
 /// `content` as its reader's program reads it: an address goes on to where it ends there, the letters that HTML
 /// and addresses write as numbers are letters again, and what the standards write is left out.
 fn read(content: &str) -> String {
-    let content = with_whole_values(&without_pictures(content));
+    let content = with_whole_values(content);
     let mut content = without_closing_tags(&content);
     for standard in STANDARDS {
         if content.contains(standard) {
@@ -266,8 +266,9 @@ fn with_whole_addresses(content: &str) -> String {
     read
 }
 
-/// `content` without the pictures it holds itself, which are long and say nothing.
-fn without_pictures(content: &str) -> Cow<'_, str> {
+/// `content` without the pictures it holds itself. They are long, and one may be the square of dots that signs its reader
+/// in: nobody but a camera reads it.
+pub(crate) fn without_pictures(content: &str) -> Cow<'_, str> {
     const BEGINS: &str = "data:image/";
     if !content.contains(BEGINS) {
         return Cow::Borrowed(content);
@@ -283,7 +284,7 @@ fn without_pictures(content: &str) -> Cow<'_, str> {
             .map(|(_, data)| data.trim_start_matches(is_of_one));
         match data {
             Some(after) => {
-                read.push_str("picture");
+                read.push_str("(picture not kept)");
                 read.push_str(after);
             }
             None => {
@@ -445,9 +446,16 @@ fn percents(content: &str) -> String {
 }
 
 /// Whether a piece of the mail can lead somewhere: an address, whole or from this site's root or
-/// from where the reader is, with or without its `https://`.
+/// from where the reader is, with or without its `https://`. Or the rest of one behind a sign that ended it here and
+/// doesn't in a mail program: `Hara&token=k3j9x2q7`, `token=k3j9x2q7`.
 fn is_link(chunk: &str) -> bool {
-    chunk.contains(['/', '?', '\\']) || chunk.contains("www.") || chunk.contains("mailto:")
+    chunk.contains(['/', '?', '\\'])
+        || chunk.contains("www.")
+        || chunk.contains("mailto:")
+        || (chunk.contains('&') && chunk.contains('='))
+        || chunk
+            .split_once('=')
+            .is_some_and(|(name, value)| !value.is_empty() && is_telling(name))
 }
 
 fn carries(chunk: &str, own: &str) -> bool {
@@ -934,6 +942,17 @@ mod tests {
             "<a href=\"https://example.com/in?n=O'Hara&token=k3j9x2q7".to_owned(),
             "See https://example.com/in?name=(Ada)&token=k3j9x2q7 today".to_owned(),
             "See https://example.com/in?name=O'Hara;token=k3j9x2q7 today".to_owned(),
+            // Without the scheme, or in signs of its own, an address goes on behind a sign that may end one.
+            "example.com/in?name=O'Hara&token=k3j9x2q7".to_owned(),
+            "/in?name=O'Hara&token=k3j9x2q7".to_owned(),
+            "myapp:in?name=O'Hara&token=k3j9x2q7".to_owned(),
+            "example.com/in?a=1;token=welcome".to_owned(),
+            "(https://example.com/in?n=(Ada)&token=k3j9x2q7)".to_owned(),
+            "[Sign in](https://example.com/in?n=(Ada)&token=k3j9x2q7)".to_owned(),
+            "'https://example.com/in?name=O'Hara&token=k3j9x2q7'".to_owned(),
+            "https://example.com/in?name=Ada Bianchi&token=k3j9x2q7".to_owned(),
+            "<form action=\"https://example.com/in\"><input name=\"token\" value=\"k3j9x2q7\">".to_owned(),
+            "<button name=t value=k3j9x2q7>Sign in</button>".to_owned(),
             // And what stands in front of an address inside an address is one.
             "example.com/login/k3j9x2q7?next=https://example.com/".to_owned(),
             "/login/k3j9x2q7?next=https://example.com/".to_owned(),
@@ -1020,7 +1039,10 @@ mod tests {
             "https://example.com/login/help?lang=en",
             "https://example.com/join/us",
             "(See https://example.com/shop; it's open.) Don't miss <a href='https://example.com/a'>it</a>;",
-            "<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk\">",
+            "<img src=\"(picture not kept)\">",
+            // Forms that say what they do.
+            "<input type=\"submit\" value=\"Track my order\"><input name=\"q\" value=\"red shoes\"><li value=\"3\">",
+            "Sizes: S=34, M=38 & L=42. AT&T = a company, x=y&z.",
             "<img src=\"https://pictures.example.com/2026/12/photo-1024x683.jpg\">",
             "<style>@media(max-width:600px){.a{background:url(https://example.com/x.png);color:#334455}}</style>",
             "<style>.a{background:url('https://example.com/x.png');color:#334455}</style>",
