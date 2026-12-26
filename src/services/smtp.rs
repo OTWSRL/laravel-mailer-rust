@@ -341,6 +341,9 @@ struct Way<'a> {
     mail: &'a Outgoing<'a>,
     /// Whom the server wasn't asked about yet.
     rest: Vec<Address>,
+    /// How many of these, the first ones, it said yes to before it ended the call at another address. They get the mail
+    /// before it is asked about anybody else.
+    sure: usize,
     /// Whom it took nothing for yet, and why.
     waiting: Vec<(Address, Failure)>,
     /// At whose address it ended a call, and for nothing that came before in it. They are asked about once more, after
@@ -365,6 +368,7 @@ impl<'a> Way<'a> {
         Self {
             mail,
             rest: mail.to.clone(),
+            sure: 0,
             waiting: Vec::new(),
             aside: Vec::new(),
             is_their_turn: false,
@@ -564,40 +568,45 @@ async fn a_round(smtp: &mut AsyncSmtpConnection, options: &[MailParameter], way:
         return Err(out_of_turn());
     }
 
+    let sure = std::mem::take(&mut way.sure);
     let mut taken = Vec::new();
-    let mut ended = Ok(());
     while let Some(address) = way.rest.first().cloned() {
-        match smtp.command(Rcpt::new(address.clone(), Vec::new())).await {
-            Ok(answer) if is_yes(&answer) => taken.push(address),
-            Ok(_) => ended = Err(out_of_turn()),
+        let ended = match smtp.command(Rcpt::new(address.clone(), Vec::new())).await {
+            Ok(answer) if is_yes(&answer) => {
+                taken.push(address);
+                None
+            }
+            Ok(_) => Some(out_of_turn()),
             // The call ends here. Without a number the connection broke.
             Err(error) if matches!(error.status().map(u16::from), None | Some(421)) => {
                 let failure = at_the_end(&error);
                 way.ended_there(failure.clone());
-                ended = Err(failure);
+                Some(failure)
             }
             // It takes no more of them at a time.
             Err(error) if !taken.is_empty() && error.status().map(u16::from) == Some(452) => break,
             Err(error) => {
                 way.turned_down |= !error.is_transient();
                 way.missed(address, at_an_address(&error), error.is_transient());
+                None
             }
-        }
-        if ended.is_err() {
-            break;
+        };
+        if let Some(failure) = ended {
+            way.sure = taken.len();
+            way.rest.splice(..0, taken);
+
+            return Err(failure);
         }
         way.rest.remove(0);
+        if taken.len() == sure && sure > 0 {
+            break;
+        }
     }
-    if ended.is_ok() && taken.is_empty() {
+    if taken.is_empty() {
         return Ok(());
     }
 
-    let mail = way.mail;
-    let handed = match ended {
-        Ok(()) => the_text(smtp, mail, &taken).await,
-        Err(failure) => Err(failure),
-    };
-    match handed {
+    match the_text(smtp, way.mail, &taken).await {
         Ok(()) => {
             way.reached(taken.len());
             Ok(())

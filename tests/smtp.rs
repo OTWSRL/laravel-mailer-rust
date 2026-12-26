@@ -478,6 +478,16 @@ async fn an_address_at_which_a_server_ends_the_call_is_left_to_the_end() -> lara
             assert_eq!((office.state().calls, whom(&other)), (1, vec![stranger.to_owned()]));
         }
 
+        // Nor does an answer that is neither a yes nor a no lose whoever it said yes to before.
+        {
+            let mut state = office.state();
+            (state.most, state.ends_at) = (Some(2), [(stranger, "220 what\r\n")].into());
+        }
+        let to = [some(3), vec![stranger.to_owned()]].concat();
+        mail::to(to).send(note("A question")).await?;
+        assert_eq!((whom(&office), whom(&other)), (some(3), vec![stranger.to_owned()]));
+        office.state().most = None;
+
         // One it has asked to wait before that isn't at fault, and neither is whoever comes after.
         {
             let mut state = office.state();
@@ -555,7 +565,7 @@ async fn many_wrong_addresses_keep_a_mail_from_nobody() -> laravel::Result<()> {
 
         // At each of these both servers end the call. There are too many of them for one server's time.
         choose(Some(main), Some(backup)).await?;
-        let strangers: Vec<&'static str> = (0..40).map(|nth| &*format!("s{nth:02}@example.test").leak()).collect();
+        let strangers: Vec<&'static str> = (0..60).map(|nth| &*format!("s{nth:02}@example.test").leak()).collect();
         for one in [&office, &other] {
             let mut state = one.state();
             (state.most_wrong, state.nobody) = (None, Vec::new());
