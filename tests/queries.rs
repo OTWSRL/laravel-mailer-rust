@@ -53,7 +53,14 @@ async fn cost(app: &laravel::Application) -> laravel::Result<(Vec<String>, Vec<(
     let queries = Queries::listen();
     let mut browser = Browser::new(app);
     browser.get("/admin/login").await;
-    queries.take();
+    // A mail that was sent before this has work of its own behind it.
+    loop {
+        queries.take();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        if queries.take().is_empty() {
+            break;
+        }
+    }
     browser
         .post("/admin/login", &[("email", ada.email.as_str()), ("password", PASSWORD)])
         .await
