@@ -563,10 +563,14 @@ async fn attempt(
             && !is_over
             && match (&place, turn.rank) {
                 (Some(place), rank) => {
-                    if failure.is_everybodys() {
+                    let is_everybodys = failure.is_everybodys();
+                    if is_everybodys {
                         place.rest();
                     }
-                    (rank == Rank::First || turn.is_last) && place.may_go_again(end.min(patient_until)).await
+                    // An address of its own at which the service has enough is the queue's to try later. Somebody who waits
+                    // for a mail has no time for that.
+                    (rank == Rank::First || turn.is_last && is_everybodys)
+                        && place.may_go_again(end.min(patient_until)).await
                 }
                 (None, _) => tokio::time::timeout_at(end - PAUSE, tokio::time::sleep(PAUSE))
                     .await

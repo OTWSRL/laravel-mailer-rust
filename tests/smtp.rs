@@ -684,6 +684,8 @@ async fn nobody_rests_for_an_address_at_which_a_server_ends_the_call() -> larave
             assert!(strange.is_err());
             let took = order?;
             assert!(took < Duration::from_millis(700), "{answer}: the order took {took:?}");
+            // Nor does the one mail call the server again and again. The queue tries it later.
+            assert_eq!(std::mem::take(&mut office.state().calls), 2, "{answer}");
         }
 
         Ok(())
