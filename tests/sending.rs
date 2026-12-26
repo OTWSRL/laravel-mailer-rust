@@ -33,6 +33,33 @@ async fn code() -> laravel::Result<mail::SentMessage> {
     mail::to("ada@example.test").send(note("Your code").with(Private)).await
 }
 
+/// Sends a code beside a crowd, and says how many of the crowd's mails were brought from then on until it was. A slow
+/// machine is slow for them all, so this says whom it waited for, and a clock would say how busy the machine is.
+async fn code_beside_a_crowd(world: &World) -> laravel::Result<usize> {
+    let before = world.state().arrived.len();
+    code().await?;
+    let arrived = &world.state().arrived;
+    let codes = arrived.iter().skip(before).position(|one| one.subject == "Your code");
+
+    Ok(codes.expect("it was brought"))
+}
+
+/// What `sending` comes to, and how long it goes on once its `mails` are out: it waits for nothing but their entries
+/// then. What a slow machine needs to send them isn't in it.
+async fn once_they_are_out<T>(world: &World, mails: usize, sending: impl Future<Output = T>) -> (T, Duration) {
+    let sending = async { (sending.await, Instant::now()) };
+    let are_out = async {
+        while world.state().arrived.len() < mails {
+            sleep(Duration::from_millis(10)).await;
+        }
+        Instant::now()
+    };
+    let are_out = timeout(Duration::from_secs(60), are_out);
+    let ((sent, ended), out) = tokio::join!(sending, are_out);
+
+    (sent, ended.duration_since(out.expect("they went out")))
+}
+
 /// The framework ends a request at its next wait once the browser has gone.
 #[laravel::test]
 async fn whoever_leaves_while_a_mail_is_out_takes_neither_its_entry_nor_its_backup_away() -> laravel::Result<()> {
@@ -64,25 +91,27 @@ async fn a_flood_of_mails_leaves_room_for_a_code() -> laravel::Result<()> {
         choose(Some(loft("Coop").await?), None).await?;
         world.loft("Coop", Mood::Crowded);
         world.state().room = Some(3);
-        let flood = join_all((0..40).map(|_| send("Contact")));
+        let flood = join_all((0..40).map(|_| async {
+            let began = Instant::now();
+            (send("Contact").await, began.elapsed())
+        }));
         let private = async {
             sleep(Duration::from_millis(300)).await;
-            let began = Instant::now();
-            (code().await, began.elapsed())
+            code_beside_a_crowd(&world).await
         };
-        let (sent, (code, took)) = tokio::join!(flood, private);
-        code?;
-        assert!(took < Duration::from_secs(3), "{took:?}");
+        let (sent, behind) = tokio::join!(flood, private);
+        let behind = behind?;
+        assert!(behind <= 8, "it waited for {behind} of 40");
         assert!(world.state().out.1 <= 3, "it is given no more than it takes at once");
         // Whoever comes together with twenty others is served all the same: at one a second in each of two
-        // places there is room for fifteen seconds' worth.
-        let went = sent.iter().filter(|one| one.is_ok()).count();
-        assert!((26..=34).contains(&went), "{went} went");
-        let why = sent
-            .into_iter()
-            .find_map(Result::err)
-            .expect("some waited in vain")
-            .to_string();
+        // places there is room for fifteen seconds' worth, thirty or so, and fewer where a second's mail takes longer.
+        let went = sent.iter().filter(|(one, _)| one.is_ok()).count();
+        assert!((20..=34).contains(&went), "{went} went");
+        // And nobody is turned away before the fifteen seconds are over, on any machine.
+        let in_vain = sent.into_iter().filter_map(|(one, took)| Some((one.err()?, took)));
+        let (why, took) = in_vain.min_by_key(|(_, took)| *took).expect("some waited in vain");
+        assert!(took >= Duration::from_secs(15), "{took:?}");
+        let why = why.to_string();
         assert!(why.contains("waited in vain"), "{why}");
 
         Ok(())
@@ -104,17 +133,17 @@ async fn a_flood_of_private_mails_leaves_room_for_a_code() -> laravel::Result<()
             mail::to(format!("stranger{nth}@example.test")).send(mail).await
         }));
         let codes = async {
-            let mut took = Vec::new();
+            let mut behind = Vec::new();
             for _ in 0..3 {
                 sleep(Duration::from_millis(700)).await;
-                let began = Instant::now();
-                took.push((code().await.is_ok(), began.elapsed()));
+                behind.push(code_beside_a_crowd(&world).await);
             }
-            took
+            behind
         };
         let (_, codes) = tokio::join!(flood, codes);
-        for (went, took) in codes {
-            assert!(went && took < Duration::from_millis(2_500), "{went} {took:?}");
+        for behind in codes {
+            let behind = behind?;
+            assert!(behind <= 8, "it waited for {behind} of 60");
         }
 
         Ok(())
@@ -876,11 +905,12 @@ async fn a_log_that_is_locked_holds_a_mail_for_two_seconds() -> laravel::Result<
         laravel::task::background(hold(lock, locked, is_free))?;
         is_locked.await.expect("it is locked");
         let began = Instant::now();
-        send("Hello").await?;
+        let (sent, waited) = once_they_are_out(&world, 1, send("Hello")).await;
         let took = began.elapsed();
+        sent?;
         assert!(
-            took >= Duration::from_secs(2) && took < Duration::from_millis(2_800),
-            "{took:?}"
+            took >= Duration::from_secs(2) && waited < Duration::from_millis(2_800),
+            "{took:?}, and {waited:?} once it was out"
         );
         assert_eq!(world.brought_by(), ["Coop"]);
         drop(free);
@@ -943,10 +973,10 @@ async fn entries_that_have_to_wait_are_written_when_there_is_room() -> laravel::
         let (free, is_free) = oneshot::channel::<()>();
         laravel::task::background(hold_the_log(locked, is_free))?;
         is_locked.await.expect("it is locked");
-        let began = Instant::now();
-        let sent = join_all((0..20).map(|_| async { send("Order").await.is_ok() })).await;
+        let orders = join_all((0..20).map(|_| async { send("Order").await.is_ok() }));
+        let (sent, waited) = once_they_are_out(&world, 20, orders).await;
         assert_eq!(sent.iter().filter(|went| **went).count(), 20);
-        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        assert!(waited < Duration::from_secs(3), "{waited:?}");
         sleep(Duration::from_millis(500)).await;
         drop(free);
         for _ in 0..50 {

@@ -1045,6 +1045,15 @@ async fn the_word_to_the_managers_and_a_test_wait_behind_no_flood() -> laravel::
         world.loft("Coop", Mood::Crowded);
         world.state().room = Some(3);
         let mut browser = Browser::of(&app, &ada).await;
+        // How many of the crowd's mails were brought before the last that isn't one of them.
+        let behind = |arrived: &[common::Arrived]| {
+            let last = arrived.iter().rposition(|one| one.subject != "Contact");
+
+            arrived[..last.expect("one that isn't of the crowd")]
+                .iter()
+                .filter(|one| one.subject == "Contact")
+                .count()
+        };
         let flood = async || {
             let one = || async { laravel::mail::to("office@example.test").send(note("Contact")).await };
             let sent: Vec<_> = (0..24).map(|_| laravel::task::spawn(one())).collect();
@@ -1054,34 +1063,28 @@ async fn the_word_to_the_managers_and_a_test_wait_behind_no_flood() -> laravel::
         };
 
         let crowd = flood().await;
-        let begun = std::time::Instant::now();
         browser
             .press(&card(&edit(coop)), "test", json!({ "to": "bo@example.test" }))
             .await
             .assert_ok();
-        // Three at once take a second each: behind the crowd it would have been eight.
-        let took = begun.elapsed();
-        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        let before_it = behind(&world.state().arrived);
+        assert!(before_it <= 12, "the test waited for {before_it} of 24");
         for mail in crowd {
             let _ = mail.await;
         }
+        world.arrived();
         let crowd = flood().await;
         browser.save(SETTINGS, PASSWORD, &[("from_name", "Somebody")]).await;
         assert_eq!(said(browser.last()), "");
-        // The service has room for three whoever asks, so a word may be told to come again, and does.
-        let is_word = |one: &&common::Arrived| one.text.contains("How Acme Site");
-        let mut told = 0;
-        let both = async {
-            while told < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                told += world.arrived().iter().filter(is_word).count();
-            }
-        };
-        let is_told = tokio::time::timeout(std::time::Duration::from_secs(12), both).await;
-        assert!(is_told.is_ok(), "it waited in vain");
         for mail in crowd {
             let _ = mail.await;
         }
+        // By now both were told, or stood behind the whole crowd.
+        let arrived = world.arrived();
+        let words = arrived.iter().filter(|one| one.text.contains("How Acme Site")).count();
+        assert_eq!(words, 2, "{} arrived", arrived.len());
+        let before_them = behind(&arrived);
+        assert!(before_them <= 12, "the words waited for {before_them} of 24");
 
         Ok(())
     })
