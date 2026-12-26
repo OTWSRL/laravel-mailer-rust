@@ -1151,6 +1151,9 @@ async fn a_deletion_and_the_clean_up_never_wait_for_each_other() -> laravel::Res
 
 /// The clean-up holds the room of the log's newest entries while it deletes what their mails said, and
 /// waits there for whoever holds that. It gives up, at the server too, and mails have their entries again.
+///
+/// The application is as one that is served: in the environment `testing` a change is a part of a test's
+/// transaction, so the server isn't told how long this one may take.
 #[laravel::test]
 async fn a_clean_up_that_has_to_wait_holds_the_log_for_ten_seconds() -> laravel::Result<()> {
     if !["mysql", "mariadb"].contains(&database().0.as_str()) {
@@ -1158,7 +1161,7 @@ async fn a_clean_up_that_has_to_wait_holds_the_log_for_ten_seconds() -> laravel:
     }
     keep_the_log();
     let world = World::default();
-    let app = apart(&world, "held", |builder| builder).await;
+    let app = apart(&world, "held", |builder| builder.with_env("APP_ENV", "staging")).await;
     let (stopped, is_stopped) = oneshot::channel();
     let (gave_up, has_given_up) = oneshot::channel();
     let holding = app.scope(async || {
@@ -1179,14 +1182,19 @@ async fn a_clean_up_that_has_to_wait_holds_the_log_for_ten_seconds() -> laravel:
         let _ = stopped.send(());
         let took: Duration = has_given_up.await.expect("the clean-up ends");
         assert!(took < Duration::from_secs(14), "{took:?}");
-        // What it held is free, though the other one still holds the text.
+        // What it held is free, though the other one still holds the text. The server ends the clean-up by itself,
+        // a second or two after it gave up, so the entry may come after the mail has gone. Left to its own limit
+        // the server would hold the room for forty seconds more.
         send("The third").await?;
-        let written: i64 = entries()
+        let free_again = Instant::now() + Duration::from_secs(10);
+        while !entries()
             .await?
             .iter()
-            .filter(|one| one.subject.as_deref() == Some("The third"))
-            .count() as i64;
-        assert_eq!(written, 1);
+            .any(|one| one.subject.as_deref() == Some("The third"))
+        {
+            assert!(Instant::now() < free_again, "the server still holds the log's room");
+            sleep(Duration::from_millis(50)).await;
+        }
         drop(free);
 
         Ok::<_, laravel::Error>(())
