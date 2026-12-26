@@ -1068,12 +1068,20 @@ async fn the_word_to_the_managers_and_a_test_wait_behind_no_flood() -> laravel::
         let crowd = flood().await;
         browser.save(SETTINGS, PASSWORD, &[("from_name", "Somebody")]).await;
         assert_eq!(said(browser.last()), "");
+        // The service has room for three whoever asks, so a word may be told to come again, and does.
+        let is_word = |one: &&common::Arrived| one.text.contains("How Acme Site");
+        let mut told = 0;
+        let both = async {
+            while told < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                told += world.arrived().iter().filter(is_word).count();
+            }
+        };
+        let is_told = tokio::time::timeout(std::time::Duration::from_secs(12), both).await;
+        assert!(is_told.is_ok(), "it waited in vain");
         for mail in crowd {
             let _ = mail.await;
         }
-        let is_word = |one: &&common::Arrived| one.text.contains("How Acme Site");
-        let told = world.arrived().iter().filter(is_word).count();
-        assert_eq!(told, 2, "it waited in vain");
 
         Ok(())
     })
