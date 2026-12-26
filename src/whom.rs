@@ -11,7 +11,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use laravel::mail::{Address, Email};
 use sha2::{Digest, Sha256};
 
-use crate::log::as_sent;
 use crate::secret::hex;
 use crate::service::{End, Failure, in_a_line};
 
@@ -106,6 +105,20 @@ pub(crate) struct Open {
     pub(crate) bcc: Vec<Address>,
 }
 
+/// Where a mail to `address` goes: capital letters make no difference, and neither does a domain's way of writing. Nothing
+/// that can't be seen is left out, and no letter counts as another that looks like it: that is somebody else's address,
+/// and whoever may type one mustn't take a person's place.
+fn delivered_to(address: &Address) -> String {
+    let address = address.email();
+    let ascii = address.rsplit_once('@').and_then(|(local, domain)| {
+        let domain = idna::domain_to_ascii(domain).ok()?;
+
+        Some(format!("{local}@{domain}"))
+    });
+
+    ascii.unwrap_or_else(|| address.to_owned()).to_ascii_lowercase()
+}
+
 impl Whom {
     /// Whom `email` is for, each address once: where it stands first.
     pub(crate) fn of(email: &Email) -> Self {
@@ -118,7 +131,7 @@ impl Whom {
         let mut places = HashMap::new();
         for (addresses, stands) in lists {
             for address in addresses {
-                places.entry(as_sent(address.email())).or_insert_with(|| {
+                places.entry(delivered_to(address)).or_insert_with(|| {
                     all.push(Delivery {
                         address: address.clone(),
                         stands,
@@ -190,7 +203,7 @@ impl Whom {
     }
 
     fn place(&self, address: &Address) -> Option<usize> {
-        self.places.get(&as_sent(address.email())).copied()
+        self.places.get(&delivered_to(address)).copied()
     }
 
     pub(crate) fn leaves_out(&self, address: &Address, why: &Failure) {
@@ -278,7 +291,7 @@ impl Whom {
         // second for the first.
         self.key.clone_from(&self.id);
         if places.len() < self.all.len() {
-            let mut sorted: Vec<String> = places.iter().map(|at| as_sent(self.all[*at].address.email())).collect();
+            let mut sorted: Vec<String> = places.iter().map(|at| delivered_to(&self.all[*at].address)).collect();
             sorted.sort_unstable();
             let whom = hex(&Sha256::digest(sorted.join(" ")));
             self.key = format!("{}-{}", self.id, &whom[..16]);

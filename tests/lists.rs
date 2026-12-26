@@ -316,6 +316,21 @@ async fn whoever_stands_on_a_mail_twice_has_it_once() -> laravel::Result<()> {
             ("sent", Some("Coop, after 2 had it: The pigeons are tired."))
         );
 
+        // One that only looks like another is somebody else's: whoever types it into a form can't take the shop's place.
+        for typed in [
+            "\u{200b}shop@example.test",
+            "s\u{ad}hop@example.test",
+            "\u{212a}@example.test",
+        ] {
+            let own = if typed.contains('p') {
+                "shop@example.test"
+            } else {
+                "k@example.test"
+            };
+            mail::to(typed).bcc(own).send(note("An order")).await?;
+            assert_eq!(brought(), [[typed, own]]);
+        }
+
         Ok(())
     })
     .await
