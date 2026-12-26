@@ -624,7 +624,7 @@ mod tests {
         let gate = gates.gate(1);
         let (mut newer, older) = (gate.stand(7, an_order()), gate.stand(5, an_order()));
         drop(under_way);
-        assert!(older.await.is_ok());
+        assert_eq!(tokio::time::timeout(SOON, older).await, Ok(Ok(())));
         assert!(newer.try_recv().is_err());
     }
 
