@@ -334,17 +334,27 @@ async fn the_frameworks_own_links_are_not_kept_in_any_form_they_can_have() -> la
         mail::to("ada@example.test")
             .send(note("Hello").tag("way", "k3J9x2Q7mZ4vT8pL"))
             .await?;
+        // Where a link leads, which the log doesn't show; an address that a program wrote in pieces; and dots for a camera.
+        for page in [
+            "<a href=\"https://app.example.test/in/k3j9x2q7\">Enter</a>".to_owned(),
+            "<p>Open https://app.example.test/in/<!-- -->k3j9x2q7<!-- --> now</p>".to_owned(),
+            format!("<pre>{}</pre>", "█▀▄ \n".repeat(40)),
+        ] {
+            mail::to("ada@example.test")
+                .send(Message::new().subject("Hello").html(page))
+                .await?;
+        }
         // And in a subject.
         mail::to("ada@example.test")
             .send(note("https://s.example/x7Kq"))
             .await?;
 
         let entries = entries().await?;
-        assert_eq!(entries.len(), 11);
+        assert_eq!(entries.len(), 14);
         for one in &entries {
             assert_eq!(one.content, "link", "{one:?}");
         }
-        assert!(entries[0].subject.is_some() && entries[10].subject.is_none());
+        assert!(entries[0].subject.is_some() && entries[13].subject.is_none());
         assert_eq!(rows("mailer_contents").await?, 0);
 
         Ok(())

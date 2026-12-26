@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn the_words_of_a_page_stand_in_its_lines() {
-        let page = "<!DOCTYPE html><html><head><title>Order 7</title><style>p { color: red } </styles></style>\
+        let page = "<!DOCTYPE html><html><head><title>Order 7</title><style>p { color: red } </styles> b { } </style>\
                     <!--[if mso]><p>Outlook</p><![endif]--></head><body>\n<h1>Your order</h1>\n <p>Hello <b>A</b>da,<br>it is\n on \
                     its&nbsp;way.</p><table><tr><td>2</td><td>Red shoes</td></tr><tr><td>1</td><td>Hat &amp; scarf</td></tr>\
                     </table><img src=\"https://example.com/a.png\" alt='The \"Shop\"'><script>steal(\"</p>\")</script>\

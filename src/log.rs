@@ -714,12 +714,8 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
             .chain(headers().map(|(_, value)| value.as_str()))
             .chain(email.attachments().iter().map(|file| file.file_name()))
     };
-    let names = [email.to(), email.cc(), email.bcc(), email.reply_to()]
-        .into_iter()
-        .flatten()
-        .filter_map(Address::name);
-    // A name can be as long as a text. What is over by itself is over once it is encrypted, so nothing of it is read.
-    if written().chain(names).map(str::len).sum::<usize>() > MOST_KEPT {
+    // What is over by itself is over once it is encrypted, so nothing of it is read.
+    if written().map(str::len).sum::<usize>() > MOST_KEPT {
         return (Content::Large, None);
     }
     let words = email.html().map(words::of).filter(|words| !words.is_empty());
