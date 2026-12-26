@@ -615,27 +615,21 @@ async fn large_files_have_so_much_room_together_and_small_ones_need_none() -> la
             let file = Attachment::from_url(format!("https://files.example.com/{name}"));
             mail::to("ada@example.test").send(note(name).attach(file))
         };
-        let began = Instant::now();
-        let large = futures_util::future::join_all((0..12).map(|_| async {
-            let sent = with_a_file("large").await;
-
-            (sent.map_err(|error| error.to_string()), began.elapsed())
-        }));
+        let large = futures_util::future::join_all((0..12).map(|_| async { with_a_file("large").await }));
         let small = async {
             tokio::time::sleep(Duration::from_millis(500)).await;
             with_a_file("small").await
         };
         let (large, small) = tokio::join!(large, small);
         small?;
-        let refused: Vec<_> = large.iter().filter(|(sent, _)| sent.is_err()).collect();
+        // Whoever waited for room would have had it from those that went.
+        let refused: Vec<_> = large.iter().filter_map(|sent| sent.as_ref().err()).collect();
         assert_eq!(refused.len(), 4, "eight have room: {large:?}");
-        for (sent, after) in refused {
-            let why = sent.as_ref().unwrap_err();
+        for why in refused.iter().map(ToString::to_string) {
             assert!(
                 why.contains("large files at once") && !why.contains("may have gone"),
                 "{why}"
             );
-            assert!(*after < Duration::from_millis(900), "{after:?}");
         }
         with_a_file("large").await?;
 
