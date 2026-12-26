@@ -324,6 +324,7 @@ impl Failure {
     }
 
     /// The same, for what the service said when it was asked about one of the mail's addresses.
+    #[cfg(feature = "smtp")]
     pub(crate) const fn about_this_mail(mut self) -> Self {
         self.is_its_own = true;
 
