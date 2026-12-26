@@ -330,6 +330,38 @@ async fn what_everybody_heard_of_is_let_go_while_somebody_is_owed_the_next_word(
     .await
 }
 
+/// Each way before holds the connections with their keys: whoever saves all day fills no disk with them, and the way of
+/// a day ago stays.
+#[laravel::test]
+async fn whoever_changes_the_way_all_day_leaves_fifty_of_them_behind() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        account("Bo", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        world.loft("Coop", Mood::Later);
+        let mut browser = Browser::of(&app, &ada).await;
+        for nth in 0..53 {
+            let to = if nth % 2 == 0 { barn } else { coop };
+            browser.save(SETTINGS, PASSWORD, &[("main", &to.to_string())]).await;
+            assert_eq!(said(browser.last()), "");
+        }
+        let ways = db::table("mailer_changes").filter(col("before").is_not_null());
+        assert_eq!((ways.count().await?, rows("mailer_changes").await?), (50, 53));
+
+        world.loft("Coop", Mood::Well);
+        app.travel(6.minutes());
+        world.arrived();
+        clean(&app).await;
+        assert!(words(&world).contains(&("Coop".to_owned(), "bo@example.test".to_owned())));
+
+        Ok(())
+    })
+    .await
+}
+
 /// An address that is to be forgotten isn't told on either.
 #[laravel::test]
 async fn a_forgotten_address_stands_at_no_change() -> laravel::Result<()> {
