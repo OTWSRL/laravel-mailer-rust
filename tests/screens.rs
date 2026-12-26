@@ -1204,6 +1204,13 @@ async fn the_log_is_listed_narrowed_and_searched() -> laravel::Result<()> {
         ] {
             assert_eq!(subjects(&format!("?s={text}")).await, ["A letter"], "{text}");
         }
+        // With a letter that nobody sees in it a piece is somebody else's, wherever it stands.
+        laravel::mail::to("a\u{200b}da@example.test")
+            .send(note("To another"))
+            .await?;
+        for text in ["a%E2%80%8Bda", "a%E2%80%8Bda%40example", "%5Cu%7B200b%7Dda"] {
+            assert_eq!(subjects(&format!("?s={text}")).await, ["To another"], "{text}");
+        }
 
         Ok(())
     })
@@ -1408,6 +1415,18 @@ async fn nothing_kept_is_shown_or_sent_while_nothing_is_to_be_kept() -> laravel:
         let answer = browser.press(&path, "again", json!({})).await;
         answer.assert_status(422);
         assert!(answer.text().contains("wasn't kept"), "{}", answer.text());
+
+        // Nor of a mail whose entry says that nothing of it is there, whatever lies beside it.
+        settings(values! { keeps_content: true }).await?;
+        for content in ["private", "link", "off"] {
+            let entry = db::table("mailer_log").filter(col("id").eq(entries().await?[0].id));
+            entry.update(values! { content: content }).await?;
+            let page = browser.page(&path).await.to_string();
+            assert!(!page.contains("The invoice") && !page.contains("Send again"), "{page}");
+            browser.press(&path, "again", json!({})).await.assert_status(422);
+        }
+        settings(values! { keeps_content: false }).await?;
+        db::table("mailer_log").update(values! { content: "kept" }).await?;
         assert!(world.arrived().is_empty());
 
         // The clean-up was stopped before it came to it, and somebody switches it on again.
@@ -1451,6 +1470,14 @@ async fn an_entry_has_a_page_that_says_what_is_kept_and_why_not() -> laravel::Re
         let said = json!({ "part": "lines", "label": "The words of the email", "text": "The invoice" });
         assert!(invoice.as_array().unwrap().contains(&said), "{invoice}");
         assert!(!invoice.to_string().contains("steal"), "{invoice}");
+        // Whoever sends it again sends both halves of it.
+        let text = json!({
+            "part": "lines",
+            "label": "The email as plain text, for programs that don't draw it",
+            "text": "The text of An invoice.",
+        });
+        assert!(invoice.as_array().unwrap().contains(&text), "{invoice}");
+        assert!(invoice.to_string().contains("How it is drawn can hide"), "{invoice}");
 
         let refused = parts(entries[1].id).await.to_string();
         assert!(

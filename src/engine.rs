@@ -1,6 +1,6 @@
 //! The mailer `connections`: what happens to a mail the application sends.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -380,7 +380,7 @@ async fn through(
             );
         }
         let mut problem: Vec<String> = (!tried.is_empty()).then(|| told(&tried)).into_iter().collect();
-        let addresses = listed(&left);
+        let addresses = listed(&left, &log::named(email));
         // Before the long list, since a text that is too long loses its end.
         problem.extend(match later {
             Later::Waits(many, queue) => Some(format!(
@@ -421,7 +421,7 @@ async fn through(
     let before = log::write(email, choices, outcome, place, ahead).await;
 
     let is_refused = tried.iter().all(|(_, failure)| failure.end() == End::Refused);
-    if letter.whom.is_turned_down() && RestOf::is_over(email, is_refused) {
+    if letter.whom.is_turned_down() && RestOf::is_over(email, is_refused).await {
         tracing::warn!(
             mail = email.id(),
             "Email: no connection takes the addresses of a mail for those whom an earlier one didn't come to, so it \
@@ -461,35 +461,39 @@ impl Turn {
     }
 }
 
-/// Whom a mail didn't go to, in words for people: those with one reason together.
-fn listed(left: &[Left]) -> Vec<String> {
-    let mut by_reason: BTreeMap<(&str, bool, &str), Vec<&str>> = BTreeMap::new();
+/// Whom a mail didn't go to, in words for people: those with one reason together. Only those are `named` whom its entry
+/// names beside this. By them it is found when somebody is deleted, and the others are counted.
+fn listed(left: &[Left], named: &HashSet<String>) -> Vec<String> {
+    let mut by_reason: BTreeMap<(&str, bool, &str), (Vec<&str>, usize)> = BTreeMap::new();
     for one in left {
         let reason = (one.by.as_str(), one.may_have_it, one.why.as_str());
-        by_reason.entry(reason).or_default().push(&one.address);
+        let (addresses, all) = by_reason.entry(reason).or_default();
+        *all += 1;
+        if named.contains(&one.address) {
+            addresses.push(&one.address);
+        }
     }
     let mut room = LONGEST_LIST;
 
     by_reason
         .into_iter()
-        .map(|((by, may_have_it, why), addresses)| {
+        .map(|((by, may_have_it, why), (addresses, all))| {
             let fitting = addresses.iter().take(MOST_LISTED).take_while(|address| {
                 let left = room.checked_sub(address.chars().count());
                 room = left.unwrap_or(0);
 
                 left.is_some()
             });
-            // Each reason names one at least.
-            let named = fitting.count().max(1);
-            let more = match addresses.len() - named {
-                0 => String::new(),
-                more => format!(" and {more} more"),
+            // Each reason names one, when there is one to name.
+            let named = fitting.count().max(1).min(addresses.len());
+            let whom = match (named, all - named) {
+                (0, more) => format!("{more} of those who aren't named here"),
+                (_, 0) => addresses[..named].join(", "),
+                (_, more) => format!("{} and {more} more", addresses[..named].join(", ")),
             };
-            let addresses = addresses[..named].join(", ");
-
             let not = if may_have_it { "Perhaps not" } else { "Not" };
 
-            format!("{by}: {not} to {addresses}{more}: {why}")
+            format!("{by}: {not} to {whom}: {why}")
         })
         .collect()
 }
@@ -568,6 +572,7 @@ async fn attempt(
     };
     letter.whom.arrange(service.needs_to);
     let begun = now();
+    let mut was_put_off = false;
     loop {
         let (sent, failure) = match Box::pin(once(&service, &settings, letter, turn, [begun, end])).await {
             Ok(sent) => (sent, None),
@@ -600,9 +605,11 @@ async fn attempt(
                     if is_everybodys {
                         place.rest();
                     }
-                    // An address of its own at which the service has enough is the queue's to try later. Somebody who waits
-                    // for a mail has no time for that.
-                    (rank == Rank::First || turn.is_last && is_everybodys)
+                    // An address of its own at which the service has enough is the queue's to try later, and somebody who
+                    // waits for a mail has no time for that. A mail to one alone may have come by no queue, and nobody
+                    // else has it: it is asked about once more.
+                    let is_put_off = !std::mem::replace(&mut was_put_off, true) && letter.whom.is_for_one();
+                    (rank == Rank::First || turn.is_last && (is_everybodys || is_put_off))
                         && place.may_go_again(end.min(patient_until)).await
                 }
                 (None, _) => tokio::time::timeout_at(end - PAUSE, tokio::time::sleep(PAUSE))

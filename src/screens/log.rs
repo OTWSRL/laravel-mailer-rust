@@ -29,6 +29,10 @@ const DELETE: &str = "delete";
 const CLEAR: &str = "clear";
 const SHOW: &str = "show";
 
+/// Beside the words of a mail in HTML.
+const DRAWN: &str =
+    "These are the words in its HTML. How it is drawn can hide some of them, turn them round or add others.";
+
 const NOT_SHOWN: &str = "The subject of an email, and what it says, are shown only to people who manage users.";
 const ASKED: &str = "Emails can hold codes and links that let their reader in, so the subjects, and what the emails say, are \
                      shown for fifteen minutes after you typed your password.";
@@ -399,6 +403,18 @@ fn less(card: Card, sight: Sight) -> Card {
     }
 }
 
+/// `card` with what a mail said, for somebody who may be about to send it again: both halves of it, and that the one was
+/// drawn in a way that isn't seen here.
+fn said(card: Card, shown: &Shown) -> Card {
+    let card = card.lines("The words of the email", &shown.words);
+    let Some(text) = shown.text.as_deref() else {
+        return if shown.is_page { card.text(DRAWN) } else { card };
+    };
+
+    card.text(DRAWN)
+        .lines("The email as plain text, for programs that don't draw it", text)
+}
+
 /// One entry's page. `shown` is what there is of what the mail said, for whoever is shown that.
 fn page(entry: &Logged, names: &BTreeMap<i64, String>, shown: Option<&Shown>, manages: bool, sight: Sight) -> Card {
     let mut card = Card::new();
@@ -465,7 +481,7 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, shown: Option<&Shown>, ma
         None if !sight.is_whole() => less(card, sight),
         None => card.text(Content::of(&entry.content).why()),
         Some(shown) if shown.words.trim().is_empty() => card.text("It has no text."),
-        Some(shown) => card.lines("The words of the email", &shown.words),
+        Some(shown) => said(card, shown),
     };
     let show = (sight == Sight::Asked).then(|| Button::new(SHOW, "Show what it says").primary());
     if !manages {

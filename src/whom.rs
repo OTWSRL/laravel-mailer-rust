@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use laravel::mail::{Address, Email};
 use sha2::{Digest, Sha256};
 
+use crate::log::as_sent;
 use crate::secret::hex;
 use crate::service::{End, Failure, is_plain};
 
@@ -47,8 +48,10 @@ struct Delivery {
     may_have_it: bool,
     /// Whether one may take it another time.
     may_go_later: bool,
-    /// Whether one took nothing for this address, where it is no word about the site or the service.
+    /// Whether a connection said no to this address, and whether one didn't take the mail for any other reason: such a
+    /// one says nothing of the address.
     is_turned_down: bool,
+    is_held_up: bool,
     /// How often a service turned this one down by itself. Whoever has the most is asked about last.
     turned_down: u32,
 }
@@ -114,7 +117,8 @@ pub(crate) struct Open {
 /// Capital letters make no difference, and neither does a domain's way of writing: the framework sends to
 /// `xn--bcher-kva.example`. Everything else does. A letter that nobody sees, or that turns the letters behind it round,
 /// is written as its number, `\u{200b}ada@example.test`: whoever may type an address must not be taken for somebody
-/// else, and a reader has to see that it isn't theirs. `text` can be a piece of one.
+/// else, and a reader has to see that it isn't theirs. So is a `\`, or one could type that number. `text` can be a piece of
+/// an address.
 pub(crate) fn mailbox(text: &str) -> String {
     // Plain spaces around it belong to no address. Others may be letters of somebody's.
     let address = text.trim_ascii();
@@ -122,7 +126,7 @@ pub(crate) fn mailbox(text: &str) -> String {
     let mut mailbox = String::with_capacity(address.len());
     let mut write = |part: &str| {
         for letter in part.chars() {
-            if letter != ' ' && letter.is_whitespace() || !is_plain(letter) {
+            if letter == '\\' || letter != ' ' && letter.is_whitespace() || !is_plain(letter) {
                 mailbox.extend(letter.escape_unicode());
             } else {
                 mailbox.push(small(letter));
@@ -130,9 +134,11 @@ pub(crate) fn mailbox(text: &str) -> String {
         }
     };
     write(local);
+    // Of a piece nobody can tell whether it stands in front of the `@` or behind it. In a domain such letters are nothing.
+    let is_domain = !local.is_empty() || domain.chars().all(is_plain);
     match idna::domain_to_ascii(domain) {
-        Ok(domain) => write(&domain),
-        Err(_) => write(domain),
+        Ok(domain) if is_domain => write(&domain),
+        _ => write(domain),
     }
 
     mailbox
@@ -169,6 +175,7 @@ impl Whom {
                         may_have_it: false,
                         may_go_later: false,
                         is_turned_down: false,
+                        is_held_up: false,
                         turned_down: 0,
                     });
 
@@ -361,7 +368,7 @@ impl Whom {
             let by_itself = said.left_out.remove(&at);
             let is_without = said.others.as_ref().is_none_or(|others| others.contains(&at));
             let is_refused = by_itself.as_ref().is_some_and(|why| why.end() == End::Refused);
-            self.all[at].is_turned_down |= by_itself.is_some();
+            let is_about_them = by_itself.as_ref().is_some_and(Failure::is_about_that_alone);
             let why = by_itself.or_else(|| {
                 let was_handed = said.handed.as_ref().is_none_or(|handed| handed.contains(&at));
 
@@ -378,7 +385,7 @@ impl Whom {
             };
             first.get_or_insert_with(|| why.clone());
             self.all[at].turned_down += u32::from(is_one_alone || said.doubted.contains(&at));
-            self.goes_without(at, why, is_refused);
+            self.goes_without(at, why, is_refused, is_about_them);
         }
         self.reached += reached;
 
@@ -405,16 +412,19 @@ impl Whom {
             let one = &self.all[at];
             let was_asked = one.without.as_ref().is_some_and(|without| without.turn == self.turn);
             if self.is_open(one) && !was_asked {
-                self.goes_without(at, why.clone().before_it_left(), false);
+                self.goes_without(at, why.clone().before_it_left(), false, false);
             }
         }
     }
 
-    fn goes_without(&mut self, at: usize, why: Failure, is_refused: bool) {
+    /// The one at `at` didn't get the mail. `is_refused` and `is_about_them` are about their address: that it won't be taken
+    /// at any other time, and that it is the reason.
+    fn goes_without(&mut self, at: usize, why: Failure, is_refused: bool, is_about_them: bool) {
         let one = &mut self.all[at];
         one.may_have_it |= why.end() == End::NotKnown;
         one.may_go_later |= why.may_change();
-        one.is_turned_down |= why.is_its_own();
+        one.is_turned_down |= is_about_them;
+        one.is_held_up |= !is_about_them;
         one.without = Some(Without {
             by: self.by.clone(),
             turn: self.turn,
@@ -432,7 +442,7 @@ impl Whom {
 
             Some(Left {
                 by: without.by.clone(),
-                address: mailbox(one.address.email()),
+                address: as_sent(one.address.email()),
                 why: without.why.why().to_owned(),
                 may_have_it: one.may_have_it,
             })
@@ -440,11 +450,16 @@ impl Whom {
         .collect()
     }
 
-    /// Whether a connection turned down each address that is without the mail, and may have it nowhere.
+    /// Whether the mail is for one address alone.
+    pub(crate) fn is_for_one(&self) -> bool {
+        self.all.len() == 1
+    }
+
+    /// Whether it is their address and nothing else that keeps the mail from each who is without it, at every connection.
     pub(crate) fn is_turned_down(&self) -> bool {
         let mut left = self.all.iter().filter(|one| !one.has_it);
 
-        left.all(|one| one.is_turned_down && !one.may_have_it)
+        left.all(|one| one.is_turned_down && !one.is_held_up && !one.may_have_it)
     }
 
     /// Those who don't have the mail for certain, and may get it another time.
@@ -469,5 +484,29 @@ impl Whom {
 impl Open {
     pub(crate) fn how_many(&self) -> usize {
         self.to.len() + self.cc.len() + self.bcc.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_is_one_persons_whatever_letters_it_has() {
+        for (typed, shown) in [
+            (" Ada@Example.test ", "ada@example.test"),
+            ("ada@b\u{fc}cher.example", "ada@xn--bcher-kva.example"),
+            ("\u{212a}im@example.test", "\u{212a}im@example.test"),
+            ("\u{200b}ada@example.test", r"\u{200b}ada@example.test"),
+            // Whoever types such a number has another mailbox than whoever has the letter.
+            (r"\u{200b}ada@example.test", r"\u{5c}u{200b}ada@example.test"),
+            // In a domain a letter that nobody sees is nothing: the framework sends to the same one.
+            ("ada@exam\u{200b}ple.test", "ada@example.test"),
+            // Of a piece of an address nobody can tell where it stood.
+            ("b\u{fc}cher.example", "xn--bcher-kva.example"),
+            ("a\u{200b}da", r"a\u{200b}da"),
+        ] {
+            assert_eq!(mailbox(typed), shown, "{typed:?}");
+        }
     }
 }

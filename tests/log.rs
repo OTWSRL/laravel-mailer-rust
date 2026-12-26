@@ -208,7 +208,14 @@ async fn what_a_mail_said_is_kept_once_somebody_switched_it_on() -> laravel::Res
         let (shown, letter, _) = kept(ids[0]).await?;
         assert_eq!(
             shown,
-            json!({ "from": "The site <site@example.test>", "files": [], "words": "On its way", "lacks": null })
+            json!({
+                "from": "The site <site@example.test>",
+                "files": [],
+                "words": "On its way",
+                "is_page": true,
+                "text": "The text of Order 10245.",
+                "lacks": null,
+            })
         );
         let letter = letter.expect("it can be sent again");
         for piece in ["way", "unseen", "ada@", "Lovelace", "Order", "autumn"] {
@@ -225,15 +232,33 @@ async fn what_a_mail_said_is_kept_once_somebody_switched_it_on() -> laravel::Res
 
         let (shown, letter, _) = kept(ids[1]).await?;
         assert_eq!(
-            (&shown["files"], &shown["words"]),
-            (&json!(["bill.txt"]), &json!("The text of Bill."))
+            (&shown["files"], &shown["words"], &shown["is_page"], &shown["text"]),
+            (
+                &json!(["bill.txt"]),
+                &json!("The text of Bill."),
+                &json!(false),
+                &json!(null)
+            )
         );
         assert_eq!(letter, None, "nobody sends it again without its file");
         assert_eq!(kept(ids[2]).await?.0["words"], "The text of Pictures.");
 
-        // Too large, and to too many.
+        // Two halves that say the same.
         mail::to("ada@example.test")
-            .send(note("Large").html("a ".repeat(100_000)))
+            .send(note("Twice").html("<h1>The text</h1>\n<b>of</b> Twice."))
+            .await?;
+        let twice = entries().await?.last().expect("an entry").id;
+        assert_eq!(kept(twice).await?.0["text"], json!(null));
+        db::table("mailer_contents")
+            .filter(col("log_id").eq(twice))
+            .delete()
+            .await?;
+        db::table("mailer_log").filter(col("id").eq(twice)).delete().await?;
+
+        // Too large, whatever is in it, and to too many.
+        let way_in = "<a href=\"https://example.test/in/k3j9x2q7zw\">In</a>";
+        mail::to("ada@example.test")
+            .send(note("Large").html(format!("{way_in}{}", "a ".repeat(100_000))))
             .await?;
         let many: Vec<String> = (0..120).map(|nth| format!("a{nth}@example.test")).collect();
         mail::to(many).send(note("Many")).await?;
@@ -1333,7 +1358,11 @@ async fn an_address_with_a_letter_that_nobody_sees_is_another_one() -> laravel::
         mail::to("ada@example.test").send(note("To Ada")).await?;
         let far = format!("@{}.{}", "a".repeat(60), "b".repeat(60));
         let unseen = format!("{}{far}.test", "\u{200b}".repeat(21));
-        let cut = format!("{}{}…", r"\u{200b}".repeat(21), &far[..85]);
+        let cut = format!(
+            "{}{}…4267c950c5cc146ede4827083b9fae26",
+            r"\u{200b}".repeat(21),
+            &far[..53]
+        );
         for (typed, shown) in [
             ("\u{200b}ada@example.test", r"\u{200b}ada@example.test"),
             ("a\u{ad}da@example.test", r"a\u{ad}da@example.test"),
@@ -1360,6 +1389,96 @@ async fn an_address_with_a_letter_that_nobody_sees_is_another_one() -> laravel::
         Ok(())
     })
     .await
+}
+
+/// Whoever may type an address may make one of any length. One that is longer than its column stands there with a number of
+/// its own, and is nobody else's.
+#[laravel::test]
+async fn addresses_that_begin_alike_are_several_peoples() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    let far = |end: &str| {
+        let long = "a".repeat(58);
+
+        format!("{}@{long}.{long}.{long}.{end}.test", "\u{200b}".repeat(21))
+    };
+    let named = async || {
+        let all = entries().await?;
+
+        Ok::<_, laravel::Error>(all.into_iter().map(|one| one.to_address).collect::<Vec<_>>())
+    };
+    app.scope(async || {
+        coop().await?;
+        let eve = account_at(&far("eve"), "Eve", "").await?;
+        for who in ["bob", "eve", "zoe"] {
+            mail::to(far(who).as_str()).send(note(&format!("To {who}"))).await?;
+        }
+        let all = named().await?;
+        assert!(all.iter().all(|one| one.chars().count() == 254), "{all:?}");
+        eve.delete().await?;
+        until(async || rows("mailer_log").await.is_ok_and(|rows| rows < 3)).await;
+        assert_eq!(named().await?, [all[0].as_str(), &all[2]]);
+
+        // One waits in the queue while its reader is deleted.
+        let zoe = account_at(&far("zoe"), "Zoe", "").await?;
+        mail::to(far("zoe").as_str()).queue(note("Too late")).await?;
+        mail::to(far("bob").as_str()).queue(note("For Bob")).await?;
+        zoe.delete().await?;
+        until(async || rows("mailer_log").await.is_ok_and(|rows| rows < 2)).await;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.travel(1.hour());
+    app.command("queue:work --stop-when-empty").await;
+    app.scope(async || {
+        assert_eq!(subjects().await?, ["To bob", "For Bob"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The command is for whoever has to answer a person: it finds what it names, or says that it was named nothing.
+#[laravel::test]
+async fn whoever_is_named_by_more_than_an_address_is_told_so() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        for to in ["ada@example.test", "\u{200b}ada@example.test", "\"a, b\"@example.test"] {
+            mail::to(to).send(note("Hello")).await?;
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    let left = async || app.scope(async || rows("mailer_log").await).await;
+    for named in [
+        "Ada <ada@example.test>",
+        "mailto:ada@example.test",
+        "ada@example.test.",
+        "ada@example.test,bo@example.test",
+        "ada@example.test bo@example.test",
+    ] {
+        let said = app.command_args(["mailer:forget", named]).await;
+        said.assert_failed();
+        said.assert_error_output_contains("is no email address");
+        assert_eq!(left().await?, 3, "{named}");
+    }
+    // As the log writes it, and as it was typed.
+    app.command_args(["mailer:forget", r"\u{200b}ada@example.test"])
+        .await
+        .assert_successful();
+    assert_eq!(left().await?, 2);
+    app.command_args(["mailer:forget", r#""a, b"@example.test"#])
+        .await
+        .assert_successful();
+    app.command("mailer:forget ada@example.test").await.assert_successful();
+    assert_eq!(left().await?, 0);
+    app.command("mailer:forget ada@example.test").await.assert_successful();
+
+    Ok(())
 }
 
 /// A database that others read from may be a moment behind. What is deleted is looked for where it

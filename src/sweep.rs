@@ -20,7 +20,6 @@ use crate::log::{self, CONTENTS, LOG, as_sent};
 use crate::secret::{hex, keyed};
 use crate::service::Mailer;
 use crate::store::{self, now};
-use crate::whom::mailbox;
 use crate::{config, notice, presses};
 
 const FORGET: &str = "mailer_forget";
@@ -305,11 +304,11 @@ pub(crate) async fn came_too_late(
     }))
 }
 
-/// What is left of the address of somebody who was deleted: nobody without the application's key can try addresses
-/// against it. The first is of today's key, and the others of those that were in use before.
+/// What is left of the address of somebody who was deleted, as the log [writes](as_sent) it: nobody without the
+/// application's key can try addresses against it. The first is of today's key, and the others of those that were in use
+/// before.
 fn marks(address: &str) -> Vec<String> {
     let app = &laravel::config().app;
-    let address = mailbox(address);
     let before = app.previous_keys.iter().map(String::as_str);
 
     std::iter::once(app.key.as_deref().unwrap_or_default())
@@ -393,11 +392,16 @@ fn through(asked: &[Asked]) -> Builder {
 }
 
 /// Deletes the entries that name `address`, for somebody who asks for it, and writes down that those of mails
-/// on their way to it go, too.
+/// on their way to it go, too. It may be typed as the log writes it, `\u{200b}ada@example.test`.
 pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
+    let is_as_written = address.contains("\\u{");
     let one = Asked {
         id: 0,
-        address: as_sent(address),
+        address: if is_as_written {
+            address.to_owned()
+        } else {
+            as_sent(address)
+        },
         created_at: now(),
     };
     // Before the log is looked through, so that no mail falls between the two.
@@ -405,13 +409,13 @@ pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
         .insert_get_id(
             values! {
                 address: one.address.as_str(),
-                mark: mark(address),
+                mark: mark(&one.address),
                 created_at: one.created_at,
             },
             "id",
         )
         .await?;
-    let gone = forget(std::slice::from_ref(&one), col("id").gt(0), |_, _| true).await?;
+    let gone = forget(&[one], col("id").gt(0), |_, _| true).await?;
     db::table(FORGET)
         .filter(col("id").eq(note))
         .update(values! { is_through: true })
@@ -485,12 +489,12 @@ async fn forget(asked: &[Asked], which: Condition, goes: fn(&Asked, &str) -> boo
 /// deletes them, so both happen or neither does; the entries themselves go after it, since there
 /// may be many.
 pub(crate) async fn goes_with<U: AdminUser>(event: Event<Deleted<U>>) -> laravel::Result<()> {
-    let address = event.model.admin_email();
+    let address = as_sent(&event.model.admin_email());
     if address.is_empty() || !store::is_installed().await? {
         return Ok(());
     }
     db::table(FORGET)
-        .insert(values! { mark: mark(&address), address: as_sent(&address), created_at: now() })
+        .insert(values! { mark: mark(&address), address: address, created_at: now() })
         .await?;
     db::after_commit(async || {
         in_the_background();
@@ -542,7 +546,7 @@ mod tests {
                 })
                 .create();
 
-            app.scope(async || marks("Ada@Example.test")).await
+            app.scope(async || marks("ada@example.test")).await
         };
         let old = marks_with(Some("old"), &[]).await;
         assert_eq!(old.len(), 1);

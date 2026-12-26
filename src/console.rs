@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use laravel::console::{Command, Console, clap};
 use laravel::db::values;
+use laravel::validation::{Rule, Rules};
 use otwdesign_admin::mail::{Reach, mailer_reaches_people};
 use otwdesign_admin::{AdminUser, transaction_within};
+use serde_json::Map;
 
 use crate::config::{self, Behind};
 use crate::names::MAILER;
@@ -197,6 +199,13 @@ impl Command for Forget {
         }
         notice::forget(std::iter::once(address)).await?;
         let gone = sweep::forget_one(address).await?;
+        if gone == 0 && !is_address(address).await {
+            console.error(format!(
+                "`{address}` is no email address, so nothing was deleted. Name one by itself, such as ada@example.com, \
+                 or as the email log writes it."
+            ));
+            return Ok(1);
+        }
         console.success(deleted(gone));
         console.line(
             "An email that is on its way to that address now goes from the log with the first clean-up in ten minutes.",
@@ -204,6 +213,14 @@ impl Command for Forget {
 
         Ok(0)
     }
+}
+
+/// Whether the framework would send to it.
+async fn is_address(text: &str) -> bool {
+    let rules = Rules::new().field("address", [Rule::required(), Rule::email()]);
+    let input = Map::from_iter([("address".to_owned(), text.into())]);
+
+    rules.validate(&input).await.is_ok()
 }
 
 fn deleted(entries: u64) -> String {

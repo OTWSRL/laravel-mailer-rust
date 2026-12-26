@@ -5,6 +5,7 @@
 //! that carries what lets its reader in: its words, which the log shows, and the letter itself, which it shows to
 //! nobody. That one is encrypted, and is there to be sent again.
 
+use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::Duration;
 
@@ -15,11 +16,13 @@ use laravel::time::ToSpan;
 use otwdesign_admin::mail::Private;
 use otwdesign_admin::transaction_within;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use crate::engine::Repeats;
 use crate::names::MAILER;
 use crate::rest::RestOf;
+use crate::secret::hex;
 use crate::service::{Mailer, cleaned, in_a_line};
 use crate::sight::Sight;
 use crate::store::{self, Choices, now};
@@ -55,6 +58,9 @@ const LONGEST_PROBLEM: usize = 16_000;
 
 /// How many letters of an address are kept: the length of its column.
 const LONGEST_ADDRESS: usize = 254;
+
+/// How long the number of a longer one is, in letters.
+const NUMBERED: usize = 32;
 
 /// With one mail in so many the old entries are looked for, for an application that runs no
 /// scheduler. It goes by chance: some databases give only every second id, or every tenth.
@@ -217,6 +223,10 @@ pub(crate) struct Shown {
     pub(crate) files: Vec<String>,
     /// Its text, or the [words](words::of) of its HTML when it has one.
     pub(crate) words: String,
+    /// Whether the words are those of its HTML.
+    pub(crate) is_page: bool,
+    /// Its text, when it has HTML beside it that says something else. A mail program shows the one or the other.
+    pub(crate) text: Option<String>,
     /// Why there is no letter to send again.
     pub(crate) lacks: Option<Lacks>,
 }
@@ -487,19 +497,24 @@ fn by_chance(one_in: u64) -> bool {
     RandomState::new().build_hasher().finish().is_multiple_of(one_in)
 }
 
+/// Whom `email` is for, as its entry names them, and where each of them stands.
+fn everybody(email: &Email) -> impl Iterator<Item = (&'static str, String)> {
+    let lists = [(TO, email.to()), (CC, email.cc()), (BCC, email.bcc())];
+
+    lists
+        .into_iter()
+        .flat_map(|(kind, addresses)| addresses.iter().map(move |one| (kind, as_sent(one.email()))))
+}
+
+/// Those whom the entry of `email` names.
+pub(crate) fn named(email: &Email) -> HashSet<String> {
+    everybody(email).take(MOST_NAMED).map(|(_, address)| address).collect()
+}
+
 impl Entry {
     fn of(email: &Email, choices: &Choices, outcome: Outcome) -> Self {
         let own = own_host();
-        let everybody = || {
-            let named = |kind: &'static str, addresses: &[Address]| -> Vec<(&'static str, String)> {
-                addresses.iter().map(|one| (kind, as_sent(one.email()))).collect()
-            };
-            let mut all = named(TO, email.to());
-            all.extend(named(CC, email.cc()));
-            all.extend(named(BCC, email.bcc()));
-            all
-        };
-        let mut everybody = everybody().into_iter();
+        let mut everybody = everybody(email);
         let first = everybody.next().map(|(_, address)| address).unwrap_or_default();
         let others: Vec<(&str, String)> = everybody.collect();
         let more = others.len().saturating_sub(MOST_NAMED - 1);
@@ -688,6 +703,14 @@ async fn only_while_kept(id: i64) -> laravel::Result<()> {
     Ok(())
 }
 
+/// How often `email` was tried, by its entry, or `None` when nobody can tell now.
+pub(crate) async fn tries(email: &Email) -> Option<i64> {
+    let entry = db::table(LOG).filter(col("mail").eq(number(email)));
+    let asked = entry.use_write_connection().value("tries");
+
+    tokio::time::timeout(WRITING, asked).await.ok()?.ok()?
+}
+
 /// The number of a mail, as its entry has it.
 fn number(email: &Email) -> String {
     email.id().chars().take(64).collect()
@@ -725,8 +748,7 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
     if written().map(str::len).sum::<usize>() > MOST_KEPT {
         return (Content::Large, None);
     }
-    let words = email.html().map(words::of).filter(|words| !words.is_empty());
-    let words = words.unwrap_or_else(|| email.text().unwrap_or_default().to_owned());
+    let words = email.html().map(words::of);
     // An answer that goes to `reply+k3j9...@` is written in its reader's name.
     let senders = || {
         std::iter::once(email.from())
@@ -734,12 +756,19 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
             .flat_map(|address| [Some(address.email()), address.name()])
             .flatten()
     };
-    let lets_in = |part: &str| token::is_in(part, own);
-    if lets_in(&words) || token::is_drawn(&words) || written().chain(senders()).any(lets_in) {
+    let looks_private = {
+        let shown = words.iter().map(|words| words.shown.as_str());
+        let is_drawn = shown.clone().chain(email.text()).any(token::is_drawn);
+        let across = words.iter().flat_map(|words| &words.across).map(String::as_str);
+        let mut read = shown.chain(across).chain(written()).chain(senders());
+
+        is_drawn || read.any(|part| token::is_in(&token::seen(part), own))
+    };
+    if looks_private {
         return (Content::Link, None);
     }
 
-    match kept(email, words) {
+    match kept(email, words.map(|words| words.shown)) {
         Ok(kept) if kept.weight() > MOST_KEPT => (Content::Large, None),
         Ok(kept) => (Content::Kept, Some(kept)),
         Err(error) => {
@@ -750,8 +779,15 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
     }
 }
 
-/// The `words` of a mail, and the letter when it is whole.
-fn kept(email: &Email, words: String) -> laravel::Result<Kept> {
+/// The words of a mail, `page` those of its HTML, and the letter when it is whole.
+fn kept(email: &Email, page: Option<String>) -> laravel::Result<Kept> {
+    let text = email.text().unwrap_or_default();
+    let page = page.filter(|page| !page.is_empty());
+    let is_page = page.is_some();
+    let says_else = page
+        .as_ref()
+        .is_some_and(|page| !page.split_whitespace().eq(text.split_whitespace()));
+    let words = page.unwrap_or_else(|| text.to_owned());
     let lacks = if !email.attachments().is_empty() {
         Some(Lacks::Files)
     } else if options::is_instructed(email) {
@@ -783,20 +819,25 @@ fn kept(email: &Email, words: String) -> laravel::Result<Kept> {
             .map(|file| file.file_name().to_owned())
             .collect(),
         words,
+        is_page,
+        text: (says_else && !text.trim().is_empty()).then(|| text.to_owned()),
         lacks,
     })?;
 
     Ok(Kept { shown, letter })
 }
 
-/// An address as the log keeps it: [whose it is](mailbox), no longer than its column. One that was cut can't be taken
-/// for one that wasn't.
+/// An address as the log keeps it: [whose it is](mailbox), no longer than its column. Of one that is longer the end is a
+/// number made of the whole, so that it can't be taken for another one that begins the same.
 pub(crate) fn as_sent(address: &str) -> String {
     let mailbox = mailbox(address);
-    match mailbox.char_indices().nth(LONGEST_ADDRESS) {
-        None => mailbox,
-        Some(_) => mailbox.chars().take(LONGEST_ADDRESS - 1).chain(['…']).collect(),
+    if mailbox.chars().count() <= LONGEST_ADDRESS {
+        return mailbox;
     }
+    let end = format!("…{}", &hex(&Sha256::digest(&mailbox))[..NUMBERED]);
+    let begins = LONGEST_ADDRESS - end.chars().count();
+
+    mailbox.chars().take(begins).chain(end.chars()).collect()
 }
 
 /// An entry, as the list and its page read it.
@@ -925,8 +966,9 @@ impl Not {
         match self {
             Self::Kept => "It can't be sent again, because what it said wasn't kept.",
             Self::Open => {
-                "It can't be sent again, because the letter that was kept for it can't be opened. That is so when the site \
-                 has another APP_KEY now, and its old one isn't in APP_PREVIOUS_KEYS."
+                "It can't be sent again, because the letter that was kept for it can't be opened or isn't its own. The first \
+                 is so when the site has another APP_KEY now and its old one isn't in APP_PREVIOUS_KEYS, the second when \
+                 somebody changed the database."
             }
             Self::Whole(Lacks::Files) => "It can't be sent again, because it had files with it and files aren't kept.",
             Self::Whole(Lacks::Instructions) => {

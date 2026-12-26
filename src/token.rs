@@ -12,6 +12,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::service::is_plain as is_shown;
+
 /// A run of letters, digits, `-` and `_` this long is looked at wherever it stands.
 const LONG: usize = 16;
 
@@ -117,9 +119,10 @@ const LEADS: [&str; 6] = ["href", "src", "action", "formaction", "url", "value"]
 /// Files a page is made of. Their addresses often end in the time they were last changed, `?v=1613724589`.
 const PARTS_OF_A_PAGE: [&str; 7] = [".css", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"];
 
-/// How many letters that are blocks or dots may be in a text. More of them may be the square of dots that signs its reader
-/// in: nobody but a camera reads it.
+/// How many letters that are blocks or dots may be in a text, and how many dots all of them may have. More of them may be
+/// the square of dots that signs its reader in: nobody but a camera reads it. The smallest is 21 dots wide.
 const MOST_BLOCKS: usize = 100;
+const MOST_DOTS: usize = 400;
 
 /// The names HTML has for the letters from U+00A0 to U+00FF, in their order.
 const LATIN: &str = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 \
@@ -130,11 +133,18 @@ const LATIN: &str = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf 
                      otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
 
 /// Of its other names those of the signs on a keyboard, of a text's own signs, of what nobody sees, and of blocks.
-const NAMED: [(&str, char); 73] = [
+const NAMED: [(&str, char); 85] = [
     ("AMP", '&'),
+    ("ApplyFunction", '\u{2061}'),
     ("GT", '>'),
     ("Hat", '^'),
+    ("InvisibleComma", '\u{2063}'),
+    ("InvisibleTimes", '\u{2062}'),
     ("LT", '<'),
+    ("NegativeMediumSpace", '\u{200b}'),
+    ("NegativeThickSpace", '\u{200b}'),
+    ("NegativeThinSpace", '\u{200b}'),
+    ("NegativeVeryThinSpace", '\u{200b}'),
     ("NewLine", '\n'),
     ("NoBreak", '\u{2060}'),
     ("QUOT", '"'),
@@ -142,6 +152,7 @@ const NAMED: [(&str, char); 73] = [
     ("UnderBar", '_'),
     ("VerticalLine", '|'),
     ("ZeroWidthSpace", '\u{200b}'),
+    ("af", '\u{2061}'),
     ("amp", '&'),
     ("apos", '\''),
     ("ast", '*'),
@@ -167,6 +178,8 @@ const NAMED: [(&str, char); 73] = [
     ("gt", '>'),
     ("hellip", '…'),
     ("hyphen", '‐'),
+    ("ic", '\u{2063}'),
+    ("it", '\u{2062}'),
     ("larr", '←'),
     ("lbrace", '{'),
     ("lbrack", '['),
@@ -175,6 +188,7 @@ const NAMED: [(&str, char); 73] = [
     ("lhblk", '▄'),
     ("lowbar", '_'),
     ("lpar", '('),
+    ("lrm", '\u{200e}'),
     ("lsaquo", '‹'),
     ("lsqb", '['),
     ("lsquo", '‘'),
@@ -190,6 +204,7 @@ const NAMED: [(&str, char); 73] = [
     ("rarr", '→'),
     ("rcub", '}'),
     ("rdquo", '”'),
+    ("rlm", '\u{200f}'),
     ("rpar", ')'),
     ("rsaquo", '›'),
     ("rsqb", ']'),
@@ -205,6 +220,22 @@ const NAMED: [(&str, char); 73] = [
     ("zwj", '\u{200d}'),
     ("zwnj", '\u{200c}'),
 ];
+
+/// The others that HTML 4 has, each with its letter. What later versions added, hardly anybody writes, and it stays as it
+/// was written.
+const OTHERS: &str = "Alpha Α Beta Β Chi Χ Dagger ‡ Delta Δ Epsilon Ε Eta Η Gamma Γ Iota Ι Kappa Κ Lambda Λ Mu Μ Nu Ν OElig Œ \
+                     Omega Ω Omicron Ο Phi Φ Pi Π Prime ″ Psi Ψ Rho Ρ Scaron Š Sigma Σ Tau Τ Theta Θ Upsilon Υ Xi Ξ Yuml Ÿ \
+                     Zeta Ζ alefsym ℵ alpha α and ∧ ang ∠ asymp ≈ beta β cap ∩ chi χ circ ˆ clubs ♣ cong ≅ crarr ↵ cup ∪ \
+                     dArr ⇓ dagger † darr ↓ delta δ diams ♦ empty ∅ epsilon ε equiv ≡ eta η exist ∃ fnof ƒ forall ∀ frasl ⁄ \
+                     gamma γ ge ≥ hArr ⇔ harr ↔ hearts ♥ image ℑ infin ∞ int ∫ iota ι isin ∈ kappa κ lArr ⇐ lambda λ lang ⟨ \
+                     lceil ⌈ le ≤ lfloor ⌊ lowast ∗ loz ◊ minus − mu μ nabla ∇ ne ≠ ni ∋ notin ∉ nsub ⊄ nu ν oelig œ oline ‾ \
+                     omega ω omicron ο oplus ⊕ or ∨ otimes ⊗ part ∂ permil ‰ perp ⊥ phi φ pi π piv ϖ prime ′ prod ∏ prop ∝ \
+                     psi ψ rArr ⇒ radic √ rang ⟩ rceil ⌉ real ℜ rfloor ⌋ rho ρ scaron š sdot ⋅ sigma σ sigmaf ς sim ∼ \
+                     spades ♠ sub ⊂ sube ⊆ sum ∑ sup ⊃ supe ⊇ tau τ there4 ∴ theta θ thetasym ϑ tilde ˜ uArr ⇑ uarr ↑ \
+                     upsih ϒ upsilon υ weierp ℘ xi ξ zeta ζ DiacriticalGrave ` midast * rbrace } rbrack ]";
+
+/// The letters that the numbers from 128 to 159 stand for in a page. Other programs' tables had them there.
+const OLD_NUMBERS: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
 
 /// What an address in a mail ends at, beside a space, where it doesn't say itself where it ends.
 const ENDS: [char; 10] = ['"', '\'', '<', '>', '(', ')', '`', '{', '}', ';'];
@@ -354,10 +385,30 @@ fn with_whole_addresses(content: &str) -> String {
 
 /// Whether so many letters of `text` are blocks or dots that it may be a picture.
 pub(crate) fn is_drawn(text: &str) -> bool {
-    let is_block =
-        |letter: &char| matches!(letter, '\u{2580}'..='\u{259f}' | '\u{2801}'..='\u{28ff}' | '\u{1fb00}'..='\u{1fbff}');
+    let mut blocks = 0;
+    let mut dots = 0;
+    for letter in text.chars() {
+        dots += match letter {
+            '\u{2580}'..='\u{2595}' => 2,
+            '\u{2596}'..='\u{259f}' | '\u{1cc21}'..='\u{1cc2f}' => 4,
+            '\u{1fb00}'..='\u{1fbff}' | '\u{1ce51}'..='\u{1ce8f}' => 6,
+            '\u{2801}'..='\u{28ff}' | '\u{1cd00}'..='\u{1cde5}' => 8,
+            _ => continue,
+        };
+        blocks += 1;
+    }
 
-    text.chars().filter(is_block).count() > MOST_BLOCKS
+    blocks > MOST_BLOCKS || dots > MOST_DOTS
+}
+
+/// `text` without the letters that nobody sees: they part a word for a program and for no reader.
+pub(crate) fn seen(text: &str) -> Cow<'_, str> {
+    let is_seen = |letter: char| is_shown(letter) || letter.is_whitespace();
+    if text.chars().all(is_seen) {
+        return Cow::Borrowed(text);
+    }
+
+    Cow::Owned(text.chars().filter(|letter| is_seen(*letter)).collect())
 }
 
 /// `content` without the ends of its elements: `</h1>` leads nowhere, and looks like the address
@@ -391,6 +442,13 @@ fn without_closing_tags(content: &str) -> Cow<'_, str> {
 /// The letter that HTML calls `name`, of those that a mail is written with.
 fn named(name: &str) -> Option<char> {
     let latin = || LATIN.split(' ').zip('\u{a0}'..='\u{ff}').find(|(one, _)| *one == name);
+    let other = || {
+        let mut others = OTHERS.split(' ');
+
+        others
+            .find(|one| *one == name)
+            .and_then(|_| others.next()?.chars().next())
+    };
 
     NAMED
         .iter()
@@ -398,9 +456,19 @@ fn named(name: &str) -> Option<char> {
         .find(|(one, _)| *one == name)
         .or_else(latin)
         .map(|(_, letter)| letter)
+        .or_else(other)
 }
 
-/// `&#x2F;`, `&#47;` and `&sol;` as the letter they stand for, and a name that says nothing here as a space.
+/// The letter of the number `number` in a page.
+fn numbered(number: u32) -> Option<char> {
+    let old = number
+        .checked_sub(0x80)
+        .and_then(|nth| OLD_NUMBERS.chars().nth(nth as usize));
+
+    old.or_else(|| char::from_u32(number))
+}
+
+/// `&#x2F;`, `&#47;` and `&sol;` as the letter they stand for, and a name that says nothing here as it is written.
 pub(crate) fn entities(content: &str) -> String {
     let mut read = String::with_capacity(content.len());
     let mut rest = content;
@@ -421,9 +489,7 @@ pub(crate) fn entities(content: &str) -> String {
                 let before = rest.len() - digits.len();
                 (
                     before + number,
-                    u32::from_str_radix(&digits[..number], base)
-                        .ok()
-                        .and_then(char::from_u32),
+                    u32::from_str_radix(&digits[..number], base).ok().and_then(numbered),
                 )
             }
             None => {
@@ -432,7 +498,7 @@ pub(crate) fn entities(content: &str) -> String {
                     .unwrap_or(named.len());
                 // `&token=` of an address that nobody escaped is no name.
                 let ends = named[name..].starts_with(';');
-                (1 + name, ends.then(|| self::named(&named[..name]).unwrap_or(' ')))
+                (1 + name, ends.then(|| self::named(&named[..name])).flatten())
             }
         };
         match letter {
@@ -956,7 +1022,12 @@ mod tests {
 
     /// A mail's HTML is looked at as it is written, and its words as they are shown.
     fn lets_in(html: &str, own: &str) -> bool {
-        is_in(html, own) || is_in(&crate::words::of(html), own)
+        let words = crate::words::of(html);
+        let read = [html, &words.shown]
+            .into_iter()
+            .chain(words.across.iter().map(String::as_str));
+
+        read.into_iter().any(|part| is_in(&seen(part), own))
     }
 
     #[test]
@@ -1172,6 +1243,17 @@ mod tests {
             "https://b.example/in&excl;k3j9x2q7",
             "https://b.example/in&vert;k3j9x2q7",
             "https://b.example/in&semi;k3j9x2q7",
+            "https://b.example/in/&lrm;k3j9x2q7",
+            "https://b.example/in/&rlm;k3j9x2q7",
+            "https://b.example/in/&af;k3j9x2q7",
+            "https://b.example/in/&InvisibleTimes;k3j9x2q7",
+            "https://b.example/in/&hairsp;k3j9x2q7",
+            "https://b.example/in/&nosuchname;k3j9x2q7",
+            "https://b.example/in/k3&#x202e;j9&#x202c;x2&#x202e;q7",
+            "https://b.example/in/k3\u{200b}j9\u{200b}x2\u{200b}q7",
+            "https://b.example/in/k3\u{202e}j9\u{2066}x2\u{ad}q7",
+            "<a>https://b.example/in/</a><a>k3j9x2q7</a>",
+            "<a>https://b.example/in/k3</a><a>j9</a><a>x2</a><button>q7</button>",
         ] {
             assert!(lets_in(mail, "example.com"), "{mail}");
         }
@@ -1182,6 +1264,21 @@ mod tests {
         ));
     }
 
+    /// As programs write them that leave no space between two elements.
+    #[test]
+    fn links_side_by_side_are_no_secret() {
+        for links in [
+            ["Facebook", "Instagram", "Twitter"],
+            ["Unsubscribe", "Preferences", "Privacy"],
+            ["Women", "Children", "Accessories"],
+        ] {
+            let mail: String = links
+                .map(|link| format!("<a href=\"https://shop.example/{link}\"><span>{link}</span></a>"))
+                .concat();
+            assert!(!lets_in(&mail, "example.com"), "{mail}");
+        }
+    }
+
     #[test]
     fn a_square_of_block_letters_is_a_picture() {
         for one in ["██", "⣿ ", "▀▄", "\u{1fb00}"] {
@@ -1189,6 +1286,10 @@ mod tests {
             assert!(!is_drawn(&one.repeat(40)), "{one}");
         }
         assert!(!is_drawn(&("─".repeat(600) + &"#".repeat(400))));
+        // The smallest squares there are, 21 and 25 dots wide, in letters that hold six dots each and eight.
+        for (one, letters) in [("\u{1fb1e}", 74), ("⣿", 63), ("\u{2847}", 88), ("\u{1cd15}", 63)] {
+            assert!(is_drawn(&one.repeat(letters)), "{one}");
+        }
     }
 
     #[test]
@@ -1288,7 +1389,12 @@ mod tests {
             entities("a&amp;b&#x41c&#66;&nbsp;&token=1"),
             "a&b\u{41c}B\u{a0}&token=1"
         );
-        assert_eq!(entities("&Agrave;&yuml;&zwnj;&hearts;"), "Àÿ\u{200c} ");
+        assert_eq!(
+            entities("&Agrave;&yuml;&zwnj;&hearts;&lrm;&minus;&alpha;&zeta;&fnof;"),
+            "Àÿ\u{200c}♥\u{200e}−αζƒ"
+        );
+        assert_eq!(entities("&#128;&#146;&#x96;&#159;&#160;"), "€’–Ÿ\u{a0}");
+        assert_eq!(entities("&nosuch;5 &;&&amp;&hairsp;"), "&nosuch;5 &;&&&hairsp;");
         assert_eq!(percents("%41%2f%"), "A/%");
     }
 }

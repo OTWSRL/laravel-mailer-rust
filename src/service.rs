@@ -227,6 +227,8 @@ pub struct Failure {
     is_busy: bool,
     /// Whether it is so for this mail alone, as far as anybody can tell.
     is_its_own: bool,
+    /// Whether it was said of one address, and is true of the service or of this site.
+    is_general: bool,
     is_repeatable: bool,
     /// Whether this service will say the same another time, while the next one may take the mail.
     is_its_last_word: bool,
@@ -311,6 +313,7 @@ impl Failure {
             end,
             is_busy: false,
             is_its_own: false,
+            is_general: false,
             is_repeatable: false,
             is_its_last_word: false,
             why: cleaned(why.as_ref()),
@@ -332,6 +335,19 @@ impl Failure {
         self.is_its_own = true;
 
         self
+    }
+
+    /// The same, for what it said there and would say of everybody.
+    #[cfg(feature = "smtp")]
+    pub(crate) const fn about_everybody(mut self) -> Self {
+        self.is_general = true;
+
+        self
+    }
+
+    /// Whether what it was said of is all that it is about.
+    pub(crate) const fn is_about_that_alone(&self) -> bool {
+        !self.is_general
     }
 
     /// The same without the service's own words when they repeat one of `secrets`: whoever reads them may not be who
@@ -391,11 +407,6 @@ impl Failure {
     /// Whether it makes sense to ask the same service another time.
     pub(crate) const fn may_change(&self) -> bool {
         matches!(self.end, End::NotNow) && !self.is_its_last_word
-    }
-
-    /// Whether it is about this mail or its address, as far as anybody can tell.
-    pub(crate) const fn is_its_own(&self) -> bool {
-        self.is_its_own || matches!(self.end, End::Refused)
     }
 
     /// Whether the service only had too much to do at that moment.
