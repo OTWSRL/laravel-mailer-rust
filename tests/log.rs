@@ -359,8 +359,23 @@ async fn the_frameworks_own_links_are_not_kept_in_any_form_they_can_have() -> la
         mail::to("ada@example.test")
             .send(note("Hello").tag("way", "k3J9x2Q7mZ4vT8pL"))
             .await?;
-        // Where a link leads, which the log doesn't show; an address that a program wrote in pieces; and dots for a camera.
+        // With letters between that nobody sees; and dots for a camera in the half that programs show who draw none.
+        let hidden = "k3j9x2q7zw".split("").collect::<Vec<_>>().join("\u{200b}");
+        mail::to("ada@example.test")
+            .send(note("Hello").text(format!("Open https://app.example.test/in/{hidden} now")))
+            .await?;
+        mail::to("ada@example.test")
+            .send(
+                Message::new()
+                    .subject("Hello")
+                    .html("<p>Point your camera at the square.</p>")
+                    .text("█▀▄ \n".repeat(40)),
+            )
+            .await?;
+        // Where a link leads, which the log doesn't show; an address that a program wrote in pieces, or as several links;
+        // and dots for a camera.
         for page in [
+            "<a>https://app.example.test/in/</a><a>k3j9</a><a>x2q7</a>".to_owned(),
             "<a href=\"https://app.example.test/in/k3j9x2q7\">Enter</a>".to_owned(),
             "<p>Open https://app.example.test/in/<!-- -->k3j9x2q7<!-- --> now</p>".to_owned(),
             format!("<pre>{}</pre>", "█▀▄ \n".repeat(40)),
@@ -375,11 +390,11 @@ async fn the_frameworks_own_links_are_not_kept_in_any_form_they_can_have() -> la
             .await?;
 
         let entries = entries().await?;
-        assert_eq!(entries.len(), 14);
+        assert_eq!(entries.len(), 17);
         for one in &entries {
             assert_eq!(one.content, "link", "{one:?}");
         }
-        assert!(entries[0].subject.is_some() && entries[13].subject.is_none());
+        assert!(entries[0].subject.is_some() && entries[16].subject.is_none());
         assert_eq!(rows("mailer_contents").await?, 0);
 
         Ok(())
@@ -1433,6 +1448,38 @@ async fn addresses_that_begin_alike_are_several_peoples() -> laravel::Result<()>
     app.command("queue:work --stop-when-empty").await;
     app.scope(async || {
         assert_eq!(subjects().await?, ["To bob", "For Bob"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// However somebody writes the address: a mail that waited in the queue meanwhile leaves no entry of them either.
+#[laravel::test]
+async fn whoever_was_forgotten_is_in_no_entry_of_a_mail_that_waited() -> laravel::Result<()> {
+    let long = "a".repeat(58);
+    let far = format!("{}@{long}.{long}.{long}.zoe.test", "\u{200b}".repeat(21));
+    let world = World::default();
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    app.scope(async || {
+        coop().await?;
+        for to in ["ada@bücher.example", &far, "bo@example.test"] {
+            mail::to(to).queue(note("Later")).await?;
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    for named in ["ADA@BÜCHER.example", &far] {
+        app.command_args(["mailer:forget", named]).await.assert_successful();
+    }
+    app.travel(1.hour());
+    app.command("queue:work --stop-when-empty").await;
+    app.scope(async || {
+        assert_eq!(world.arrived().len(), 3);
+        let left = entries().await?;
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].to_address, "bo@example.test");
 
         Ok(())
     })

@@ -867,6 +867,33 @@ mod tests {
     }
 
     #[test]
+    fn each_reason_names_somebody_however_little_room_is_left() {
+        let left = |by: &str, address: String| Left {
+            address,
+            by: by.to_owned(),
+            may_have_it: false,
+            why: "No.".to_owned(),
+        };
+        let mut all: Vec<Left> = (0..90).map(|nth| left("A", format!("{nth:0>200}"))).collect();
+        all.extend([
+            left("B", "bo@example.test".to_owned()),
+            left("C", "cy@example.test".to_owned()),
+        ]);
+        let mut named: HashSet<String> = all.iter().map(|one| one.address.clone()).collect();
+        named.remove("cy@example.test");
+        let said = listed(&all, &named);
+
+        assert!(said[0].ends_with(" and 50 more: No."), "{said:?}");
+        assert_eq!(
+            said[1..],
+            [
+                "B: Not to bo@example.test: No.",
+                "C: Not to 1 of those who aren't named here: No."
+            ]
+        );
+    }
+
+    #[test]
     fn only_a_mail_every_connection_refused_is_given_up() {
         let named = |failure: Failure| ("One".to_owned(), failure);
         let is_final =

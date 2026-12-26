@@ -603,6 +603,111 @@ async fn where_mails_go_at_once_nobody_waits_for_a_second_try() -> laravel::Resu
     .await
 }
 
+/// A queue that says nothing for longer than anybody waits for it.
+struct Silent;
+
+/// What it never gives anybody.
+enum NoJob {}
+
+impl laravel::queue::Driver for Silent {
+    type Job = NoJob;
+
+    async fn push(&self, _: &str, _: String, _: Duration) -> laravel::Result<()> {
+        laravel::task::sleep(60.seconds()).await;
+
+        Ok(())
+    }
+
+    async fn reserve(&self, _: &[String]) -> laravel::Result<Option<NoJob>> {
+        Ok(None)
+    }
+
+    async fn clear(&self, _: &str) -> laravel::Result<u64> {
+        Ok(0)
+    }
+}
+
+impl laravel::queue::ReservedJob for NoJob {
+    fn queue(&self) -> &str {
+        match *self {}
+    }
+
+    fn payload(&self) -> &str {
+        match *self {}
+    }
+
+    fn attempts(&self) -> u32 {
+        match *self {}
+    }
+
+    async fn renew(&self) -> laravel::Result<laravel::queue::Reservation> {
+        match *self {}
+    }
+
+    async fn delete(&self) -> laravel::Result<laravel::queue::Reservation> {
+        match *self {}
+    }
+
+    async fn release(&self, _: Duration) -> laravel::Result<laravel::queue::Reservation> {
+        match *self {}
+    }
+}
+
+/// The application may have its mails wait elsewhere than its other jobs. The entry says where the rest of one waits,
+/// and nothing of the kind where it doesn't.
+#[laravel::test]
+async fn whoever_is_left_waits_where_the_applications_mails_wait() -> laravel::Result<()> {
+    let _alone = alone().await;
+    // In a test all jobs go to the connection of the others, whatever is said of mails.
+    for (others, mails, said) in [
+        (
+            "database",
+            "database",
+            Some("waits in the queue `letters` for those without it (2 of 2)"),
+        ),
+        ("database", "sync", None),
+        ("database", "discard", None),
+        ("silent", "silent", Some("may still come to those without it")),
+    ] {
+        let world = World::default();
+        world.state().answer = Some(two_at_a_time);
+        let app = with(&world)
+            .with_env("QUEUE_CONNECTION", others)
+            .with_env("MAIL_QUEUE_CONNECTION", mails)
+            .with_env("MAIL_QUEUE", "letters")
+            .with_config(|config, _| {
+                let silent = laravel::config::queue::ConnectionConfig::custom("silent");
+                config.queue.add_connection("silent", silent);
+            })
+            .with_services(|app| {
+                app.queue().extend("silent", |_, _| async { Ok(Silent) });
+            })
+            .create();
+        app.scope(async || {
+            carried().way = 0;
+            choose(Some(loft("Coop").await?), None).await?;
+            mail::to(list(4)).send(note("News")).await?;
+            assert_eq!(brought(), [&list(4)[..2]], "{mails}");
+            let problem = entries().await?.remove(0).problem.unwrap_or_default();
+            match said {
+                Some(said) => assert!(problem.contains(said), "{mails}: {problem}"),
+                None => assert!(!problem.contains("of its own"), "{mails}: {problem}"),
+            }
+            let waiting = db::table("jobs").filter(db::col("queue").eq("letters")).count().await?;
+            assert_eq!(
+                (waiting, rows("jobs").await?),
+                if mails == "database" { (1, 1) } else { (0, 0) },
+                "{mails}"
+            );
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
 /// A key against sending twice belongs to one request. Resend answers with a no to another one that has the same.
 #[laravel::test]
 async fn each_of_a_mails_requests_has_a_key_of_its_own() -> laravel::Result<()> {

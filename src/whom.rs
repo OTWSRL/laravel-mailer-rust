@@ -498,6 +498,10 @@ mod tests {
             ("ada@b\u{fc}cher.example", "ada@xn--bcher-kva.example"),
             ("\u{212a}im@example.test", "\u{212a}im@example.test"),
             ("\u{200b}ada@example.test", r"\u{200b}ada@example.test"),
+            // Of the spaces only plain ones around it are nobody's.
+            ("\u{a0}ada@example.test", r"\u{a0}ada@example.test"),
+            ("ada\u{3000}@example.test", r"ada\u{3000}@example.test"),
+            ("\"a b\"@example.test", "\"a b\"@example.test"),
             // Whoever types such a number has another mailbox than whoever has the letter.
             (r"\u{200b}ada@example.test", r"\u{5c}u{200b}ada@example.test"),
             // In a domain a letter that nobody sees is nothing: the framework sends to the same one.

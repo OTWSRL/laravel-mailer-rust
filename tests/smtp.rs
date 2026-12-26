@@ -913,6 +913,18 @@ async fn nobody_rests_for_an_address_at_which_a_server_ends_the_call() -> larave
             assert_eq!(std::mem::take(&mut office.state().calls), 4, "{answer}");
         }
 
+        // With one to several each is asked about once more after the others, and then left to the queue.
+        office.state().ends_at = [("stranger@example.test", "421 4.7.0 come back later\r\n")].into();
+        mail::to(["ada@example.test", "stranger@example.test"])
+            .send(note("To two"))
+            .await?;
+        assert_eq!(std::mem::take(&mut office.state().calls), 3);
+        let answer = "421 4.7.0 come back later\r\n";
+        office.state().ends_at = [("stranger@example.test", answer), ("another@example.test", answer)].into();
+        let nobody = mail::to(["another@example.test", "stranger@example.test"]).send(note("To two"));
+        assert!(nobody.await.is_err());
+        assert_eq!(std::mem::take(&mut office.state().calls), 4);
+
         // A server under load says so once, with a number or without a word. Nobody tries a mail again that came by no
         // queue, and whoever waits for a code has no time for one.
         office.state().pace = Duration::ZERO;
