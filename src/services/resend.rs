@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use super::{headers_of, key_field, written};
 use crate::http::{self, text_of};
 use crate::letter::Letter;
+use crate::options::Reads;
 use crate::service::{Failure, Service, Settings};
 
 const LABEL: &str = "Resend";
@@ -30,6 +31,14 @@ impl Service for Resend {
         vec![key_field("key", "API key", "In your Resend account, under API Keys.")]
     }
 
+    fn fetches_files(&self) -> bool {
+        true
+    }
+
+    fn reads(&self) -> Vec<Reads> {
+        vec![Reads::option::<Template>(), Reads::option::<Topic>()]
+    }
+
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
         send(ENDPOINT, settings.get("key"), letter).await
     }
@@ -38,12 +47,14 @@ impl Service for Resend {
 /// Sends `letter` with `key`. The application's own Resend mailer, which this package stands in
 /// front of, goes this way too, to the address its configuration names.
 pub(crate) async fn send(endpoint: &str, key: &str, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+    letter.says_when();
     let request = http::client()
         .post(format!("{}/emails", endpoint.trim_end_matches('/')))
         .token(key)
         // The same mail tried again within a day is sent once.
-        .header("Idempotency-Key", letter.id())
+        .header("Idempotency-Key", letter.goes_once())
         .json(body(letter).await?);
+    letter.handing_over();
     let answer = http::ask(LABEL, request)
         .await?
         .accepted(|said| text_of(said, "message"))?;
@@ -83,20 +94,25 @@ async fn body(letter: &Letter<'_>) -> Result<Value, Failure> {
             .map(|(name, value)| json!({ "name": name, "value": value }));
         body.insert("tags".to_owned(), tags.collect());
     }
-    let files = letter.files().await?;
-    if !files.is_empty() {
-        let files = files.iter().map(|file| {
+    if !letter.attachments().is_empty() {
+        let mut files = Vec::with_capacity(letter.attachments().len());
+        for attachment in letter.attachments() {
             let mut entry = json!({
-                "filename": file.name(),
-                "content_type": file.mime_type(),
-                "content": STANDARD.encode(file.data()),
+                "filename": attachment.file_name(),
+                "content_type": attachment.mime_type(),
             });
-            if let Some(id) = file.content_id() {
+            match attachment.url() {
+                // Resend fetches it, as it does for the framework's own mailer: this server asks no
+                // address that somebody else may have named.
+                Some(url) => entry["path"] = url.into(),
+                None => entry["content"] = STANDARD.encode(letter.read(attachment).await?).into(),
+            }
+            if let Some(id) = attachment.content_id() {
                 entry["content_id"] = id.into();
             }
-            entry
-        });
-        body.insert("attachments".to_owned(), files.collect());
+            files.push(entry);
+        }
+        body.insert("attachments".to_owned(), files.into());
     }
     if let Some(template) = letter.option::<Template>()? {
         if letter.html().is_some() || letter.text().is_some() {

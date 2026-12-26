@@ -2536,6 +2536,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spatie-laravel-permission",
+ "tokio",
 ]
 
 [[package]]
@@ -2870,6 +2871,7 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "hmac",
+ "idna",
  "laravel-rust",
  "laravel-rust-queue",
  "lettre",

@@ -55,6 +55,7 @@ impl Service for Mailgun {
     }
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+        letter.says_when();
         let domain = settings.get("domain");
         if !host::is_public_name(domain) {
             return Err(Failure::not_now(
@@ -79,6 +80,7 @@ impl Service for Mailgun {
             let attachment = Attachment::from_data(file.data().to_vec(), name).mime(file.mime_type());
             request = request.attach(field, attachment);
         }
+        letter.handing_over();
         let answer = http::ask(LABEL, request)
             .await?
             .accepted(|said| text_of(said, "message"))?;

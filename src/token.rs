@@ -5,9 +5,14 @@
 //! is recognised here, before its content is kept. Nobody can list what a token looks like, so
 //! this lists what is plain: words, short numbers, dates and lengths. A link with anything else in
 //! it counts as one that carries a token, and so does a long run of mixed letters and digits
-//! wherever it stands. What it can't tell is a code without a link, `Your code is 123456`.
+//! wherever it stands. What it can't tell is a code without a link, `Your code is 123456`, and a link
+//! whose secret looks like words. So it is a second wall and not the first: who is shown a subject or
+//! a text at all is decided in [`Sight`](crate::sight::Sight).
 
 use std::borrow::Cow;
+use std::ops::Range;
+
+use crate::service::is_plain as is_shown;
 
 /// A run of letters, digits, `-` and `_` this long is looked at wherever it stands.
 const LONG: usize = 16;
@@ -36,21 +41,27 @@ const STANDARDS: [&str; 11] = [
 ];
 
 /// Names in a link whose value counts as a token whatever it looks like.
-const TELLING: [&str; 24] = [
+const TELLING: [&str; 32] = [
     "access",
     "auth",
+    "authcode",
     "code",
+    "codigo",
     "confirm",
     "expires",
     "hash",
     "hmac",
     "invite",
+    "jeton",
     "jwt",
     "key",
+    "login",
     "magic",
     "nonce",
     "otp",
+    "otpcode",
     "pass",
+    "passcode",
     "password",
     "pin",
     "pwd",
@@ -59,9 +70,175 @@ const TELLING: [&str; 24] = [
     "session",
     "sig",
     "signature",
+    "signin",
     "ticket",
     "token",
+    "verification",
 ];
+
+/// Words of a place in an address that lets somebody in: whatever stands behind it counts as a token.
+const DOORS: [&str; 19] = [
+    "activate",
+    "activation",
+    "auth",
+    "confirm",
+    "invitation",
+    "invite",
+    "join",
+    "login",
+    "magic",
+    "onboarding",
+    "password",
+    "recover",
+    "reset",
+    "sign-in",
+    "signin",
+    "token",
+    "unlock",
+    "verification",
+    "verify",
+];
+
+/// Such words where one of them is the whole place: `/code/48213`, and no `/code-of-conduct/en`.
+const DOORS_ALONE: [&str; 11] = [
+    "accept", "access", "code", "enter", "key", "otp", "register", "secret", "session", "sign-up", "signup",
+];
+
+/// The most words a door is written with. What has more is a title: `how-to-reset-your-password`.
+const WORDS_OF_A_DOOR: usize = 4;
+
+/// Pages behind a door that everybody has.
+const PAGES: [&str; 14] = [
+    "change", "comments", "contact", "edit", "email", "faq", "forgot", "help", "index", "new", "now", "settings",
+    "success", "support",
+];
+
+/// What in HTML leads somewhere: an address stands behind it, however short, or what a button sends there.
+const LEADS: [&str; 6] = ["href", "src", "action", "formaction", "url", "value"];
+
+/// Files a page is made of. Their addresses often end in the time they were last changed, `?v=1613724589`.
+const PARTS_OF_A_PAGE: [&str; 7] = [".css", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"];
+
+/// How many letters that are blocks or dots may be in a text, and how many dots all of them may have. More of them may be
+/// the square of dots that signs its reader in: nobody but a camera reads it. The smallest is 21 dots wide.
+const MOST_BLOCKS: usize = 100;
+const MOST_DOTS: usize = 400;
+
+/// The names HTML has for the letters from U+00A0 to U+00FF, in their order.
+const LATIN: &str = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 \
+                     acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml \
+                     Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc \
+                     Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml \
+                     aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc \
+                     otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
+
+/// Of its other names those of the signs on a keyboard, of a text's own signs, of what nobody sees, and of blocks.
+const NAMED: [(&str, char); 85] = [
+    ("AMP", '&'),
+    ("ApplyFunction", '\u{2061}'),
+    ("GT", '>'),
+    ("Hat", '^'),
+    ("InvisibleComma", '\u{2063}'),
+    ("InvisibleTimes", '\u{2062}'),
+    ("LT", '<'),
+    ("NegativeMediumSpace", '\u{200b}'),
+    ("NegativeThickSpace", '\u{200b}'),
+    ("NegativeThinSpace", '\u{200b}'),
+    ("NegativeVeryThinSpace", '\u{200b}'),
+    ("NewLine", '\n'),
+    ("NoBreak", '\u{2060}'),
+    ("QUOT", '"'),
+    ("Tab", '\t'),
+    ("UnderBar", '_'),
+    ("VerticalLine", '|'),
+    ("ZeroWidthSpace", '\u{200b}'),
+    ("af", '\u{2061}'),
+    ("amp", '&'),
+    ("apos", '\''),
+    ("ast", '*'),
+    ("bdquo", '„'),
+    ("blk12", '▒'),
+    ("blk14", '░'),
+    ("blk34", '▓'),
+    ("block", '█'),
+    ("bsol", '\\'),
+    ("bull", '•'),
+    ("check", '✓'),
+    ("colon", ':'),
+    ("comma", ','),
+    ("commat", '@'),
+    ("dash", '‐'),
+    ("dollar", '$'),
+    ("emsp", '\u{2003}'),
+    ("ensp", '\u{2002}'),
+    ("equals", '='),
+    ("euro", '€'),
+    ("excl", '!'),
+    ("grave", '`'),
+    ("gt", '>'),
+    ("hellip", '…'),
+    ("hyphen", '‐'),
+    ("ic", '\u{2063}'),
+    ("it", '\u{2062}'),
+    ("larr", '←'),
+    ("lbrace", '{'),
+    ("lbrack", '['),
+    ("lcub", '{'),
+    ("ldquo", '“'),
+    ("lhblk", '▄'),
+    ("lowbar", '_'),
+    ("lpar", '('),
+    ("lrm", '\u{200e}'),
+    ("lsaquo", '‹'),
+    ("lsqb", '['),
+    ("lsquo", '‘'),
+    ("lt", '<'),
+    ("mdash", '—'),
+    ("ndash", '–'),
+    ("num", '#'),
+    ("percnt", '%'),
+    ("period", '.'),
+    ("plus", '+'),
+    ("quest", '?'),
+    ("quot", '"'),
+    ("rarr", '→'),
+    ("rcub", '}'),
+    ("rdquo", '”'),
+    ("rlm", '\u{200f}'),
+    ("rpar", ')'),
+    ("rsaquo", '›'),
+    ("rsqb", ']'),
+    ("rsquo", '’'),
+    ("sbquo", '‚'),
+    ("semi", ';'),
+    ("sol", '/'),
+    ("thinsp", '\u{2009}'),
+    ("trade", '™'),
+    ("uhblk", '▀'),
+    ("verbar", '|'),
+    ("vert", '|'),
+    ("zwj", '\u{200d}'),
+    ("zwnj", '\u{200c}'),
+];
+
+/// The others that HTML 4 has, each with its letter. What later versions added, hardly anybody writes, and it stays as it
+/// was written.
+const OTHERS: &str = "Alpha Α Beta Β Chi Χ Dagger ‡ Delta Δ Epsilon Ε Eta Η Gamma Γ Iota Ι Kappa Κ Lambda Λ Mu Μ Nu Ν OElig Œ \
+                     Omega Ω Omicron Ο Phi Φ Pi Π Prime ″ Psi Ψ Rho Ρ Scaron Š Sigma Σ Tau Τ Theta Θ Upsilon Υ Xi Ξ Yuml Ÿ \
+                     Zeta Ζ alefsym ℵ alpha α and ∧ ang ∠ asymp ≈ beta β cap ∩ chi χ circ ˆ clubs ♣ cong ≅ crarr ↵ cup ∪ \
+                     dArr ⇓ dagger † darr ↓ delta δ diams ♦ empty ∅ epsilon ε equiv ≡ eta η exist ∃ fnof ƒ forall ∀ frasl ⁄ \
+                     gamma γ ge ≥ hArr ⇔ harr ↔ hearts ♥ image ℑ infin ∞ int ∫ iota ι isin ∈ kappa κ lArr ⇐ lambda λ lang ⟨ \
+                     lceil ⌈ le ≤ lfloor ⌊ lowast ∗ loz ◊ minus − mu μ nabla ∇ ne ≠ ni ∋ notin ∉ nsub ⊄ nu ν oelig œ oline ‾ \
+                     omega ω omicron ο oplus ⊕ or ∨ otimes ⊗ part ∂ permil ‰ perp ⊥ phi φ pi π piv ϖ prime ′ prod ∏ prop ∝ \
+                     psi ψ rArr ⇒ radic √ rang ⟩ rceil ⌉ real ℜ rfloor ⌋ rho ρ scaron š sdot ⋅ sigma σ sigmaf ς sim ∼ \
+                     spades ♠ sub ⊂ sube ⊆ sum ∑ sup ⊃ supe ⊇ tau τ there4 ∴ theta θ thetasym ϑ tilde ˜ uArr ⇑ uarr ↑ \
+                     upsih ϒ upsilon υ weierp ℘ xi ξ zeta ζ DiacriticalGrave ` midast * rbrace } rbrack ]";
+
+/// The letters that the numbers from 128 to 159 stand for in a page. Other programs' tables had them there.
+const OLD_NUMBERS: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+
+/// What an address in a mail ends at, beside a space, where it doesn't say itself where it ends.
+const ENDS: [char; 10] = ['"', '\'', '<', '>', '(', ')', '`', '{', '}', ';'];
 
 /// Lengths in a style, such as the `12px/1.5em` of a font.
 const UNITS: [&str; 9] = ["px", "em", "rem", "pt", "cm", "mm", "vh", "vw", "ex"];
@@ -77,18 +254,42 @@ pub(crate) fn is_in(content: &str, own: &str) -> bool {
 
     content
         .split(|letter: char| !(letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_')))
-        .any(|run| run.len() >= LONG && !run.split(['-', '_']).all(is_plain))
-        || content
-            .split(|letter: char| {
-                letter.is_whitespace() || matches!(letter, '"' | '\'' | '<' | '>' | '(' | ')' | '`' | '{' | '}' | ';')
-            })
-            .any(|chunk| is_link(chunk) && carries(chunk, own))
+        .any(|run| run.len() >= LONG && !run.split(['-', '_']).all(|word| is_plain(word) || is_size(word)))
+        || links(&content).any(|link| carries(link, own))
 }
 
-/// `content` as its reader's program reads it: the letters that HTML and addresses write as
-/// numbers are letters again, and what the standards write is left out.
+/// The pieces of the mail that can lead somewhere: what looks like an address, and what stands in
+/// the place of one, `href="k3j9x2q7"`, with quotes and spaces or without.
+fn links(content: &str) -> impl Iterator<Item = &str> {
+    let leads = |name: &str| LEADS.iter().any(|one| name.eq_ignore_ascii_case(one));
+    let (mut is_named, mut is_name) = (false, false);
+
+    content
+        .split(|letter: char| letter.is_whitespace() || ENDS.contains(&letter))
+        .filter(move |chunk| {
+            if chunk.is_empty() {
+                return false;
+            }
+            let was_named = is_named;
+            is_named = match chunk.strip_suffix('=') {
+                Some("") => is_name,
+                Some(name) => leads(name),
+                None => false,
+            };
+            let in_one = chunk
+                .split_once('=')
+                .is_some_and(|(name, value)| !value.is_empty() && (leads(name) || (name.is_empty() && is_name)));
+            is_name = leads(chunk);
+
+            was_named || in_one || is_link(chunk)
+        })
+}
+
+/// `content` as its reader's program reads it: an address goes on to where it ends there, the letters that HTML
+/// and addresses write as numbers are letters again, and what the standards write is left out.
 fn read(content: &str) -> String {
-    let mut content = without_closing_tags(content);
+    let content = with_whole_values(content);
+    let mut content = without_closing_tags(&content);
     for standard in STANDARDS {
         if content.contains(standard) {
             content = Cow::Owned(content.replace(standard, " "));
@@ -104,7 +305,112 @@ fn read(content: &str) -> String {
         read = again;
     }
 
+    with_whole_addresses(&read)
+}
+
+/// `address` in one piece: with `~` for what would end one that stands in a text.
+fn in_one_piece(address: &str) -> impl Iterator<Item = char> {
+    let ends = |letter: char| letter.is_whitespace() || ENDS.contains(&letter);
+
+    address
+        .chars()
+        .map(move |letter| if ends(letter) { '~' } else { letter })
+}
+
+/// `content` with the values that lead somewhere in one piece each. A program that reads HTML goes on to the
+/// quote a value began with, over every space and sign in it, and leaves its tabs and line ends out.
+fn with_whole_values(content: &str) -> String {
+    let mut read = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(at) = rest.find('=') {
+        let (before, after) = (&rest[..at], &rest[at + 1..]);
+        let name = before.trim_end();
+        let name = &name[name
+            .trim_end_matches(|letter: char| letter.is_ascii_alphanumeric())
+            .len()..];
+        read.push_str(&rest[..=at]);
+        rest = after;
+        if !LEADS.iter().any(|one| name.eq_ignore_ascii_case(one)) {
+            continue;
+        }
+        let value = after.trim_start();
+        let (value, next) = match value.chars().next() {
+            Some(quote @ ('"' | '\'')) => value[1..].split_once(quote).unwrap_or((&value[1..], "")),
+            _ => value.split_at(
+                value
+                    .find(|letter: char| letter.is_whitespace() || letter == '>')
+                    .unwrap_or(value.len()),
+            ),
+        };
+        let value = entities(value).replace(['\t', '\r', '\n'], "");
+        read.push('"');
+        read.extend(in_one_piece(&value));
+        read.push('"');
+        rest = next;
+    }
+    read.push_str(rest);
+
     read
+}
+
+/// `content` with the addresses in its text in one piece each: a mail program makes a link of all of it, up to a
+/// space, to a sign that no address holds, or to the other half of what the address stands in.
+fn with_whole_addresses(content: &str) -> String {
+    let mut read = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(at) = rest.find("://") {
+        let before = &rest[..at];
+        let scheme = before
+            .trim_end_matches(|letter: char| letter.is_ascii_alphabetic())
+            .len();
+        let half = match before[..scheme].chars().next_back() {
+            Some('(') => ')',
+            Some('[') => ']',
+            Some('{') => '}',
+            Some('\'') => '\'',
+            _ => '"',
+        };
+        let address = &rest[scheme..];
+        let end = address
+            .find(|letter: char| letter.is_whitespace() || matches!(letter, '"' | '<' | '>' | '`') || letter == half)
+            .unwrap_or(address.len());
+        read.push_str(&before[..scheme]);
+        read.extend(in_one_piece(&address[..end]));
+        rest = &address[end..];
+    }
+    read.push_str(rest);
+
+    read
+}
+
+/// Whether so many letters of `text` are blocks or dots that it may be a picture.
+pub(crate) fn is_drawn(text: &str) -> bool {
+    let mut blocks = 0;
+    let mut dots = 0;
+    for letter in text.chars() {
+        dots += match letter {
+            '\u{2580}'..='\u{2595}' => 2,
+            '\u{2596}'..='\u{259f}' | '\u{1cc21}'..='\u{1cc2f}' => 4,
+            '\u{1fb00}'..='\u{1fbff}' | '\u{1ce51}'..='\u{1ce8f}' => 6,
+            '\u{2801}'..='\u{28ff}' | '\u{1cd00}'..='\u{1cde5}' => 8,
+            _ => continue,
+        };
+        blocks += 1;
+    }
+
+    blocks > MOST_BLOCKS || dots > MOST_DOTS
+}
+
+/// `text` without the letters that nobody sees: they part a word for a program and for no reader.
+pub(crate) fn seen(text: &str) -> Cow<'_, str> {
+    let is_seen = |letter: char| is_shown(letter) || letter.is_whitespace();
+    // Of most mails the bytes say it in a tenth of the time.
+    let is_ordinary = |byte: u8| byte.is_ascii_graphic() || byte.is_ascii_whitespace();
+    if text.bytes().all(is_ordinary) || text.chars().all(is_seen) {
+        return Cow::Borrowed(text);
+    }
+
+    Cow::Owned(text.chars().filter(|letter| is_seen(*letter)).collect())
 }
 
 /// `content` without the ends of its elements: `</h1>` leads nowhere, and looks like the address
@@ -135,8 +441,37 @@ fn without_closing_tags(content: &str) -> Cow<'_, str> {
     Cow::Owned(read)
 }
 
-/// `&#x2F;` and `&#47;` as the letter they stand for, `&amp;` as `&`, and any other name as a space.
-fn entities(content: &str) -> String {
+/// The letter that HTML calls `name`, of those that a mail is written with.
+fn named(name: &str) -> Option<char> {
+    let latin = || LATIN.split(' ').zip('\u{a0}'..='\u{ff}').find(|(one, _)| *one == name);
+    let other = || {
+        let mut others = OTHERS.split(' ');
+
+        others
+            .find(|one| *one == name)
+            .and_then(|_| others.next()?.chars().next())
+    };
+
+    NAMED
+        .iter()
+        .copied()
+        .find(|(one, _)| *one == name)
+        .or_else(latin)
+        .map(|(_, letter)| letter)
+        .or_else(other)
+}
+
+/// The letter of the number `number` in a page.
+fn numbered(number: u32) -> Option<char> {
+    let old = number
+        .checked_sub(0x80)
+        .and_then(|nth| OLD_NUMBERS.chars().nth(nth as usize));
+
+    old.or_else(|| char::from_u32(number))
+}
+
+/// `&#x2F;`, `&#47;` and `&sol;` as the letter they stand for, and a name that says nothing here as it is written.
+pub(crate) fn entities(content: &str) -> String {
     let mut read = String::with_capacity(content.len());
     let mut rest = content;
     while let Some(at) = rest.find('&') {
@@ -156,9 +491,7 @@ fn entities(content: &str) -> String {
                 let before = rest.len() - digits.len();
                 (
                     before + number,
-                    u32::from_str_radix(&digits[..number], base)
-                        .ok()
-                        .and_then(char::from_u32),
+                    u32::from_str_radix(&digits[..number], base).ok().and_then(numbered),
                 )
             }
             None => {
@@ -167,10 +500,7 @@ fn entities(content: &str) -> String {
                     .unwrap_or(named.len());
                 // `&token=` of an address that nobody escaped is no name.
                 let ends = named[name..].starts_with(';');
-                (
-                    1 + name,
-                    ends.then_some(if &named[..name] == "amp" { '&' } else { ' ' }),
-                )
+                (1 + name, ends.then(|| self::named(&named[..name])).flatten())
             }
         };
         match letter {
@@ -190,6 +520,47 @@ fn entities(content: &str) -> String {
     read
 }
 
+/// `text` with the letters that addresses, HTML and programs write as numbers written out: `%73`, `&#115;`,
+/// `\u0073`, `\x73`.
+pub(crate) fn written_out(text: &str) -> String {
+    let mut read = entities(text);
+    for _ in 0..3 {
+        let again = escapes(&percents(&read));
+        if again == read {
+            break;
+        }
+        read = again;
+    }
+
+    read
+}
+
+/// `\u002F` and `\x2F` as the letter they stand for.
+fn escapes(text: &str) -> String {
+    let mut read = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        read.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let length = match rest.chars().next() {
+            Some('u') => 4,
+            Some('x') => 2,
+            _ => continue,
+        };
+        let digits = rest.get(1..=length);
+        let letter = digits
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .and_then(char::from_u32);
+        if let Some(letter) = letter {
+            read.push(letter);
+            rest = &rest[length + 1..];
+        }
+    }
+    read.push_str(rest);
+
+    read
+}
+
 /// `%2F` as the letter it stands for.
 fn percents(content: &str) -> String {
     let bytes = content.as_bytes();
@@ -199,7 +570,9 @@ fn percents(content: &str) -> String {
         let written = bytes.get(at + 1..at + 3).and_then(|two| std::str::from_utf8(two).ok());
         match written.and_then(|two| u8::from_str_radix(two, 16).ok()) {
             Some(byte) if bytes[at] == b'%' => {
-                read.push(byte);
+                // A space or a quote that was written so stood inside an address, and ends none.
+                let ends = byte.is_ascii_whitespace() || ENDS.contains(&char::from(byte));
+                read.push(if ends { b'~' } else { byte });
                 at += 3;
             }
             _ => {
@@ -213,14 +586,34 @@ fn percents(content: &str) -> String {
 }
 
 /// Whether a piece of the mail can lead somewhere: an address, whole or from this site's root or
-/// from where the reader is, with or without its `https://`.
+/// from where the reader is, with or without its `https://`. Or the rest of one behind a sign that ended it here and
+/// doesn't in a mail program: `Hara&token=k3j9x2q7`, `token=k3j9x2q7`.
 fn is_link(chunk: &str) -> bool {
-    chunk.contains(['/', '?', '\\']) || chunk.contains("www.") || chunk.contains("mailto:")
+    chunk.contains(['/', '?', '\\'])
+        || chunk.contains("www.")
+        || chunk.contains("mailto:")
+        || (chunk.contains('&') && chunk.contains('='))
+        || chunk
+            .split_once('=')
+            .is_some_and(|(name, value)| !value.is_empty() && is_telling(name))
 }
 
 fn carries(chunk: &str, own: &str) -> bool {
+    // A number to call is known to whoever has it.
+    if let Some(number) = chunk.strip_prefix("tel:")
+        && number.len() <= 24
+        && !number.contains(|letter: char| !(letter.is_ascii_digit() || matches!(letter, '+' | '-' | '.')))
+    {
+        return false;
+    }
     let (place, rest) = match chunk.split_once("//") {
-        Some((_, after)) => {
+        Some((before, after)) => {
+            // An address that carries another one: what stands in front of that is read as well. The
+            // name of a scheme alone is none.
+            let before = before.strip_suffix(':').unwrap_or(before);
+            if before.contains(['/', '\\', '?', '#', '=']) && carries(before, own) {
+                return true;
+            }
             let host = after.find(['/', '?', '#', '\\']).unwrap_or(after.len());
             (&after[..host], &after[host..])
         }
@@ -235,7 +628,16 @@ fn carries(chunk: &str, own: &str) -> bool {
         return true;
     }
 
+    if is_behind_a_door(rest) {
+        return true;
+    }
+
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let is_part_of_a_page = PARTS_OF_A_PAGE.iter().any(|end| path.ends_with(end));
     rest.split(['/', '\\', '?', '&', '#', ',', '|']).any(|part| {
+        if is_part_of_a_page && is_version(part) {
+            return false;
+        }
         let telling = part
             .split_once(['=', ':'])
             .is_some_and(|(name, value)| !value.is_empty() && is_telling(name));
@@ -244,16 +646,67 @@ fn carries(chunk: &str, own: &str) -> bool {
             || is_code(part)
             || !part
                 .split(|letter: char| !letter.is_alphanumeric())
-                .all(|word| is_plain(word) || is_length(word))
+                .all(|word| is_plain(word) || is_length(word) || (is_part_of_a_page && is_size(word)))
+    })
+}
+
+/// Whether something stands behind a door in `rest`, an address without its host: a step of the path, or what the
+/// query or the end of the address says without a name.
+fn is_behind_a_door(rest: &str) -> bool {
+    let mut was_door = false;
+
+    rest.split(['/', '\\', '?', '&', '#', ':', '~'])
+        .filter(|step| !step.is_empty() && !step.contains('='))
+        .any(|step| {
+            if is_door(step) {
+                was_door = true;
+                return false;
+            }
+            // A language or a country is written with two letters.
+            let is_page = PAGES.iter().any(|page| step.eq_ignore_ascii_case(page))
+                || (step.len() <= 2 && step.bytes().all(|byte| byte.is_ascii_alphabetic()));
+
+            was_door && !is_page
+        })
+}
+
+/// Whether `step`, one of the names between the strokes of an address, is a door: `login`, `reset-password`,
+/// `verifyEmail`.
+fn is_door(step: &str) -> bool {
+    let words = words_of(step);
+    let words: Vec<&str> = words.split_whitespace().collect();
+    let is_whole = |doors: &[&str]| doors.iter().any(|door| step.eq_ignore_ascii_case(door));
+
+    is_whole(&DOORS)
+        || is_whole(&DOORS_ALONE)
+        || (words.len() <= WORDS_OF_A_DOOR && words.iter().any(|word| DOORS.contains(word)))
+}
+
+/// Whether `part` is when a file was changed last, or its number: `v=1613724589`.
+fn is_version(part: &str) -> bool {
+    part.split_once('=').is_some_and(|(name, value)| {
+        ["v", "ver", "version"].contains(&name)
+            && value.len() <= 10
+            && value.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
     })
 }
 
 /// Whether `name`, the name of a value in an address, says that the value is a token. A name of
 /// several words says it with any of them: `reset_password_token`, `accessToken`.
 fn is_telling(name: &str) -> bool {
+    TELLING.contains(&name.to_ascii_lowercase().as_str())
+        || words_of(name).split_whitespace().any(|word| TELLING.contains(&word))
+}
+
+/// The words of `name` in small letters, with spaces between them: `reset_password_token`, `accessToken`,
+/// `HTMLToken`.
+fn words_of(name: &str) -> String {
     let mut words = String::with_capacity(name.len() + 4);
-    for letter in name.chars() {
-        if letter.is_ascii_uppercase() {
+    let mut before = None;
+    let mut letters = name.chars().peekable();
+    while let Some(letter) = letters.next() {
+        let begins = |other: Option<char>| other.is_some_and(|other| other.is_ascii_lowercase());
+        if letter.is_ascii_uppercase() && (begins(before) || begins(letters.peek().copied())) {
             words.push(' ');
         }
         words.push(if letter.is_ascii_alphanumeric() {
@@ -261,78 +714,217 @@ fn is_telling(name: &str) -> bool {
         } else {
             ' '
         });
+        before = Some(letter);
     }
 
-    TELLING.contains(&name.to_ascii_lowercase().as_str()) || words.split(' ').any(|word| TELLING.contains(&word))
+    words
 }
 
-/// `subject` with `…` in the place of what may be a code: a number of six digits or more, also in
-/// groups, and a word of six letters and digits or more that is none. A code mostly stands in the
-/// subject, and one in a mail that nobody marked as private would be in the log.
+/// `subject` with `…` in the place of what may be a code: six digits or more, whatever signs and
+/// spaces stand between them, and a run of letters and digits that is no word.
+///
+/// A code mostly stands in the subject, and one in a mail that nobody marked as private would be in
+/// the log. This finds the most of them and not all: who is shown a subject at all is decided in
+/// [`Sight`](crate::sight::Sight).
 pub(crate) fn without_codes(subject: &str) -> String {
+    let mut codes = numbers(subject);
+    codes.extend(odd_runs(subject));
+    codes.sort_unstable_by_key(|code| code.start);
+
     let mut read = String::with_capacity(subject.len());
-    let mut rest = subject;
-    while let Some(first) = rest.chars().next() {
-        let (whole, after) = rest.split_at(run_of_groups(rest).max(first.len_utf8()));
-        let core = whole.trim_matches(SEPARATORS);
-        if is_a_code(core) {
-            read.push_str(&whole.replacen(core, "…", 1));
-        } else {
-            read.push_str(whole);
+    let mut done = 0;
+    for code in codes {
+        if code.start >= done {
+            read.push_str(&subject[done..code.start]);
+            read.push('…');
         }
-        rest = after;
+        done = done.max(code.end);
     }
+    read.push_str(&subject[done..]);
 
     read
 }
 
-/// What stands between the groups of one number.
-const SEPARATORS: [char; 3] = ['-', '_', '.'];
-
-/// How long the run of letters, digits and what joins them is that `text` begins with. Groups of
-/// digits with a space between them, `123 456`, are one run.
-fn run_of_groups(text: &str) -> usize {
-    let run_at = |text: &str| {
-        text.find(|letter: char| {
-            !(letter.is_ascii_alphanumeric() || letter.is_numeric() || SEPARATORS.contains(&letter))
-        })
-        .unwrap_or(text.len())
-    };
-    let is_group = |run: &str| {
-        let digits = run.trim_matches(SEPARATORS);
-        digits.chars().count() >= 3 && digits.chars().all(char::is_numeric)
-    };
-
-    let mut end = run_at(text);
-    let mut last = &text[..end];
-    while is_group(last) {
-        let Some(space) = text[end..].chars().next().filter(|letter| letter.is_whitespace()) else {
-            break;
-        };
-        let from = end + space.len_utf8();
-        let next = &text[from..from + run_at(&text[from..])];
-        if !is_group(next) {
-            break;
-        }
-        end = from + next.len();
-        last = next;
-    }
-
-    end
+/// A run of digits in a subject: where it stands, how many they are, and its number when that is
+/// short.
+struct Group {
+    at: Range<usize>,
+    length: usize,
+    number: u32,
 }
 
-fn is_a_code(run: &str) -> bool {
-    if run.chars().all(|letter| letter.is_numeric() || is_between(letter)) {
-        return is_long_number(run);
+/// Where the digits of `subject` that no letter parts come to six or more, without the dates, the
+/// times and the amounts among them.
+fn numbers(subject: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut is_in_group = false;
+    let mut end = |groups: &mut Vec<Group>| {
+        let left = without_dates(subject, groups);
+        if left.iter().map(|group| group.length).sum::<usize>() >= 6
+            && let (Some(first), Some(last)) = (left.first(), left.last())
+        {
+            found.push(first.at.start..last.at.end);
+        }
+        groups.clear();
+    };
+    for (at, letter) in subject.char_indices() {
+        if letter.is_numeric() {
+            let after = at + letter.len_utf8();
+            let digit = letter.to_digit(10).unwrap_or_default();
+            match groups.last_mut().filter(|_| is_in_group) {
+                Some(group) => {
+                    group.at.end = after;
+                    group.length += 1;
+                    group.number = group.number.saturating_mul(10).saturating_add(digit);
+                }
+                None => groups.push(Group {
+                    at: at..after,
+                    length: 1,
+                    number: digit,
+                }),
+            }
+            is_in_group = true;
+        } else {
+            is_in_group = false;
+            if letter.is_alphabetic() {
+                end(&mut groups);
+            }
+        }
     }
-    let odd: usize = run
-        .split(SEPARATORS)
+    end(&mut groups);
+
+    found
+}
+
+/// `groups` without those that are a date, a year, a time or an amount of money.
+fn without_dates<'a>(subject: &str, groups: &'a [Group]) -> Vec<&'a Group> {
+    let is_year = |group: &Group| group.length == 4 && (1900..2100).contains(&group.number);
+    let is_part = |group: &Group| group.length <= 2 && (1..=31).contains(&group.number);
+    let between = |one: &Group, other: &Group| &subject[one.at.end..other.at.start];
+    let is_joined = |one: &Group, other: &Group| matches!(between(one, other), "-" | "/" | "." | " " | ", " | ". ");
+    let mut left = Vec::with_capacity(groups.len());
+    let mut at = 0;
+    while at < groups.len() {
+        let rest = &groups[at..];
+        let plain = match rest {
+            [year, month, day, ..]
+                if is_year(year)
+                    && is_part(month)
+                    && is_part(day)
+                    && is_joined(year, month)
+                    && is_joined(month, day) =>
+            {
+                3
+            }
+            [day, month, year, ..]
+                if is_year(year)
+                    && is_part(month)
+                    && is_part(day)
+                    && is_joined(day, month)
+                    && is_joined(month, year) =>
+            {
+                3
+            }
+            [hour, minute, ..]
+                if minute.length == 2
+                    && hour.length <= 2
+                    && hour.number < 24
+                    && minute.number < 60
+                    && between(hour, minute) == ":" =>
+            {
+                2
+            }
+            [year, ..] if is_year(year) => 1,
+            _ => money(subject, rest),
+        };
+        if plain == 0 {
+            left.push(&groups[at]);
+        }
+        at += plain.max(1);
+    }
+
+    left
+}
+
+/// How many of the first `groups` are one amount of money, with its sign on one side: `€1,250.00`.
+fn money(subject: &str, groups: &[Group]) -> usize {
+    let is_sign = |letter: Option<char>| letter.is_some_and(|letter| "$€£¥₹₪₺₽₩".contains(letter));
+    let mut count = 1;
+    while let [last, next] = &groups[count - 1..groups.len().min(count + 1)]
+        && matches!(&subject[last.at.end..next.at.start], "." | ",")
+        && matches!(next.length, 2 | 3)
+    {
+        count += 1;
+    }
+    let Some(last) = groups.get(count - 1) else {
+        return 0;
+    };
+    let before = subject[..groups[0].at.start].trim_end().chars().next_back();
+    let after = subject[last.at.end..].trim_start().chars().next();
+
+    if is_sign(before) || is_sign(after) { count } else { 0 }
+}
+
+/// Where the runs of letters, digits and signs without a space stand in `subject` that are no word:
+/// `A1B2C3`, `k3j9-x2q7`, `Kx7!pQ2z`, `QWKZPL`.
+fn odd_runs(subject: &str) -> Vec<Range<usize>> {
+    let is_of_run = |letter: char| letter.is_ascii_graphic() && !matches!(letter, '(' | ')' | '[' | ']' | '"' | '/');
+    let mut found = Vec::new();
+    let mut rest = 0;
+    while let Some(start) = subject[rest..].find(is_of_run).map(|at| rest + at) {
+        let end = subject[start..]
+            .find(|letter| !is_of_run(letter))
+            .map_or(subject.len(), |length| start + length);
+        let run = subject[start..end].trim_matches(|letter: char| !letter.is_ascii_alphanumeric());
+        if is_odd(run) {
+            let start = start + subject[start..end].find(run).unwrap_or_default();
+            found.push(start..start + run.len());
+        }
+        rest = end;
+    }
+
+    found
+}
+
+fn is_odd(run: &str) -> bool {
+    let words = || run.split(|letter: char| !letter.is_ascii_alphanumeric());
+    let length = |word: &str| word.chars().count();
+    if !run.contains(|letter: char| letter.is_ascii_alphabetic()) {
+        return false;
+    }
+    let has_digit = run.contains(|letter: char| letter.is_ascii_digit());
+    let odd: usize = words()
         .filter(|word| !is_plain(word) && !is_plain_label(word))
-        .map(|word| word.chars().count())
+        .map(length)
+        .sum();
+    if has_digit && odd >= 6 {
+        return true;
+    }
+    // `A1-B2-C3`: how often a letter follows a digit or the other way round.
+    let signs: Vec<bool> = run
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|letter| letter.is_ascii_digit())
+        .collect();
+    if signs.windows(2).filter(|two| two[0] != two[1]).count() >= 4 {
+        return true;
+    }
+    // Nobody can say `QWKZPL` or `BCDF-482`. The numbers of a date or of a version are no part of it.
+    let is_said = |word: &str| word.contains(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']);
+    let letters: usize = words()
+        .map(|word| word.chars().filter(char::is_ascii_alphabetic).count())
+        .sum();
+    let unsaid: usize = words()
+        .filter(|word| !is_said(word) && !(word.len() == 4 && (word.starts_with("19") || word.starts_with("20"))))
+        .map(length)
         .sum();
 
-    odd >= 6 && run.chars().any(char::is_numeric)
+    letters >= 4 && !words().any(is_said) && unsaid >= 6
 }
+
+/// What stands between the groups of one number in an address.
+const SEPARATORS: [char; 3] = ['-', '_', '.'];
 
 fn is_between(letter: char) -> bool {
     letter.is_whitespace() || SEPARATORS.contains(&letter)
@@ -353,14 +945,32 @@ fn is_long_number(number: &str) -> bool {
     groups.iter().sum::<usize>() >= 6 && !matches!(groups[..], [4, 1..=2, 1..=2] | [1..=2, 1..=2, 4] | [4, 1..=2])
 }
 
+/// Whether the digits `number` are a date without anything between its parts: `20261225`.
+fn is_date(number: &str) -> bool {
+    let is_in = |part: Option<&str>, among: std::ops::RangeInclusive<u32>| {
+        part.and_then(|part| part.parse().ok())
+            .is_some_and(|part: u32| among.contains(&part))
+    };
+
+    number.len() == 8
+        && is_in(number.get(..4), 1900..=2099)
+        && is_in(number.get(4..6), 1..=12)
+        && is_in(number.get(6..), 1..=31)
+}
+
 /// Whether `word`, letters and digits with nothing between them, says nothing: a word in small or
-/// capital letters or with a capital in front, or a short number.
+/// capital letters or with a capital in front, a short number or a date, or a word with a year behind it.
 fn is_plain(word: &str) -> bool {
+    let name = word.trim_end_matches(|letter: char| letter.is_ascii_digit());
+    let year = &word[name.len()..];
+    if !name.is_empty() && year.len() == 4 && (year.starts_with("19") || year.starts_with("20")) {
+        return is_plain(name);
+    }
     if word.is_empty() || word.chars().all(|letter| !letter.is_ascii()) {
         return true;
     }
     if word.bytes().all(|byte| byte.is_ascii_digit()) {
-        return word.len() <= LONGEST_NUMBER;
+        return word.len() <= LONGEST_NUMBER || is_date(word);
     }
     if word.chars().count() > LONGEST_WORD || !word.chars().all(char::is_alphabetic) {
         return false;
@@ -384,7 +994,22 @@ fn is_plain_label(label: &str) -> bool {
     })
 }
 
+/// Whether `word` is how large a picture is: `1024x683`, `600x`.
+fn is_size(word: &str) -> bool {
+    word.split_once('x').is_some_and(|(width, height)| {
+        !width.is_empty()
+            && [width, height]
+                .iter()
+                .all(|side| side.len() <= 4 && side.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
 fn is_length(word: &str) -> bool {
+    // `logo@2x.png` is a picture for a fine screen.
+    if matches!(word, "2x" | "3x") {
+        return true;
+    }
+
     UNITS.iter().any(|unit| {
         word.strip_suffix(unit)
             .is_some_and(|number| (1..=4).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit()))
@@ -396,6 +1021,16 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "dBjftJeZ4CVPmB92K27uhbUJU1p1rwW1gFWFOEjXk";
+
+    /// A mail's HTML is looked at as it is written, and its words as they are shown.
+    fn lets_in(html: &str, own: &str) -> bool {
+        let words = crate::words::of(html);
+        let read = [html, &words.shown]
+            .into_iter()
+            .chain(words.across.iter().map(String::as_str));
+
+        read.into_iter().any(|part| is_in(&seen(part), own))
+    }
 
     #[test]
     fn a_link_that_lets_somebody_in_is_one_however_it_is_written() {
@@ -436,8 +1071,97 @@ mod tests {
             "https://a7k2m9q4.example.com/".to_owned(),
             "</k3j9x2".to_owned(),
             "<a href=\"</k3j9x2\">".to_owned(),
+            // What was escaped inside an address ends none.
+            "https://example.com/login?name=Ada%20Lovelace&code=482913".to_owned(),
+            "https://example.com/login?name=O%27Hara&token=welcome".to_owned(),
+            "<a href='https://example.com/login?name=%22Ada%22%3Bx&amp;code=48213'>".to_owned(),
+            // Nor does what nobody escaped: a program that reads HTML goes on to the quote the address began with.
+            "<a href=\"https://example.com/in?name=O'Hara&token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/in?name=Ada Lovelace&code=4829\">".to_owned(),
+            "<a href=\"https://example.com/in?n=(Ada)&token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/in?n={x}&token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/in?n=<Ada>&token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/in?a=1;token=k3j9x2q7\">".to_owned(),
+            "<a href='https://example.com/in?n=\"Ada\"&token=k3j9x2q7'>".to_owned(),
+            "<a href = 'https://example.com/welcome to us/k3j9x2q7'>".to_owned(),
+            "<a href=https://example.com/in?n='x'&token=k3j9x2q7>".to_owned(),
+            "<a href=\"https://example.com/in?n=&#39;x&#39;&token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/a\n?token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/in?to&#9;ken=welcome\">".to_owned(),
+            "<img src=\"https://example.com/a b&code=4829\">".to_owned(),
+            "<a href=\"https://example.com/in?n=O'Hara&token=k3j9x2q7".to_owned(),
+            "See https://example.com/in?name=(Ada)&token=k3j9x2q7 today".to_owned(),
+            "See https://example.com/in?name=O'Hara;token=k3j9x2q7 today".to_owned(),
+            // Without the scheme, or in signs of its own, an address goes on behind a sign that may end one.
+            "example.com/in?name=O'Hara&token=k3j9x2q7".to_owned(),
+            "/in?name=O'Hara&token=k3j9x2q7".to_owned(),
+            "/in?name=O'Hara&x=k3j9x2q7".to_owned(),
+            "myapp:in?name=O'Hara&token=k3j9x2q7".to_owned(),
+            "example.com/in?a=1;token=welcome".to_owned(),
+            "(https://example.com/in?n=(Ada)&token=k3j9x2q7)".to_owned(),
+            "[Sign in](https://example.com/in?n=(Ada)&token=k3j9x2q7)".to_owned(),
+            "'https://example.com/in?name=O'Hara&token=k3j9x2q7'".to_owned(),
+            "https://example.com/in?name=Ada Bianchi&token=k3j9x2q7".to_owned(),
+            "<form action=\"https://example.com/in\"><input name=\"token\" value=\"k3j9x2q7\">".to_owned(),
+            "<button name=t value=k3j9x2q7>Sign in</button>".to_owned(),
+            // And what stands in front of an address inside an address is one.
+            "example.com/login/k3j9x2q7?next=https://example.com/".to_owned(),
+            "/login/k3j9x2q7?next=https://example.com/".to_owned(),
+            "myapp:login?code=482913&next=https://example.com/".to_owned(),
+            "<a href=\"k3j9x2q7\">".to_owned(),
+            "<a HREF='#login=welcome'>".to_owned(),
+            "https://example.com/in?passcode=48213".to_owned(),
+            // Behind a door everything is a key, also a word or a short number.
+            "https://example.com/login/48213".to_owned(),
+            "https://example.com/login/4821/9081".to_owned(),
+            "https://example.com/en/reset-password/welcome".to_owned(),
+            "https://example.com/Invite/QWKZPLMTXV?lang=en".to_owned(),
+            "/verify/20261225".to_owned(),
+            // However the door is written, and by whatever sign the key hangs on it.
+            "https://example.com/#/login/kqzvxjwbplmr".to_owned(),
+            "https://example.com/app#/invite/48213".to_owned(),
+            "https://example.com/login?kqzvxjwbplmr".to_owned(),
+            "https://example.com/login.php?48213".to_owned(),
+            "https://example.com/login#kqzvxjwbplmr".to_owned(),
+            "https://example.com/login;kqzvxjwbplmr".to_owned(),
+            "https://example.com/login:kqzvxjwbplmr".to_owned(),
+            "https://example.com/?go=/login/48213".to_owned(),
+            "https://example.com/resetPassword/kqzvxjwbplmr".to_owned(),
+            "https://example.com/magicLink/kqzvxjwbplmr".to_owned(),
+            "https://example.com/RESET-PASSWORD/kqzvxjwbplmr".to_owned(),
+            "https://example.com/in?HTMLToken=welcome".to_owned(),
+            "https://example.com/in?X_TOKEN=welcome".to_owned(),
+            "https://example.com/accept/kqzvxjwbplmr".to_owned(),
+            "https://example.com/register/kqzvxjwbplmr".to_owned(),
+            "https://example.com/sign-up/kqzvxjwbplmr".to_owned(),
+            "https://example.com/otp/48213".to_owned(),
+            "https://example.com/session/kqzvxjwbplmr".to_owned(),
+            "https://example.com/login/help/48213".to_owned(),
+            // In every way HTML has to name an address.
+            "<a href=k3j9x2q7>".to_owned(),
+            "<a href = \"k3j9x2q7\">".to_owned(),
+            "<a href =k3j9x2q7>".to_owned(),
+            "<a href= 'k3j9x2q7'>".to_owned(),
+            "<button formaction=\"k3j9x2q7\">".to_owned(),
+            "<meta http-equiv=refresh content=\"0; URL=k3j9x2q7\">".to_owned(),
+            // What looks like the parts of a page and is none.
+            "https://example.com/in?v=1613724589".to_owned(),
+            "https://example.com/logo.png?v=k3j9x2".to_owned(),
+            "https://example.com/qr/k3j9x2.png".to_owned(),
+            "https://example.com/i/20261399".to_owned(),
+            "tel:k3j9x2/7".to_owned(),
+            // An address that is shown in several looks is read as one.
+            "https://example.com/in/<b>k3j9x2q7</b>".to_owned(),
+            "https://example.com/<span class=\"a>\">login</span>/<b style=\"color:red\">kqzvxjwbplmr</b>".to_owned(),
+            "<p>https://example.com/<i></i><wbr>in?<code>token=welcome</code></p>".to_owned(),
+            // A sign can be written by its name.
+            "https:&sol;&sol;example.com&sol;in&sol;k3j9x2q7".to_owned(),
+            "https://example.com/in&quest;token&equals;welcome".to_owned(),
+            "example.com&sol;login&sol;kqzvxjwbplmr".to_owned(),
+            "myapp:in&quest;a=1&AMP;token&equals;welcome".to_owned(),
+            "myapp&colon;k3j9x2q7&sol;".to_owned(),
         ] {
-            assert!(is_in(&mail, "example.com"), "{mail}");
+            assert!(lets_in(&mail, "example.com"), "{mail}");
         }
     }
 
@@ -465,10 +1189,109 @@ mod tests {
             "https://example.com/בלוג/שלום",
             "http://127.0.0.1:8000/admin/mail-log",
             "Your code is 123456.",
+            "<img src=\"https://pictures.example.com/shop/logo@2x.png?v=1613724589\" style=\"width:120px\">",
+            "<img src=\"https://pictures.example.com/IMG_20261225.jpg\">",
+            "https://example.com/sale?utm_source=newsletter&utm_medium=email&utm_campaign=winter2026",
+            "<a href=\"tel:+44-20-7946-0958\">Call us</a>",
+            "Sign in at https://example.com/auth/login or https://example.com/login?lang=en",
+            // A page about a door, and a page behind one that everybody has.
+            "https://example.com/blog/how-to-reset-your-password/comments",
+            "https://example.com/account/password/change",
+            "https://example.com/login/help?lang=en",
+            "https://example.com/join/us",
+            "(See https://example.com/shop; it's open.) Don't miss <a href='https://example.com/a'>it</a>;",
+            // Forms that say what they do.
+            "<input type=\"submit\" value=\"Track my order\"><input name=\"q\" value=\"red shoes\"><li value=\"3\">",
+            "Sizes: S=34, M=38 & L=42. AT&T = a company, x=y&z.",
+            "<img src=\"https://pictures.example.com/2026/12/photo-1024x683.jpg\">",
+            "<style>@media(max-width:600px){.a{background:url(https://example.com/x.png);color:#334455}}</style>",
+            "<style>.a{background:url('https://example.com/x.png');color:#334455}</style>",
+            "<p>https://example.com/shop <b>Autumn</b> <b>https://example.com/</b><br>Bye</p>",
+            "Fish &amp; chips&colon; 2 &plus; 1 &equals; 3, and&sol;or",
         ] {
-            assert!(!is_in(mail, "127.0.0.1"), "{mail}");
+            assert!(!lets_in(mail, "127.0.0.1"), "{mail}");
         }
         assert!(!is_in("https://b2b4you99999.example/shop", "b2b4you99999.example"));
+    }
+
+    /// Whoever writes a mail with a program gets such pieces without knowing it, and its reader sees one address.
+    #[test]
+    fn an_address_in_pieces_is_read_as_one_among_the_words() {
+        let long = "color:red;".repeat(200);
+        for mail in [
+            "Open https://b.example/in/<!-- -->k3j9x2q7<!-- --> now",
+            "https://b.example/in?token=<!-- -->k3j9x2q7",
+            "https://b.example/verify/<!-- -->482137",
+            "Go to <!-- -->https://b.example<!-- -->/in/<!-- -->k3j9x2q7",
+            "https://b.example/in/k<!-- -->3<!-- -->j<!-- -->9<!-- -->x<!-- -->2<!-- -->q<!-- -->7",
+            "https://b.example/in/<b>k</b><b>3</b><b>j</b><b>9</b><b>x</b><b>2</b><b>q</b><b>7</b>",
+            "https://b.example/in/<![if !mso]>k3j9x2q7<![endif]>",
+            "https://b.example/in/<tt>k3j9x2q7</tt>",
+            "https://b.example/in/<o:p></o:p>k3j9x2q7",
+            "https://b.example/in/<b title=it's>k3j9x2q7</b>",
+            &format!("https://b.example/in/<b style=\"{long}\">k3j9x2q7</b>"),
+            "https://b.example/in/(<b>k3j9x2q7</b>)",
+            "Open b.example/in/<b>k3j9x2q7</b> now",
+            "Open b.example/activate/<span style=\"color:red\">K3J9X2</span>",
+            "<b>b.example</b>/in/<i>k3j9x2q7</i>",
+            "<b>https</b>://b.example/in/<b>k3j9x2q7</b>",
+            "myapp:in/<b>k3j9x2q7</b>",
+            "https:&sol;&sol;b.example&sol;in&sol;<b>k3j9x2q7</b>",
+            "https:&#47;&#47;b.example/in/<b>k3j9x2q7</b>",
+            "https://b.example/in/&shy;k3j9x2q7",
+            "https://b.example/in/&ZeroWidthSpace;k3j9x2q7",
+            "https://b.example/in/k3j&zwnj;9x2q7",
+            "https://b.example/in&comma;k3j9x2q7",
+            "https://b.example/in&excl;k3j9x2q7",
+            "https://b.example/in&vert;k3j9x2q7",
+            "https://b.example/in&semi;k3j9x2q7",
+            "https://b.example/in/&lrm;k3j9x2q7",
+            "https://b.example/in/&rlm;k3j9x2q7",
+            "https://b.example/in/&af;k3j9x2q7",
+            "https://b.example/in/&InvisibleTimes;k3j9x2q7",
+            "https://b.example/in/&hairsp;k3j9x2q7",
+            "https://b.example/in/&nosuchname;k3j9x2q7",
+            "https://b.example/in/k3&#x202e;j9&#x202c;x2&#x202e;q7",
+            "https://b.example/in/k3\u{200b}j9\u{200b}x2\u{200b}q7",
+            "https://b.example/in/k3\u{202e}j9\u{2066}x2\u{ad}q7",
+            "<a>https://b.example/in/</a><a>k3j9x2q7</a>",
+            "<a>https://b.example/in/k3</a><a>j9</a><a>x2</a><button>q7</button>",
+        ] {
+            assert!(lets_in(mail, "example.com"), "{mail}");
+        }
+        // What a reader sees in two places is in two places here, too.
+        assert!(!lets_in(
+            "<tr><td>https://b.example/in/</td><td>welcome</td></tr>",
+            "example.com"
+        ));
+    }
+
+    /// As programs write them that leave no space between two elements.
+    #[test]
+    fn links_side_by_side_are_no_secret() {
+        for links in [
+            ["Facebook", "Instagram", "Twitter"],
+            ["Unsubscribe", "Preferences", "Privacy"],
+            ["Women", "Children", "Accessories"],
+        ] {
+            let mail: String = links
+                .map(|link| format!("<a href=\"https://shop.example/{link}\"><span>{link}</span></a>"))
+                .concat();
+            assert!(!lets_in(&mail, "example.com"), "{mail}");
+        }
+    }
+
+    #[test]
+    fn a_square_of_block_letters_is_a_picture() {
+        for one in ["██", "⣿ ", "▀▄", "\u{1fb00}"] {
+            assert!(is_drawn(&one.repeat(150)), "{one}");
+            assert!(!is_drawn(&one.repeat(40)), "{one}");
+        }
+        assert!(!is_drawn(&("─".repeat(600) + &"#".repeat(400))));
+        // The smallest squares there are, 21 and 25 dots wide, in letters that hold six dots each and eight.
+        for (one, letters) in [("\u{1fb1e}", 74), ("⣿", 63), ("\u{2847}", 88), ("\u{1cd15}", 63)] {
+            assert!(is_drawn(&one.repeat(letters)), "{one}");
+        }
     }
 
     #[test]
@@ -488,6 +1311,38 @@ mod tests {
         ] {
             assert_eq!(without_codes(subject), left, "{subject}");
         }
+        for code in [
+            "48 29 13",
+            "4 8 2 9 1 3",
+            "482–913",
+            "482\u{2011}913",
+            "482·913",
+            "482,913",
+            "482/913",
+            "482:913",
+            "482+913",
+            "4829-13",
+            "48-29-1377",
+            "4829 13",
+            "482) 913",
+            "482_913",
+            "48.29.13",
+            "４８２９１３",
+            "QWKZPL",
+            "QWK-ZPL",
+            "kqzvxjwb",
+            "WXYZ48",
+            "BCDF-482",
+            "A1-B2-C3",
+            "Kx7!pQ2z",
+        ] {
+            assert_eq!(
+                without_codes(&format!("Use {code} to sign in")),
+                "Use … to sign in",
+                "{code}"
+            );
+            assert_eq!(without_codes(code), "…", "{code}");
+        }
         for subject in [
             "",
             "Your order 10245 is on its way",
@@ -497,7 +1352,12 @@ mod tests {
             "Version 1.2.3-beta4 of the B2B-shop",
             "The 4th-quarter report",
             "Dec 24 2026, 10:30 to 12:45",
+            "Dec 24, 2026, 10:30 – 24.12.2026 9:15",
             "Ada, Bo und 3 weitere – 50% off…",
+            "Your receipt for €1,250.00",
+            "Rechnung über 1.250,00 € vom 24.12.2026",
+            "URGENT: your invoice, FYI",
+            "Re: HTML and CSS for the PDF",
         ] {
             assert_eq!(without_codes(subject), subject);
         }
@@ -524,8 +1384,19 @@ mod tests {
         ] {
             is_in(mail, "");
             is_in(&format!("https://example.com/{mail}"), "");
+            without_codes(mail);
+            without_codes(&format!("é1{mail}2–{mail}３4 €{mail}5,678.90"));
         }
-        assert_eq!(entities("a&amp;b&#x41c&#66;&nbsp;&token=1"), "a&b\u{41c}B &token=1");
+        assert_eq!(
+            entities("a&amp;b&#x41c&#66;&nbsp;&token=1"),
+            "a&b\u{41c}B\u{a0}&token=1"
+        );
+        assert_eq!(
+            entities("&Agrave;&yuml;&zwnj;&hearts;&lrm;&minus;&alpha;&zeta;&fnof;"),
+            "Àÿ\u{200c}♥\u{200e}−αζƒ"
+        );
+        assert_eq!(entities("&#128;&#146;&#x96;&#159;&#160;"), "€’–Ÿ\u{a0}");
+        assert_eq!(entities("&nosuch;5 &;&&amp;&hairsp;"), "&nosuch;5 &;&&&hairsp;");
         assert_eq!(percents("%41%2f%"), "A/%");
     }
 }

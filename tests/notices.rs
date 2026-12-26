@@ -1,0 +1,823 @@
+//! The word to the managers that where this site's mail goes was changed: who gets it, by which way, and
+//! what becomes of it when that way is out.
+
+mod common;
+
+use common::*;
+use laravel::db::{self, col, values};
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use serde_json::json;
+use spatie_permission::HasRoles;
+
+const SETTINGS: &str = "/admin/settings/email";
+
+/// Sends what is owed, as the application's scheduler has it done every night and its own task before.
+async fn clean(app: &Application) {
+    app.command("mailer:clean").await.assert_successful();
+}
+
+/// The words that arrived since the last look: by whom, and to whom, in the order of the addresses.
+fn words(world: &World) -> Vec<(String, String)> {
+    let mut words: Vec<(String, String)> = world
+        .arrived()
+        .into_iter()
+        .filter(|one| one.text.contains("How Acme Site"))
+        .map(|one| (one.by, one.to[0].clone()))
+        .collect();
+    words.sort_by(|one, other| one.1.cmp(&other.1));
+
+    words
+}
+
+/// Waits until something was asked to send since the last look and nobody asks any more, and says how often it was.
+async fn at_rest(world: &World) -> usize {
+    let mut asked = 0;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let more = world.asked();
+        if more == 0 && asked > 0 {
+            return asked;
+        }
+        asked += more;
+    }
+    panic!("nobody was asked, or without an end");
+}
+
+/// How many are still owed a word.
+async fn owed() -> laravel::Result<u64> {
+    let newest: Option<Option<i64>> = db::table("mailer_settings").value("owed").await?;
+    let Some(newest) = newest.flatten() else {
+        return Ok(0);
+    };
+
+    db::table("mailer_managers")
+        .filter(col("told").lt(newest))
+        .count()
+        .await
+}
+
+/// Whoever took a manager's session gives the others other addresses, takes their role away or deletes them
+/// first, and turns the mail to themselves then.
+#[laravel::test]
+async fn whose_address_or_role_was_taken_first_is_told_all_the_same() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (bo, cy) = (
+            account("Bo", "administrator").await?,
+            account("Cy", "administrator").await?,
+        );
+        let dee = account("Dee", "administrator").await?;
+        account("Eve", "subscriber").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        clean(&app).await;
+        assert_eq!(rows("mailer_managers").await?, 4);
+
+        app.travel(1.hour());
+        let named = |id: i64| db::table("accounts").filter(col("id").eq(id));
+        named(bo.id).update(values! { email: "nobody@example.test" }).await?;
+        cy.sync_roles(["subscriber"]).await?;
+        dee.delete().await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        assert_eq!(said(browser.last()), "");
+        until(async || world.state().arrived.len() >= 5).await;
+        let arrived = world.arrived();
+        let to = |address: &str| {
+            let mut theirs = arrived.iter().filter(|one| one.to == [address]);
+            let word = theirs.next().unwrap_or_else(|| panic!("{address} hears of it"));
+            assert!(theirs.next().is_none());
+            assert_eq!(word.by, "Coop", "the way before");
+
+            word.text.clone()
+        };
+        assert!(to("nobody@example.test").contains("- the main connection\n"));
+        assert!(to("ada@example.test").contains("somebody signed in as you"));
+        // Whoever manages users no more isn't told who and what.
+        for gone in ["bo@example.test", "cy@example.test", "dee@example.test"] {
+            let text = to(gone);
+            assert!(
+                text.contains("until lately") && text.contains("tell whoever runs the site"),
+                "{text}"
+            );
+            assert!(!text.contains("ada@") && !text.contains("main connection"), "{text}");
+        }
+        until(async || owed().await.unwrap() == 0).await;
+
+        // A month later they are strangers.
+        app.travel(31.days());
+        clean(&app).await;
+        let known: Vec<String> = db::table("mailer_managers")
+            .order_by(col("address").asc())
+            .pluck("address")
+            .await?;
+        assert_eq!(known, ["ada@example.test", "nobody@example.test"]);
+        app.command("mailer:forget nobody@example.test")
+            .await
+            .assert_successful();
+        assert_eq!(rows("mailer_managers").await?, 1);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A mail server that is out, or a service whose day is used up, puts the word off.
+#[laravel::test]
+async fn a_word_that_does_not_go_is_brought_later_by_the_way_before() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        account("Bo", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        world.loft("Coop", Mood::Later);
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        assert_eq!(said(browser.last()), "");
+        assert!(
+            at_rest(&world).await >= 4,
+            "one for each of them, and one by today's way"
+        );
+        let both = |by: &str| {
+            [
+                (by.to_owned(), "ada@example.test".to_owned()),
+                (by.to_owned(), "bo@example.test".to_owned()),
+            ]
+        };
+        assert_eq!(words(&world), both("Barn"));
+        assert_eq!(owed().await?, 2, "today's way may be somebody else's");
+        clean(&app).await;
+        assert_eq!(world.asked(), 0, "not again at once");
+
+        // Its connection may be gone by then.
+        browser.save(SETTINGS, PASSWORD, &[("backup", "")]).await;
+        db::table("mailer_connections")
+            .filter(col("id").eq(coop))
+            .delete()
+            .await?;
+        world.loft("Coop", Mood::Well);
+        app.travel(61.seconds());
+        clean(&app).await;
+        assert_eq!(words(&world), both("Coop"));
+        assert_eq!(owed().await?, 0);
+        app.travel(1.day());
+        clean(&app).await;
+        assert_eq!(words(&world), [], "once");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever changed something may have done so because the way before is broken for good. The managers hear by
+/// today's way then, which doesn't end the tries by the other: today's may be somebody else's.
+#[laravel::test]
+async fn a_word_goes_todays_way_too_and_is_given_up_after_three_days() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        world.loft("Coop", Mood::Refuses);
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        assert_eq!(at_rest(&world).await, 2);
+        assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
+        for minutes in [2, 6, 16, 61] {
+            app.travel(minutes.minutes());
+            clean(&app).await;
+            assert_eq!((words(&world), owed().await?), (vec![], 1), "once by today's");
+            assert!(world.asked() > 0, "and tried on by the other");
+        }
+        app.travel(3.days());
+        clean(&app).await;
+        assert_eq!((owed().await?, words(&world)), (0, vec![]));
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever turns the mail to themselves, back before anybody looks and to themselves once more has the way "before"
+/// be theirs. What counts is the way of a day ago.
+#[laravel::test]
+async fn mail_that_is_turned_away_and_back_and_away_again_keeps_nobody_from_hearing() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        let turn = async |main: i64| {
+            let mut browser = Browser::of(&app, &ada).await;
+            browser.save(SETTINGS, PASSWORD, &[("main", &main.to_string())]).await;
+            assert_eq!(said(browser.last()), "");
+        };
+        turn(barn).await;
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(words(&world), [("Coop".to_owned(), "ada@example.test".to_owned())]);
+        turn(coop).await;
+        turn(barn).await;
+        app.travel(6.minutes());
+        clean(&app).await;
+        let by: Vec<String> = words(&world).into_iter().map(|(by, _)| by).collect();
+        assert!(by.contains(&"Coop".to_owned()), "{by:?}");
+        assert_eq!(owed().await?, 0);
+
+        // A day later the way it goes is the one that counts.
+        app.travel(25.hours());
+        clean(&app).await;
+        assert_eq!(rows("mailer_changes").await?, 0, "nothing is kept any longer");
+        turn(coop).await;
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A provider that is gone for good takes no word any more, and the word is tried there for three days. What is
+/// changed meanwhile is told by the way that works since.
+#[laravel::test]
+async fn a_way_that_is_gone_for_good_hides_no_later_change() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn, nest) = (loft("Coop").await?, loft("Barn").await?, loft("Nest").await?);
+        choose(Some(coop), None).await?;
+        world.loft("Coop", Mood::Refuses);
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
+        app.travel(2.minutes());
+        clean(&app).await;
+        app.travel(5.hours());
+        clean(&app).await;
+        assert_eq!((words(&world), owed().await?), (vec![], 1), "once by that way");
+
+        // Two at one moment, so that the way before the last one is somebody else's already.
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &nest.to_string())]).await;
+        browser.save(SETTINGS, PASSWORD, &[("backup", &coop.to_string())]).await;
+        app.travel(6.minutes());
+        clean(&app).await;
+        let arrived = world.arrived();
+        let by: Vec<&str> = arrived.iter().map(|one| one.by.as_str()).collect();
+        assert_eq!(by, ["Barn"], "the way before the first they haven't heard of");
+        assert!(
+            arrived[0].text.contains("- the backup connection"),
+            "{}",
+            arrived[0].text
+        );
+        assert_eq!(owed().await?, 1, "and by the first way it is tried on");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Somebody whose mailbox takes nothing any more is owed a word again and again. What everybody else heard of long ago
+/// goes all the same, with the keys of the connections before.
+#[laravel::test]
+async fn what_everybody_heard_of_is_let_go_while_somebody_is_owed_the_next_word() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        for name in ["Coop", "Barn"] {
+            world.loft(name, Mood::Refuses);
+        }
+        for day in 0..12 {
+            let to = if day % 2 == 0 { barn } else { coop };
+            let mut browser = Browser::of(&app, &ada).await;
+            browser.save(SETTINGS, PASSWORD, &[("main", &to.to_string())]).await;
+            assert_eq!(said(browser.last()), "");
+            for _ in 0..3 {
+                clean(&app).await;
+                app.travel(8.hours());
+            }
+            assert_eq!(owed().await?, 1);
+        }
+        clean(&app).await;
+        let kept = rows("mailer_changes").await?;
+        assert!((3..=5).contains(&kept), "a change a day: {kept}");
+
+        // The next way that takes mail brings all of it that isn't given up.
+        for name in ["Coop", "Barn"] {
+            world.loft(name, Mood::Well);
+        }
+        app.travel(8.hours());
+        world.arrived();
+        clean(&app).await;
+        // The application's own task may be at it already: then the command leaves it to that one.
+        until(async || owed().await.is_ok_and(|owed| owed == 0)).await;
+        assert!(!words(&world).is_empty());
+        app.travel(25.hours());
+        clean(&app).await;
+        assert_eq!(rows("mailer_changes").await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Each way before holds the connections with their keys: whoever saves all day fills no disk with them, and the way of
+/// a day ago stays.
+#[laravel::test]
+async fn whoever_changes_the_way_all_day_leaves_fifty_of_them_behind() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        account("Bo", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        world.loft("Coop", Mood::Later);
+        let mut browser = Browser::of(&app, &ada).await;
+        for nth in 0..53 {
+            let to = if nth % 2 == 0 { barn } else { coop };
+            browser.save(SETTINGS, PASSWORD, &[("main", &to.to_string())]).await;
+            assert_eq!(said(browser.last()), "");
+        }
+        let ways = db::table("mailer_changes").filter(col("before").is_not_null());
+        assert_eq!((ways.count().await?, rows("mailer_changes").await?), (50, 53));
+
+        world.loft("Coop", Mood::Well);
+        app.travel(6.minutes());
+        world.arrived();
+        clean(&app).await;
+        assert!(words(&world).contains(&("Coop".to_owned(), "bo@example.test".to_owned())));
+
+        Ok(())
+    })
+    .await
+}
+
+/// An address that is to be forgotten isn't told on either.
+#[laravel::test]
+async fn a_forgotten_address_stands_at_no_change() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        account("Bo", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        for name in ["Coop", "Barn"] {
+            world.loft(name, Mood::Later);
+        }
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        assert_eq!(at_rest(&world).await, 4);
+        app.command("mailer:forget ADA@example.test").await.assert_successful();
+        for table in ["mailer_changes", "mailer_managers"] {
+            let named = if table == "mailer_changes" {
+                "by_address"
+            } else {
+                "address"
+            };
+            let kept: Vec<String> = db::table(table).pluck(named).await?;
+            assert!(
+                !kept.is_empty() && kept.iter().all(|one| !one.to_lowercase().contains("ada@")),
+                "{table}: {kept:?}"
+            );
+        }
+
+        // The others hear of the change none the less.
+        for name in ["Coop", "Barn"] {
+            world.loft(name, Mood::Well);
+        }
+        app.travel(2.minutes());
+        world.arrived();
+        clean(&app).await;
+        let arrived = world.arrived();
+        let bos = arrived
+            .iter()
+            .find(|one| one.to == ["bo@example.test"])
+            .expect("Bo hears of it");
+        assert!(
+            bos.text.contains("- the main connection\n") && bos.text.contains("- somebody whose address was deleted"),
+            "{}",
+            bos.text
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Two copies of one application have one key.
+fn with_the_key(site: laravel::foundation::ApplicationBuilder) -> laravel::foundation::ApplicationBuilder {
+    site.with_env("APP_KEY", "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=")
+}
+
+/// Two copies look at the same moment, and the way takes a second for each: whoever one of them tells, the other
+/// passes over, though it read of them before.
+#[laravel::test]
+async fn two_copies_bring_a_word_once() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "one_word", with_the_key).await;
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        for name in ["Bo", "Cy"] {
+            account(name, "administrator").await?;
+        }
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        for name in ["Coop", "Barn"] {
+            world.loft(name, Mood::Later);
+        }
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        assert_eq!(at_rest(&world).await, 6);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    drop(app);
+
+    for name in ["Coop", "Barn"] {
+        world.loft(name, Mood::Crowded);
+    }
+    let (one, other) = (
+        another(&world, "one_word", with_the_key),
+        another(&world, "one_word", with_the_key),
+    );
+    one.travel(2.minutes());
+    other.travel(2.minutes());
+    tokio::join!(clean(&one), clean(&other));
+    let told: Vec<String> = words(&world).into_iter().map(|(_, to)| to).collect();
+    assert_eq!(told, ["ada@example.test", "bo@example.test", "cy@example.test"]);
+
+    Ok(())
+}
+
+/// The word is written down with the change. Whichever copy of the application is there brings it.
+#[laravel::test]
+async fn a_word_outlives_the_copy_that_owed_it() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "word", with_the_key).await;
+    let barn = app
+        .scope(async || {
+            let ada = account("Ada", "administrator").await?;
+            let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+            choose(Some(coop), None).await?;
+            world.loft("Coop", Mood::Later);
+            let mut browser = Browser::of(&app, &ada).await;
+            browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+            assert_eq!(said(browser.last()), "");
+            assert_eq!(at_rest(&world).await, 2);
+            assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
+
+            Ok::<_, laravel::Error>(barn)
+        })
+        .await?;
+    drop(app);
+
+    world.loft("Coop", Mood::Well);
+    let app = another(&world, "word", with_the_key);
+    app.travel(2.minutes());
+    app.scope(async || {
+        assert_eq!((words(&world), owed().await?), (vec![], 1));
+        // The first mail that goes sees that a word is owed, whoever sends it.
+        send("A mail like others").await?;
+        until(async || owed().await.unwrap() == 0).await;
+        assert_eq!(words(&world), [("Coop".to_owned(), "ada@example.test".to_owned())]);
+        assert_eq!(rows("mailer_connections").await?, 2);
+        assert!(barn > 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever changes the connection can fill its places, with a server that never answers.
+#[laravel::test]
+async fn a_word_waits_for_no_place() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, _void) = (loft("Coop").await?, world.loft("Void", Mood::Hangs));
+        choose(Some(coop), None).await?;
+        world.state().room = Some(1);
+        let mut browser = Browser::of(&app, &ada).await;
+        // Two that take every place there is, the one for codes too.
+        world.loft("Coop", Mood::Hangs);
+        let held: Vec<_> = [note("Order"), a_code()]
+            .into_iter()
+            .map(|mail| laravel::task::spawn(async move { laravel::mail::to("cy@example.test").send(mail).await }))
+            .collect();
+        until(async || world.state().asked == 2).await;
+        world.loft("Coop", Mood::Well);
+        browser
+            .save(
+                &format!("/admin/email-connections/{coop}/edit"),
+                PASSWORD,
+                &[("pigeons_loft", "Void"), ("pigeons_whistle", "whistle of Void")],
+            )
+            .await;
+        assert_eq!(said(browser.last()), "");
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(words(&world), [("Coop".to_owned(), "ada@example.test".to_owned())]);
+        for one in held {
+            one.abort();
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The mail comes from the site itself. What somebody called a connection, or themselves, isn't in it.
+#[laravel::test]
+async fn a_word_holds_nobody_elses_words() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        account("Bo", "administrator").await?;
+        db::table("accounts")
+            .filter(col("id").eq(ada.id))
+            .update(values! { name: "Call 555-0100 now" })
+            .await?;
+        let coop = connection(
+            "Your account is closed, see evil.example",
+            "pigeons",
+            json!({ "loft": "Coop" }),
+            json!({ "whistle": "whistle of Coop" }),
+        )
+        .await?;
+        choose(Some(coop), None).await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        browser
+            .save(
+                &format!("/admin/email-connections/{coop}/edit"),
+                PASSWORD,
+                &[("pigeons_loft", "Eves"), ("pigeons_whistle", "whistle of Eves")],
+            )
+            .await;
+        assert_eq!(said(browser.last()), "");
+        until(async || world.state().arrived.len() == 2).await;
+        for one in world.arrived() {
+            assert!(one.text.contains("Pigeon post"), "{}", one.text);
+            for words in ["555", "evil.example", "closed", "Eves"] {
+                assert!(
+                    !one.text.contains(words) && !one.subject.contains(words),
+                    "{}",
+                    one.text
+                );
+            }
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever saves again and again doesn't fill the managers' mailboxes with it, and nothing is left out.
+#[laravel::test]
+async fn the_changes_of_five_minutes_come_in_one_mail() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        for nth in 0..25 {
+            let name = format!("Name {nth}");
+            browser.save(SETTINGS, PASSWORD, &[("from_name", &name)]).await;
+            assert_eq!(said(browser.last()), "");
+        }
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        until(async || !world.state().arrived.is_empty()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let first = world.arrived();
+        assert_eq!(first.len(), 1);
+        clean(&app).await;
+        assert_eq!(world.arrived().len(), 0);
+        app.travel(6.minutes());
+        clean(&app).await;
+        let second = world.arrived();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].by, "Coop", "the way before the oldest of them");
+        let named: Vec<&str> = second[0].text.lines().filter(|line| line.starts_with("- ")).collect();
+        let you = "- somebody signed in as you (ada@example.test)";
+        assert_eq!(named, ["- the from name", "- the main connection", you], "each once");
+        assert_eq!(owed().await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A manager whose address only looks like somebody else's. Nobody is told that they made the change themselves.
+#[laravel::test]
+async fn a_change_by_an_address_that_looks_like_ones_own_was_somebody_elses() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        account("Ada", "administrator").await?;
+        let eve = account("Eve", "administrator").await?;
+        choose(Some(loft("Coop").await?), None).await?;
+        let mut browser = Browser::of(&app, &eve).await;
+        // The admin's own forms take no such address. An application's may.
+        let another = db::table("accounts")
+            .filter(col("id").eq(eve.id))
+            .update(values! { email: "\u{200b}ada@example.test" })
+            .await;
+        if another.is_err() && std::env::var("MAILER_TEST_DATABASE_URL").is_ok_and(|url| !url.starts_with("postgres")) {
+            // For MySQL and MariaDB it is Ada's, so nobody else can have it.
+            return Ok(());
+        }
+        another?;
+        browser.save(SETTINGS, PASSWORD, &[("from_name", "Eve's")]).await;
+        assert_eq!(said(browser.last()), "");
+        until(async || world.state().arrived.len() >= 2).await;
+        let told = world.arrived();
+        let to_ada = told
+            .iter()
+            .find(|one| one.to == ["ada@example.test"])
+            .expect("a word to Ada");
+        assert!(to_ada.text.contains(r"- \u{200b}ada@example.test"), "{}", to_ada.text);
+        assert!(!to_ada.text.contains("signed in as you"), "{}", to_ada.text);
+
+        // Whoever answers her takes the address from the log.
+        let known = async || {
+            db::table("mailer_managers")
+                .filter(col("address").eq("\u{200b}ada@example.test"))
+                .count()
+                .await
+        };
+        assert_eq!(known().await?, 1);
+        app.command_args(["mailer:forget", r"\u{200b}ada@example.test"])
+            .await
+            .assert_successful();
+        assert_eq!((known().await?, rows("mailer_managers").await?), (0, 1));
+
+        Ok(())
+    })
+    .await
+}
+
+/// A server takes no mail from an address it doesn't know. Whoever is about to change the connection could name
+/// one first.
+#[laravel::test]
+async fn a_sender_nobody_takes_mail_from_keeps_no_word_back() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        settings(values! { from_address: "known@example.test" }).await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        browser
+            .save(SETTINGS, PASSWORD, &[("from_address", "stranger@example.test")])
+            .await;
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(world.arrived()[0].from, "The site <known@example.test>");
+        assert_eq!(at_rest(&world).await, 1);
+        // So long ago that the way of a day ago has the address nobody knows.
+        app.travel(25.hours());
+        let mut browser = Browser::of(&app, &ada).await;
+        world.state().unwanted = Some("stranger@example.test".to_owned());
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        assert!(at_rest(&world).await >= 1);
+        assert_eq!(words(&world), []);
+        app.travel(2.minutes());
+        clean(&app).await;
+        let arrived = world.arrived();
+        assert_eq!(arrived.len(), 1);
+        assert!(
+            arrived[0].from.contains("known@example.test"),
+            "the one the last word went with"
+        );
+        assert_eq!((arrived[0].by.as_str(), owed().await?), ("Coop", 0));
+
+        Ok(())
+    })
+    .await
+}
+
+/// Where the connections stand beside the application's own mailer, the first choice has a way before it, too.
+#[laravel::test]
+async fn the_first_choice_is_told_by_the_applications_own_mailer() -> laravel::Result<()> {
+    for take_over in ["true", "false"] {
+        let world = World::default();
+        let app = with(&world).with_env("MAILER_TAKE_OVER", take_over).create();
+        app.scope(async || {
+            let ada = account("Ada", "administrator").await?;
+            let coop = loft("Coop").await?;
+            let mut browser = Browser::of(&app, &ada).await;
+            browser.save(SETTINGS, PASSWORD, &[("main", &coop.to_string())]).await;
+            assert_eq!(said(browser.last()), "");
+            until(async || !world.state().arrived.is_empty()).await;
+            assert_eq!(
+                words(&world),
+                [("own".to_owned(), "ada@example.test".to_owned())],
+                "{take_over}"
+            );
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// On a new site no mail ever reached anybody. The first that can is the way it goes since.
+#[laravel::test]
+async fn on_a_site_that_sent_no_mail_the_word_goes_todays_way() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("MAIL_MAILER", "log").create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let coop = loft("Coop").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &coop.to_string())]).await;
+        until(async || !world.state().arrived.is_empty()).await;
+        assert_eq!(words(&world), [("Coop".to_owned(), "ada@example.test".to_owned())]);
+        until(async || owed().await.unwrap() == 0).await;
+
+        Ok(())
+    })
+    .await
+}
+
+/// A save that finds no row writes it anew, and the managers hear of it.
+#[laravel::test]
+async fn settings_that_have_no_row_are_written_anew_and_said() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let coop = loft("Coop").await?;
+        let mut browser = Browser::of(&app, &ada).await;
+        let page = browser.page(SETTINGS).await;
+        let seen = page["props"]["options"]["seen"].as_str().unwrap().to_owned();
+        db::table("mailer_settings").delete().await?;
+        browser
+            .save_as_seen(
+                SETTINGS,
+                PASSWORD,
+                &seen,
+                &[("main", &coop.to_string()), ("days", "30")],
+            )
+            .await;
+        assert_eq!(said(browser.last()), "");
+        let chosen: Option<i64> = db::table("mailer_settings").value("main_id").await?;
+        assert_eq!(chosen, Some(coop));
+        until(async || !world.state().arrived.is_empty()).await;
+        let word = world.arrived().remove(0);
+        assert_eq!((word.by.as_str(), word.to[0].as_str()), ("own", "ada@example.test"));
+        assert!(word.text.contains("gone from the database"), "{}", word.text);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever may run a command on the server puts the site's mail on another way too.
+#[laravel::test]
+async fn the_command_that_puts_the_own_mailer_back_is_told_as_well() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        account("Ada", "administrator").await?;
+        choose(Some(loft("Coop").await?), None).await
+    })
+    .await?;
+    let own = app.command("mailer:own").await;
+    own.assert_successful();
+    let word = world.arrived().remove(0);
+    assert_eq!((word.by.as_str(), word.to[0].as_str()), ("Coop", "ada@example.test"));
+    for part in [
+        "- the site's own mailer sends its email again",
+        "- somebody on the server, with the command mailer:own",
+        "You get this because you manage the users of the site.",
+    ] {
+        assert!(word.text.contains(part), "{part}: {}", word.text);
+    }
+    app.scope(async || until(async || owed().await.unwrap() == 0).await)
+        .await;
+
+    // Nothing changes the second time.
+    app.command("mailer:own").await.assert_successful();
+    assert!(world.arrived().is_empty());
+
+    Ok(())
+}

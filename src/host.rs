@@ -14,8 +14,13 @@
 //! [`is_public_name`] and [`is_inside`] when what was typed is checked, and [`addresses`] right
 //! before it connects, to nothing but what that gave.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
+
+use laravel::http::client::reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use tokio::sync::{Semaphore, watch};
 
 use crate::config;
 
@@ -24,6 +29,10 @@ const LOOKUP: Duration = Duration::from_secs(3);
 
 /// How many of a name's addresses are looked at. A name with more is refused.
 const MOST_ADDRESSES: usize = 32;
+
+/// How many names are looked up at once that come with a mail: whoever may name a file's address could
+/// otherwise keep every thread at it.
+const MOST_STRANGE: usize = 16;
 
 /// Whether `name` is a host's name on the public internet: at least two parts of letters, digits
 /// and hyphens, the last of which is no number.
@@ -80,6 +89,22 @@ impl Inside {
             .map(Self)
     }
 
+    /// Whether one of them is called `host`, on whatever port: see [`at`](Self::at).
+    fn names(&self, host: &str) -> bool {
+        self.0.iter().any(|(name, _)| name == host)
+    }
+
+    /// The list for a call to `host` on `port`, without that server when it was named with other ports
+    /// only: a look-up is asked for a name and doesn't say what for.
+    pub(crate) fn at(mut self, host: &str, port: u16) -> Self {
+        let host = host.to_ascii_lowercase();
+        if !self.holds(&host, port) {
+            self.0.retain(|(name, _)| *name != host);
+        }
+
+        self
+    }
+
     /// Whether the server `host` on `port` is one of them.
     pub(crate) fn holds(&self, host: &str, port: u16) -> bool {
         self.0.iter().any(|(name, at)| name == host && *at == port)
@@ -115,14 +140,15 @@ async fn looked_up(host: &str, port: u16, own: bool) -> Option<Vec<SocketAddr>> 
     if !own && !is_public_name(host) {
         return None;
     }
-    let answer = tokio::time::timeout(LOOKUP, tokio::net::lookup_host((host, port))).await;
-    let found = match answer {
-        Ok(Ok(found)) => found.take(MOST_ADDRESSES + 1).collect(),
-        _ => Vec::new(),
-    };
+    let found = found(host, None).await;
 
-    match judged(found, own) {
-        Ok(found) => Some(found),
+    match judged(found, own, is_this_machine) {
+        Ok(found) => Some(
+            found
+                .into_iter()
+                .map(|address| SocketAddr::new(address, port))
+                .collect(),
+        ),
         Err(why) => {
             tracing::warn!(host, "Email: a mail server was refused: {why}");
             None
@@ -130,14 +156,125 @@ async fn looked_up(host: &str, port: u16, own: bool) -> Option<Vec<SocketAddr>> 
     }
 }
 
+/// What a name was found to stand for, once that is known.
+type Told = watch::Receiver<Option<Vec<IpAddr>>>;
+
+/// The look-ups that are under way, by the names.
+///
+/// The system's own look-up takes a thread and can't be ended, and a name server that doesn't answer
+/// holds it for half a minute. So a name is looked up once at a time, and everybody who asks for it
+/// meanwhile waits for that one: a thousand mails to one server take one thread.
+static UNDER_WAY: LazyLock<Mutex<HashMap<String, Told>>> = LazyLock::new(Mutex::default);
+
+/// The places for the names that come with a mail.
+static STRANGE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(MOST_STRANGE)));
+
+/// The addresses `host` stands for, or none when it couldn't be looked up in time. Of `places`, when
+/// there are any, one is held for as long as the look-up takes.
+async fn found(host: &str, places: Option<&Arc<Semaphore>>) -> Vec<IpAddr> {
+    let asked = {
+        let mut under_way = UNDER_WAY.lock().unwrap_or_else(PoisonError::into_inner);
+        match under_way.get(host) {
+            Some(told) => told.clone(),
+            None => {
+                let place = match places.map(|places| Arc::clone(places).try_acquire_owned()) {
+                    Some(Err(_)) => return Vec::new(),
+                    place => place,
+                };
+                let (tell, told) = watch::channel(None);
+                let name = host.to_owned();
+                under_way.insert(name.clone(), told.clone());
+                tokio::spawn(async move {
+                    let _place = place;
+                    let _ended = Ended(name.clone());
+                    let found = tokio::net::lookup_host((name, 0)).await;
+                    let found = found.map(|found| found.take(MOST_ADDRESSES + 1).map(|one| one.ip()).collect());
+                    let _ = tell.send(Some(found.unwrap_or_default()));
+                });
+                told
+            }
+        }
+    };
+
+    told_in_time(asked).await
+}
+
+async fn told_in_time(mut told: Told) -> Vec<IpAddr> {
+    match tokio::time::timeout(LOOKUP, told.wait_for(Option::is_some)).await {
+        Ok(Ok(found)) => found.clone().unwrap_or_default(),
+        // Too late, or the look-up broke down.
+        _ => Vec::new(),
+    }
+}
+
+/// Takes a look-up out of those under way when it ends in any way: the next one who asks looks anew.
+struct Ended(String);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        UNDER_WAY.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+    }
+}
+
+/// Looks names up for the HTTP client, each once at a time.
+#[derive(Debug, Clone)]
+pub(crate) enum Names {
+    /// Those of the email services, which this package's own code names.
+    Known,
+    /// Those that a person names: they are judged as a mail server's is, with the servers that whoever
+    /// runs the application named as their own ([`Inside::at`] the port that is called).
+    Named(Inside),
+    /// Those that came with a mail, which may lead to no server inside at all. They have a few places of their
+    /// own, so that nobody's mail keeps a person's server from being looked up.
+    Strange,
+}
+
+impl Resolve for Names {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        let (own, places) = match self {
+            Self::Known => (None, None),
+            Self::Named(inside) => (Some(inside.names(&host)), None),
+            Self::Strange => (Some(false), Some(&*STRANGE)),
+        };
+        Box::pin(async move {
+            let found = found(&host, places).await;
+            let judged = match own {
+                None if found.is_empty() => Err("its name could not be looked up"),
+                None => Ok(found),
+                Some(own) => judged(found, own, is_this_machine),
+            };
+            let addresses = judged.map_err(|why| {
+                tracing::warn!(host, "Email: an address was refused: {why}");
+                std::io::Error::other(why)
+            })?;
+
+            Ok(Box::new(addresses.into_iter().map(|address| SocketAddr::new(address, 0))) as Addrs)
+        })
+    }
+}
+
+/// Whether the server `host` on `port` may be asked at all, by its name: a name of the public internet,
+/// or one of `MAILER_HOSTS_INSIDE`. An address in figures is looked up by nobody, so it is only taken
+/// from that list. What a name stands for is judged when it is looked up.
+pub(crate) fn may_be_asked(host: &str, port: u16, inside: &Inside) -> bool {
+    let host = host.to_ascii_lowercase();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&host);
+
+    is_public_name(host) || inside.holds(host, port)
+}
+
 /// What a name's addresses say of it: every one of them has to be public, unless the server is
 /// one's own. A name that stands for one public address and one inside is refused, since nobody
-/// chooses which is connected to.
-fn judged(found: Vec<SocketAddr>, own: bool) -> Result<Vec<SocketAddr>, &'static str> {
+/// chooses which is connected to. `is_ours` tells the addresses of this machine, a public one too.
+fn judged(found: Vec<IpAddr>, own: bool, is_ours: impl Fn(IpAddr) -> bool) -> Result<Vec<IpAddr>, &'static str> {
     if found.is_empty() || found.len() > MOST_ADDRESSES {
         return Err("its name could not be looked up, or stands for too many addresses");
     }
-    if !own && !found.iter().all(|found| is_public(found.ip())) {
+    if !own && !found.iter().all(|found| is_public(*found) && !is_ours(*found)) {
         return Err(
             "its name leads to this server's own machine or network. If it is a server of your own, name it in \
              MAILER_HOSTS_INSIDE",
@@ -145,6 +282,24 @@ fn judged(found: Vec<SocketAddr>, own: bool) -> Result<Vec<SocketAddr>, &'static
     }
 
     Ok(found)
+}
+
+/// Whether `address` is one of this machine's own: then the system would call it from that very address.
+/// A machine can have a public one, and what listens there for the machine alone would answer. To ask
+/// for it sends nothing.
+fn is_this_machine(address: IpAddr) -> bool {
+    let any: IpAddr = match address {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+
+    UdpSocket::bind((any, 0))
+        .and_then(|socket| {
+            // Any port will do, since nothing is sent to it.
+            socket.connect((address, 9))?;
+            socket.local_addr()
+        })
+        .is_ok_and(|from| from.ip() == address)
 }
 
 /// Whether `address` is one of the public internet's, by what is known to be public.
@@ -193,6 +348,15 @@ fn public_v6(address: Ipv6Addr) -> bool {
         || (first == 0x3fff && second < 0x1000);
 
     given_out && !set_aside
+}
+
+/// Has every look-up of `name` wait until the sender it gives is dropped.
+#[cfg(test)]
+pub(crate) fn never_found(name: &str) -> watch::Sender<Option<Vec<IpAddr>>> {
+    let (tell, told) = watch::channel(None);
+    UNDER_WAY.lock().unwrap().insert(name.to_owned(), told);
+
+    tell
 }
 
 #[cfg(test)]
@@ -328,29 +492,155 @@ mod tests {
 
     #[test]
     fn a_name_is_judged_by_every_address_it_stands_for() {
-        let at = |addresses: &[&str]| -> Vec<SocketAddr> {
-            addresses
-                .iter()
-                .map(|address| SocketAddr::new(address.parse().unwrap(), 587))
-                .collect()
-        };
+        let at =
+            |addresses: &[&str]| -> Vec<IpAddr> { addresses.iter().map(|address| address.parse().unwrap()).collect() };
+        let no_ours = |_| false;
 
-        assert!(judged(at(&["1.1.1.1", "2606:4700:4700::1111"]), false).is_ok());
+        assert!(judged(at(&["1.1.1.1", "2606:4700:4700::1111"]), false, no_ours).is_ok());
         for found in [
             at(&["127.0.0.1"]),
             at(&["1.1.1.1", "10.0.0.5"]),
             at(&["1.1.1.1", "::1"]),
         ] {
             assert!(
-                judged(found.clone(), false)
+                judged(found.clone(), false, no_ours)
                     .unwrap_err()
                     .contains("own machine or network"),
                 "{found:?}"
             );
-            assert_eq!(judged(found.clone(), true), Ok(found));
+            assert_eq!(judged(found.clone(), true, no_ours), Ok(found));
         }
-        assert!(judged(Vec::new(), true).is_err());
-        assert!(judged(at(&["1.1.1.1"; 33]), false).is_err());
+        assert!(judged(Vec::new(), true, no_ours).is_err());
+        assert!(judged(at(&["1.1.1.1"; 33]), false, no_ours).is_err());
+
+        let ours = |address: IpAddr| address == Ipv4Addr::new(1, 1, 1, 1);
+        assert!(judged(at(&["1.0.0.1"]), false, ours).is_ok());
+        assert!(judged(at(&["1.0.0.1", "1.1.1.1"]), false, ours).is_err());
+        assert!(judged(at(&["1.1.1.1"]), true, ours).is_ok());
+    }
+
+    #[test]
+    fn an_address_of_this_machine_is_known_as_one() {
+        assert!(is_this_machine("127.0.0.1".parse().unwrap()));
+        assert!(!is_this_machine("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_server_in_figures_is_asked_only_when_it_was_named_as_ones_own() {
+        let inside = Inside::read("files:8080,[::1]:443,10.0.0.7:443").unwrap();
+        for (host, port) in [
+            ("files.example.com", 443),
+            ("Files.Example.com", 8443),
+            ("files", 8080),
+            ("[::1]", 443),
+        ] {
+            assert!(may_be_asked(host, port, &inside), "{host}:{port}");
+        }
+        for (host, port) in [
+            ("127.0.0.1", 443),
+            ("169.254.169.254", 80),
+            ("[::1]", 80),
+            ("[::ffff:10.0.0.7]", 443),
+            ("2130706433", 443),
+            ("localhost", 443),
+            ("files", 443),
+            ("10.0.0.7", 80),
+        ] {
+            assert!(!may_be_asked(host, port, &inside), "{host}:{port}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_is_looked_up_once_at_a_time_and_everybody_is_told() {
+        let name = "slow.example.test";
+        let tell = never_found(name);
+        let asked: Vec<_> = (0..500).map(|_| tokio::spawn(found(name, None))).collect();
+        tokio::task::yield_now().await;
+        assert_eq!(UNDER_WAY.lock().unwrap().keys().filter(|one| *one == name).count(), 1);
+        let address: IpAddr = "1.1.1.1".parse().unwrap();
+        tell.send(Some(vec![address])).unwrap();
+        for one in asked {
+            assert_eq!(one.await.unwrap(), [address]);
+        }
+        drop(Ended(name.to_owned()));
+        assert!(!UNDER_WAY.lock().unwrap().contains_key(name));
+    }
+
+    /// For a test that takes all places for strange names, which are there once in a process.
+    static ALL_PLACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// An address in figures leads to itself, and nobody is asked for it.
+    #[tokio::test]
+    async fn names_that_come_with_mails_have_a_few_places_that_nobody_else_needs() {
+        let _mine = ALL_PLACES.lock().await;
+        let resolve = async |names: Names| names.resolve("1.1.1.1".parse().unwrap()).await.is_ok();
+        assert!(resolve(Names::Strange).await);
+        let places = u32::try_from(MOST_STRANGE).unwrap();
+        let taken = Arc::clone(&STRANGE).acquire_many_owned(places).await.unwrap();
+        assert!(!resolve(Names::Strange).await);
+        assert!(resolve(Names::Named(Inside::default())).await && resolve(Names::Known).await);
+        drop(taken);
+        assert!(resolve(Names::Strange).await);
+    }
+
+    #[tokio::test]
+    async fn the_http_client_is_told_only_addresses_that_may_be_asked() {
+        let (_tell, told) = watch::channel(Some(vec!["127.0.0.1".parse().unwrap()]));
+        let name = "leads-inside.example.test";
+        UNDER_WAY.lock().unwrap().insert(name.to_owned(), told);
+        let resolve = async |names: Names| names.resolve(name.parse().unwrap()).await.map(|found| found.count());
+
+        assert!(resolve(Names::Named(Inside::default())).await.is_err());
+        assert_eq!(
+            resolve(Names::Named(Inside::read(&format!("{name}:80")).unwrap()))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve(Names::Known).await.unwrap(),
+            1,
+            "this package's own code named it"
+        );
+        let inside = Inside::read(&format!("{name}:587,{name}:80,mail.corp:25")).unwrap();
+        assert!(resolve(Names::Named(inside.clone().at(name, 80))).await.is_ok());
+        assert!(
+            resolve(Names::Named(inside.at("Leads-Inside.example.test", 443)))
+                .await
+                .is_err(),
+            "it was named for other ports"
+        );
+        drop(Ended(name.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_a_person_names_is_looked_up_beside_any_number_of_strange_ones() {
+        let resolve = async |names: Names| {
+            // No other test looks this one up.
+            let found = names.resolve("127.0.0.8".parse().unwrap()).await;
+            found.err().map(|error| error.to_string())
+        };
+        let inside = Inside::read("127.0.0.8:80").unwrap();
+        let _mine = ALL_PLACES.lock().await;
+        let held = Arc::clone(&STRANGE)
+            .acquire_many_owned(u32::try_from(MOST_STRANGE).unwrap())
+            .await
+            .unwrap();
+        let why = resolve(Names::Strange).await.unwrap();
+        assert!(why.contains("could not be looked up"), "there is no place: {why}");
+        assert_eq!(resolve(Names::Named(inside)).await, None);
+        drop(held);
+        let why = resolve(Names::Strange).await.unwrap();
+        assert!(why.contains("own machine or network"), "whoever named it: {why}");
+    }
+
+    #[tokio::test]
+    async fn names_that_come_with_a_mail_take_no_more_than_their_places() {
+        let places = Arc::new(Semaphore::new(1));
+        let _held = Arc::clone(&places).acquire_owned().await.unwrap();
+        // No other test looks this one up: what one is told, all are.
+        assert!(found("127.0.0.9", Some(&places)).await.is_empty(), "there is no place");
+        assert!(!found("127.0.0.9", None).await.is_empty());
     }
 
     #[tokio::test]

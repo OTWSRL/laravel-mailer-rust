@@ -44,6 +44,15 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             // The newest entry of the log that somebody deleted with all the others. Nobody is
             // shown one up to it, also while they are still being deleted.
             table.big_integer("cleared_to").default(0);
+            // The newest entry when keeping what mails say was switched on: whatever was kept before belongs to nobody
+            // any more, also when a clean-up was stopped before it came to it.
+            table.big_integer("kept_after").default(0);
+            // Whether a connection was ever chosen. A site that never had one sends no mail, and some doors
+            // open for that; one that had one and has none now is no new site.
+            table.boolean("set_up").default(false);
+            // The newest change that somebody hasn't heard of yet: see `mailer_changes`. It stands here
+            // because this row is read with every mail, so each of them can see that a word is owed.
+            table.big_integer("owed").nullable();
             // Moves on with each change, so that a form that was opened before it is told.
             table.timestamp("changed_at").nullable();
         })
@@ -71,7 +80,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.string("content").length(10);
             // The id the service gave the mail.
             table.string("service_id").length(250).nullable();
-            table.string("problem").length(600).nullable();
+            // Why it didn't go, or whom it didn't go to: a mail has many recipients.
+            table.text("problem").nullable();
             // The entry of the mail this one repeats.
             table.big_integer("repeats").nullable();
             // When somebody last sent it again, so that two presses at once send it once.
@@ -92,10 +102,14 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .create("mailer_contents", |table| {
             table.charset("utf8mb4");
             table.big_integer("log_id").primary();
-            // Who it is from and to, its headers, as JSON.
-            table.long_text("envelope");
-            table.long_text("html").nullable();
-            table.long_text("text").nullable();
+            // What the log shows of it, as JSON.
+            table.long_text("shown");
+            // The mail itself, encrypted with the application's key, to be sent again.
+            table.long_text("letter").nullable();
+            // Its size in bytes. All of them together have a bound, and an index of these alone is
+            // read to know the sum.
+            table.big_integer("weight").default(0);
+            table.index(["weight"]);
         })
         .await?;
 
@@ -106,9 +120,49 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.id();
             table.big_integer("user_id");
             table.string("what").length(16);
+            // The address it went to, hashed: whoever can make accounts writes to one all the same.
+            table.string("about").length(64).nullable();
             table.timestamp("created_at");
             table.index(["user_id", "what", "created_at"]);
             table.index(["created_at"]);
+        })
+        .await?;
+
+    // The addresses of those who manage users, for a while also of those who did until lately: whoever
+    // changes where mail goes could take the others' rights away first.
+    tx.schema()
+        .create("mailer_managers", |table| {
+            table.charset("utf8mb4");
+            table.id();
+            // The address in small letters, hashed: databases don't agree on which letters are the same.
+            table.string("mark").length(64);
+            table.string("address").length(254);
+            // When it was last the address of somebody who manages users.
+            table.timestamp("seen_at");
+            // The last change they were told of by the way mail went before it, and by today's way.
+            table.big_integer("told").default(0);
+            table.big_integer("told_besides").default(0);
+            // How often the word they are owed was tried, and when it is their turn again.
+            table.integer("tries").default(0);
+            table.timestamp("next_at");
+            // The sender's address the last word to them went with, empty for the application's own.
+            table.string("sender").length(254).nullable();
+            table.unique(["mark"]);
+        })
+        .await?;
+
+    // Each change to where mail goes that somebody hasn't heard of yet, with the way it went before.
+    tx.schema()
+        .create("mailer_changes", |table| {
+            table.charset("utf8mb4");
+            table.id();
+            // Whoever made it, by their address, and what it was about.
+            table.string("by_address").length(254);
+            table.string("about").length(500);
+            // The settings and the connections they named, as JSON. The secrets are encrypted in it as they
+            // are in `mailer_connections`. Null where there were many already: then the last one counts.
+            table.medium_text("before").nullable();
+            table.timestamp("created_at");
         })
         .await?;
 
@@ -118,8 +172,15 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .create("mailer_forget", |table| {
             table.charset("utf8mb4");
             table.id();
-            table.string("address").length(254);
+            // Null once the log was looked through twice.
+            table.string("address").length(254).nullable();
+            // The address as a hash. A mail that waited in the queue since before the deletion is known by it.
+            table.string("mark").length(64);
+            // The whole log was looked through once. Only a mail that was on its way then can still
+            // write an entry.
+            table.boolean("is_through").default(false);
             table.timestamp("created_at");
+            table.index(["mark"]);
         })
         .await
 }

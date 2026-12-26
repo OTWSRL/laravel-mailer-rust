@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use common::*;
 use laravel::db::{self, values};
@@ -30,9 +31,28 @@ impl Queries {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Those since the last look that name a table of this package's.
-    fn own(&self) -> Vec<String> {
-        self.take().into_iter().filter(|sql| sql.contains("mailer_")).collect()
+    /// Waits until nothing is run any more: a mail that was sent earlier may have work of its own behind it.
+    async fn quiet(&self) {
+        loop {
+            self.take();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if self.take().is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// What `work` comes to, and the statements it runs. Behind one mail in a hundred the log is cleaned up, which is
+    /// none of the mail's own: then it is counted once more.
+    async fn of<T>(&self, mut work: impl AsyncFnMut() -> laravel::Result<T>) -> laravel::Result<(T, Vec<String>)> {
+        loop {
+            self.quiet().await;
+            let done = work().await?;
+            let ran = self.take();
+            if !ran.iter().any(|sql| sql.contains("mailer_forget")) {
+                return Ok((done, ran));
+            }
+        }
     }
 }
 
@@ -53,7 +73,7 @@ async fn cost(app: &laravel::Application) -> laravel::Result<(Vec<String>, Vec<(
     let queries = Queries::listen();
     let mut browser = Browser::new(app);
     browser.get("/admin/login").await;
-    queries.take();
+    queries.quiet().await;
     browser
         .post("/admin/login", &[("email", ada.email.as_str()), ("password", PASSWORD)])
         .await
@@ -115,16 +135,12 @@ async fn a_mail_runs_what_is_written_here() -> laravel::Result<()> {
     let app = with(&world).create();
     app.scope(async || {
         let queries = Queries::listen();
-        send("Before anybody chose").await?;
-        let own = queries.take();
+        let (_, own) = queries.of(async || send("Before anybody chose").await).await?;
         assert_eq!(own.len(), 1, "how mail goes is read, and nothing is written: {own:#?}");
 
         let (main, backup) = (loft("Coop").await?, loft("Barn").await?);
         choose(Some(main), Some(backup)).await?;
-        queries.take();
-        send("Through a connection").await?;
-        let own = queries.take();
-
+        let (_, own) = queries.of(async || send("Through a connection").await).await?;
         assert_eq!(
             own.len(),
             2,
@@ -132,25 +148,25 @@ async fn a_mail_runs_what_is_written_here() -> laravel::Result<()> {
         );
 
         world.loft("Coop", Mood::Later);
-        send("Through the backup").await?;
-        let own = queries.take();
+        let (_, own) = queries.of(async || send("Through the backup").await).await?;
         assert_eq!(own.len(), 2, "a second try costs no statement: {own:#?}");
         world.loft("Coop", Mood::Well);
 
         settings(values! { keeps_content: true }).await?;
-        queries.take();
-        send("Kept whole").await?;
-        assert_eq!(queries.own().len(), 3, "and what it says");
+        let (_, own) = queries.of(async || send("Kept whole").await).await?;
+        let own: Vec<_> = own.iter().filter(|sql| sql.contains("mailer_")).collect();
+        assert_eq!(
+            own.len(),
+            4,
+            "and what it says, with a look whether that is still to be kept: {own:#?}"
+        );
 
         settings(values! { keeps_log: false }).await?;
-        queries.take();
-        send("Without a log").await?;
-        assert_eq!(queries.take().len(), 1);
+        let (_, own) = queries.of(async || send("Without a log").await).await?;
+        assert_eq!(own.len(), 1, "{own:#?}");
 
         settings(values! { stopped: true, keeps_log: true, keeps_content: false }).await?;
-        queries.take();
-        send("Not sent").await?;
-        let own = queries.take();
+        let (_, own) = queries.of(async || send("Not sent").await).await?;
         assert_eq!(own.len(), 2, "{own:#?}");
 
         Ok(())
@@ -182,9 +198,8 @@ async fn the_screens_run_what_is_written_here() -> laravel::Result<()> {
             ("/admin/email-log".to_owned(), 6),
             ("/admin/email-log/1/card".to_owned(), 4),
         ] {
-            queries.take();
-            let page = browser.page(&path).await;
-            let own = queries.own();
+            let (page, own) = queries.of(async || Ok(browser.page(&path).await)).await?;
+            let own: Vec<_> = own.iter().filter(|sql| sql.contains("mailer_")).collect();
             println!("{path}: {} statements, {} bytes", own.len(), page.to_string().len());
             assert!(own.len() <= most, "{path}: {own:#?}");
         }

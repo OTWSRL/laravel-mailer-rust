@@ -6,7 +6,6 @@
 
 mod connections;
 mod log;
-mod notice;
 mod settings;
 
 use laravel::prelude::*;
@@ -15,6 +14,7 @@ use otwdesign_admin::{Access, Admin, AdminUser, Card, Notice, Person};
 
 use crate::config;
 use crate::names::{MAILER, MANAGE_MAIL};
+use crate::service::{Mailer, cleaned};
 use crate::store::State;
 
 /// Where the menu's item leads, and what stands under it.
@@ -38,7 +38,10 @@ pub(crate) fn add_to<U: AdminUser>(admin: &mut Admin) {
         .order(ORDER)
         .managers_only(true);
     admin.resource(log::Log::<U>::new()).under(TOP).order(ORDER + 1);
-    let settings = admin.settings(settings::Settings).under(TOP).order(ORDER + 2);
+    let settings = admin
+        .settings(settings::Settings::<U>::new())
+        .under(TOP)
+        .order(ORDER + 2);
     "Settings".clone_into(&mut settings.label);
 }
 
@@ -60,6 +63,25 @@ async fn now<U: AdminUser>(request: &Request) -> laravel::Result<Access> {
     }
 
     Ok(now)
+}
+
+/// Who is asking, when it is somebody who manages users: they alone are shown where mail goes. The admin
+/// asks that of every way to a connection but its list, which it leaves to the package.
+async fn managing(request: &Request) -> laravel::Result<Access> {
+    let access = access(request)?;
+    if !access.manages().await? {
+        laravel::abort!(403);
+    }
+
+    Ok(access)
+}
+
+/// A setting as the application's log names it: in one line, and no longer than a person reads.
+fn quoted(value: &str) -> String {
+    match cleaned(value).as_str() {
+        "" => "nothing".to_owned(),
+        value => format!("\u{201c}{value}\u{201d}"),
+    }
 }
 
 async fn person<U: AdminUser>(request: &Request) -> laravel::Result<Person> {
@@ -88,6 +110,12 @@ async fn standing(state: &State) -> laravel::Result<Standing> {
              Whoever runs the site can change that."
         )));
     }
+    if state.is_lost {
+        return Ok(Standing::warning(
+            "The email settings are gone from the database, so no email leaves this site. Look through them under Email, \
+             Settings and save them: that writes them anew.",
+        ));
+    }
     let choices = &state.choices;
     if choices.stopped {
         return Ok(Standing::warning(
@@ -97,11 +125,11 @@ async fn standing(state: &State) -> laravel::Result<Standing> {
     let Some(main) = choices.main else {
         let own = config::own();
         let reaches = match &own {
-            Some(own) => mailer_reaches_people(own).await,
+            Some(own) => mailer_reaches_people(&own.name).await,
             None => Reach::Nobody,
         };
 
-        return Ok(match (own, reaches) {
+        return Ok(match (own.map(|own| own.called), reaches) {
             (Some(own), Reach::Nobody) => Standing::warning(format!(
                 "No connection is chosen yet, and this site's own mailer \u{201c}{own}\u{201d} reaches nobody. Add a connection, send a \
                  test email through it, then choose it under Email, Settings."
@@ -125,14 +153,18 @@ async fn standing(state: &State) -> laravel::Result<Standing> {
         words.push_str(&format!(" What that doesn't take goes through {}.", named(backup)));
     }
 
-    Ok(match mailer_reaches_people(MAILER).await {
-        Reach::People => Standing::fine(words),
-        Reach::Nobody => Standing::warning(format!(
+    let mailer = laravel::resolve::<Mailer>().await?;
+    let is_ready = [Some(main), choices.backup]
+        .into_iter()
+        .filter_map(|id| state.connection(id))
+        .any(|connection| connection.ready(&mailer).is_ok());
+
+    Ok(if is_ready {
+        Standing::fine(words)
+    } else {
+        Standing::warning(format!(
             "{words} That can't send anything as it is set up now, so no email leaves this site."
-        )),
-        Reach::CantTell => Standing::warning(format!(
-            "{words} Whether that works can't be told now. The application's log says why."
-        )),
+        ))
     })
 }
 

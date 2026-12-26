@@ -34,11 +34,13 @@ impl Service for Brevo {
     }
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+        letter.says_when();
         let request = http::client()
             .post("https://api.brevo.com/v3/smtp/email")
             .accept_json()
             .header("api-key", settings.get("key"))
             .json(body(letter).await?);
+        letter.handing_over();
         let answer = http::ask(LABEL, request)
             .await?
             .accepted(|said| text_of(said, "message"))?;

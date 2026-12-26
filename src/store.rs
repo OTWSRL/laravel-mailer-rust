@@ -4,10 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use laravel::db::{self, Builder, col, values};
+use laravel::db::{self, Builder, Driver, col, values};
 use laravel::time::Timestamp;
+use otwdesign_admin::Field;
+use serde::{Deserialize, Serialize};
 
-use crate::secret::{self, Values};
+use crate::secret::{self, Opened, Values};
 use crate::service::{Mailer, Offered, Settings};
 
 pub(crate) const CONNECTIONS: &str = "mailer_connections";
@@ -20,7 +22,7 @@ pub(crate) fn now() -> Timestamp {
 }
 
 /// What the settings' row says. By default: nothing is set up.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Choices {
     pub(crate) main: Option<i64>,
     pub(crate) backup: Option<i64>,
@@ -34,6 +36,8 @@ pub(crate) struct Choices {
     pub(crate) keeps_content: bool,
     pub(crate) days: i64,
     pub(crate) cleared_to: i64,
+    /// Nothing that the mails up to this entry said is kept any more.
+    pub(crate) kept_after: i64,
 }
 
 /// How long an entry of the log is kept unless the settings say otherwise, in days.
@@ -54,12 +58,13 @@ impl Default for Choices {
             keeps_content: false,
             days: DAYS,
             cleared_to: 0,
+            kept_after: 0,
         }
     }
 }
 
 /// A connection as its row holds it.
-#[derive(Clone, PartialEq, Eq, db::FromRow)]
+#[derive(Clone, PartialEq, Eq, db::FromRow, Serialize, Deserialize)]
 pub(crate) struct Connection {
     pub(crate) id: i64,
     pub(crate) name: String,
@@ -90,8 +95,12 @@ pub(crate) enum Unusable {
     NoService,
     /// Its settings can't be read.
     Settings,
-    /// Its passwords and keys can't be read, or were typed for other settings than these.
+    /// Its passwords and keys can't be read.
     Secrets,
+    /// They were typed for other settings than it has.
+    Elsewhere,
+    /// Its service asks for a password or a key that was never typed.
+    Missing,
 }
 
 impl Unusable {
@@ -104,6 +113,11 @@ impl Unusable {
                 "Its password or key can't be read any more, since the site's own key (APP_KEY) is another one. Open it \
                  and type them again."
             }
+            Self::Elsewhere => {
+                "Its password or key was typed for other settings than it has now, so it isn't used. Open it and type \
+                 them again."
+            }
+            Self::Missing => "Its service asks for a password or a key that it doesn't have. Open it and type it.",
         }
     }
 }
@@ -113,35 +127,27 @@ impl Connection {
     pub(crate) fn ready(&self, mailer: &Mailer) -> Result<(Arc<Offered>, Settings), Unusable> {
         let service = mailer.find(&self.service).ok_or(Unusable::NoService)?;
         let settings = self.settings().ok_or(Unusable::Settings)?;
-        let secrets = self.secrets_for(&bound(&service, &settings)).ok_or(Unusable::Secrets)?;
+        let opened = self.opened()?;
+        if !opened.is_for(&settings, service.telling()) {
+            return Err(Unusable::Elsewhere);
+        }
+        let is_there = |field: &Field| opened.secrets.get(&field.key).is_some_and(|value| !value.is_empty());
+        if service.secrets().any(|field| field.required && !is_there(field)) {
+            return Err(Unusable::Missing);
+        }
 
-        Ok((service, settings.into_iter().chain(secrets).collect()))
+        Ok((service, settings.into_iter().chain(opened.secrets).collect()))
     }
 
-    /// Its secrets, when they were typed for the settings `bound`.
-    pub(crate) fn secrets_for(&self, bound: &Values) -> Option<Values> {
-        secret::open(self.secrets.as_deref(), &self.service, bound)
-    }
-
-    /// Its secrets, for the settings it has.
-    pub(crate) fn secrets_as_kept(&self, service: &Offered) -> Option<Values> {
-        self.secrets_for(&bound(service, &self.settings()?))
+    /// Its secrets, whatever they were typed for.
+    pub(crate) fn opened(&self) -> Result<Opened, Unusable> {
+        secret::open(self.secrets.as_deref(), &self.service).ok_or(Unusable::Secrets)
     }
 
     /// What was typed for it that is no secret.
     pub(crate) fn settings(&self) -> Option<Values> {
         serde_json::from_str(&self.settings).ok()
     }
-}
-
-/// The settings a connection's secrets were typed for: all but those that say nothing of where
-/// the secrets go.
-pub(crate) fn bound(service: &Offered, settings: &Values) -> Values {
-    settings
-        .iter()
-        .filter(|(key, _)| !service.free.contains(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }
 
 /// What is written of a connection, beside its name and its service.
@@ -154,28 +160,61 @@ pub(crate) struct Stored {
 impl Stored {
     /// Whether it is what `connection` holds already. The same secret, encrypted twice, is not the
     /// same text, so what is compared is what was typed.
-    pub(crate) fn is_as_in(&self, connection: &Connection, service: &Offered) -> bool {
-        let new = secret::open(
-            self.secrets.as_deref(),
-            &connection.service,
-            &bound(service, &self.settings),
-        );
-        let held = connection.settings().zip(connection.secrets_as_kept(service));
+    pub(crate) fn is_as_in(&self, connection: &Connection) -> bool {
+        let new = secret::open(self.secrets.as_deref(), &connection.service);
+        let held = connection.settings().zip(connection.opened().ok());
 
-        held.zip(new).is_some_and(|((settings, secrets), new)| {
-            secret::same(&settings, &self.settings) && secret::same(&secrets, &new)
+        held.zip(new).is_some_and(|((settings, held), new)| {
+            secret::same(&settings, &self.settings) && secret::same(&held.secrets, &new.secrets)
         })
     }
 }
 
 /// The settings, and the connections they name.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct State {
     pub(crate) choices: Choices,
     connections: Vec<Connection>,
+    is_set_up: bool,
+    /// The newest change that somebody hasn't heard of yet: see [`notice`](crate::notice).
+    #[serde(skip)]
+    pub(crate) owed: Option<i64>,
+    /// Whether the settings had no row, so that nobody can say what they were.
+    #[serde(skip)]
+    pub(crate) is_lost: bool,
 }
 
+/// What is said while the settings have no row. The migration makes that row, so a table without it is no new
+/// site: part of a backup was put back, say, and "Do not send any email" may have been on.
+pub(crate) const LOST: &str = "the mail settings have no row in the database, so nobody can tell how this site's \
+                               email goes, and none does. Save Email, Settings in the admin, or run the command \
+                               mailer:own";
+
 impl State {
+    /// What a screen shows where the settings have no row: those of a new site. It counts as one that sent mail:
+    /// nobody comes in without a code because a row is gone.
+    fn lost() -> Self {
+        Self {
+            is_set_up: true,
+            is_lost: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether mail goes through the same connections as with `other`.
+    pub(crate) fn goes_like(&self, other: &Self) -> bool {
+        let chosen = |state: &Self| (state.choices.main, state.choices.backup);
+
+        chosen(self) == chosen(other)
+            && self.connection(self.choices.main) == other.connection(other.choices.main)
+            && self.connection(self.choices.backup) == other.connection(other.choices.backup)
+    }
+
+    /// Whether a connection was ever chosen, or is.
+    pub(crate) const fn was_set_up(&self) -> bool {
+        self.is_set_up || self.choices.main.is_some()
+    }
+
     /// The connection with the id `id`, when the settings name it and it is there.
     pub(crate) fn connection(&self, id: Option<i64>) -> Option<&Connection> {
         let id = id?;
@@ -196,6 +235,9 @@ struct Read {
     keeps_content: bool,
     days: i64,
     cleared_to: i64,
+    kept_after: i64,
+    set_up: bool,
+    owed: Option<i64>,
     id: Option<i64>,
     name: Option<String>,
     service: Option<String>,
@@ -203,7 +245,7 @@ struct Read {
     secrets: Option<String>,
 }
 
-const OURS: [&str; 10] = [
+const OURS: [&str; 13] = [
     "main_id",
     "backup_id",
     "from_address",
@@ -214,6 +256,9 @@ const OURS: [&str; 10] = [
     "keeps_content",
     "days",
     "cleared_to",
+    "kept_after",
+    "set_up",
+    "owed",
 ];
 const THEIRS: [&str; 5] = ["id", "name", "service", "settings", "secrets"];
 
@@ -223,15 +268,33 @@ const THEIRS: [&str; 5] = ["id", "name", "service", "settings", "secrets"];
 ///
 /// Inside a transaction of the caller's it stands in a savepoint, since on PostgreSQL a statement
 /// that fails would take the caller's transaction with it.
+///
+/// Settings without a row fail: see [`LOST`].
 pub(crate) async fn state(also: Option<i64>) -> laravel::Result<State> {
-    if db::in_transaction()? {
-        return db::transaction(async move |_| read(also).await).await;
-    }
+    let state = if db::in_transaction()? {
+        db::transaction(async move |_| read(also).await).await?
+    } else {
+        read(also).await?
+    };
 
-    read(also).await
+    state.ok_or_else(|| laravel::Error::msg(LOST))
 }
 
-async fn read(also: Option<i64>) -> laravel::Result<State> {
+/// The same for a screen where somebody can write the settings anew: it opens without the row too.
+pub(crate) async fn shown() -> laravel::Result<State> {
+    Ok(read(None).await?.unwrap_or_else(State::lost))
+}
+
+/// Puts the settings' row back where there is none.
+pub(crate) async fn put_back() -> laravel::Result<()> {
+    db::table(SETTINGS)
+        .insert_or_ignore(vec![values! { id: ROW, set_up: true }])
+        .await?;
+
+    Ok(())
+}
+
+async fn read(also: Option<i64>) -> laravel::Result<Option<State>> {
     let ours = |column: &str| col(format!("{SETTINGS}.{column}"));
     let theirs = |column: &str| col(format!("{CONNECTIONS}.{column}"));
     let named = db::any([
@@ -249,10 +312,10 @@ async fn read(also: Option<i64>) -> laravel::Result<State> {
         .get()
         .await?;
     let Some(first) = rows.first() else {
-        return Ok(State::default());
+        return Ok(None);
     };
 
-    Ok(State {
+    Ok(Some(State {
         choices: Choices {
             main: first.main_id,
             backup: first.backup_id,
@@ -264,7 +327,11 @@ async fn read(also: Option<i64>) -> laravel::Result<State> {
             keeps_content: first.keeps_content,
             days: first.days,
             cleared_to: first.cleared_to,
+            kept_after: first.kept_after,
         },
+        is_set_up: first.set_up,
+        owed: first.owed,
+        is_lost: false,
         connections: rows
             .into_iter()
             .filter_map(|row| {
@@ -277,7 +344,7 @@ async fn read(also: Option<i64>) -> laravel::Result<State> {
                 })
             })
             .collect(),
-    })
+    }))
 }
 
 fn rows() -> Builder {
@@ -382,13 +449,94 @@ pub(crate) async fn delete(ids: &[i64]) -> laravel::Result<u64> {
     rows().filter(col("id").is_in(ids.to_vec())).delete().await
 }
 
-/// Whether this package's tables are there at all. An application that was put online with the
-/// package and hasn't run its migrations yet has nothing set up, which is something else than a
-/// database that doesn't answer.
+/// Whether this package's tables were ever made. An application that was put online with the package
+/// and hasn't run its migrations yet has nothing set up, which is something else than a database that
+/// doesn't answer.
+///
+/// That the settings' table isn't seen doesn't tell: some databases show nobody a table they have no
+/// right to. So a table that isn't seen was never made only when the application's own list of the
+/// migrations that ran can be read, and this package's isn't in it.
 pub(crate) async fn is_installed() -> laravel::Result<bool> {
-    db::default_connection()?.schema().has_table(SETTINGS).await
+    if db::default_connection()?.schema().has_table(SETTINGS).await? {
+        return Ok(true);
+    }
+
+    db::table("migrations")
+        .filter(col("migration").eq(MIGRATION))
+        .use_write_connection()
+        .exists()
+        .await
+}
+
+/// The first of this package's migrations, by its name in the application's list.
+const MIGRATION: &str = "2026_12_25_000000_create_mailer_tables";
+
+/// The same as [`state`], or `None` when nothing can be set up yet, because the tables aren't there: the
+/// application's mail goes as it went before. Any other failure is one. To hand the mail to the
+/// application's own mailer then could write a sign-in code into the log.
+pub(crate) async fn settled(also: Option<i64>) -> laravel::Result<Option<State>> {
+    let failed = match state(also).await {
+        Ok(state) => return Ok(Some(state)),
+        Err(error) => error,
+    };
+    let looked = if db::in_transaction()? {
+        db::transaction(async |_| is_installed().await).await
+    } else {
+        is_installed().await
+    };
+
+    match looked {
+        Ok(false) => Ok(None),
+        Ok(true) | Err(_) => Err(failed),
+    }
+}
+
+/// The same inside the transaction of whoever sends, on their connection. Whoever holds one of the tables, a
+/// migration, say, would hold that transaction too, with all it holds itself. So the tables are asked for with a
+/// limit that the server keeps: a statement that is only waited for no longer goes on there.
+pub(crate) async fn settled_here(also: Option<i64>) -> laravel::Result<Option<State>> {
+    let failed = match db::transaction(async |tx| {
+        // Once they were read in this transaction, nobody can take them for themselves before it ends.
+        let asks: &[&'static str] = match tx.driver() {
+            Driver::Sqlite => &[],
+            Driver::Postgres => &["lock table mailer_settings, mailer_connections in access share mode nowait"],
+            Driver::MySql => &[
+                "select /*+ MAX_EXECUTION_TIME(1000) */ id from mailer_settings limit 1",
+                "select /*+ MAX_EXECUTION_TIME(1000) */ id from mailer_connections limit 1",
+            ],
+            Driver::MariaDb => &[
+                "set statement max_statement_time=1 for select id from mailer_settings limit 1",
+                "set statement max_statement_time=1 for select id from mailer_connections limit 1",
+            ],
+        };
+        for ask in asks {
+            tx.query(*ask).unprepared().await?;
+        }
+        state(also).await
+    })
+    .await
+    {
+        Ok(state) => return Ok(Some(state)),
+        Err(error) => error,
+    };
+
+    match db::transaction(async |_| is_installed().await).await {
+        Ok(false) => Ok(None),
+        Ok(true) | Err(_) => Err(failed),
+    }
 }
 
 pub(crate) fn settings_row() -> Builder {
     db::table(SETTINGS).filter(col("id").eq(ROW)).use_write_connection()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_migration_is_called_as_it_is_looked_for() {
+        let file = format!("{}/database/migrations/{MIGRATION}.rs", env!("CARGO_MANIFEST_DIR"));
+        assert!(std::path::Path::new(&file).exists(), "{file}");
+    }
 }

@@ -4,7 +4,6 @@ use std::fmt::Write as _;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use hmac::{Hmac, KeyInit, Mac};
 use laravel::mail::{Address, SentMessage};
 use otwdesign_admin::Field;
 use serde_json::{Value, json};
@@ -13,6 +12,7 @@ use sha2::{Digest, Sha256};
 use super::key_field;
 use crate::http::{self, text_of};
 use crate::letter::Letter;
+use crate::secret::{hex, keyed};
 use crate::service::{Failure, Problem, Service, Settings};
 
 const LABEL: &str = "Amazon SES";
@@ -21,13 +21,21 @@ const REGION: &str = "us-east-1";
 
 /// The kinds of a "no" that has nothing to do with the mail, which SES gives the same number as
 /// one that has: too many mails at once, or an account that may send none for now.
-const NOT_THIS_MAIL: [&str; 5] = [
+const NOT_THIS_MAIL: [&str; 7] = [
     "ThrottlingException",
     "TooManyRequestsException",
     "LimitExceededException",
     "SendingPausedException",
     "AccountSuspendedException",
+    "MailFromDomainNotVerifiedException",
+    // The configuration set isn't there, say.
+    "NotFoundException",
 ];
+
+/// The kind with which SES refuses a mail for what is in it, and one whose sender it doesn't know yet, or whose
+/// recipient while the account is on trial. Only its words tell which.
+const REJECTED: &str = "MessageRejected";
+const NOT_VERIFIED: &str = "not verified";
 
 pub(super) struct Ses;
 
@@ -80,6 +88,7 @@ impl Service for Ses {
     }
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+        letter.says_when();
         let region = settings.get("region");
         if !is_region(region) {
             return Err(Failure::not_now(
@@ -116,25 +125,28 @@ impl Service for Ses {
             .header("X-Amz-Content-Sha256", &hash)
             .header("Authorization", &authorization)
             .body(body, "application/json");
+        letter.handing_over();
         let answer = http::ask(LABEL, request).await?;
-        let not_this_mail = answer
-            .header("x-amzn-errortype")
-            .is_some_and(|kind| NOT_THIS_MAIL.iter().any(|known| kind.starts_with(known)));
+        let kind = answer.header("x-amzn-errortype").unwrap_or_default().to_owned();
         let status = answer.status();
         let said = answer.accepted(|said| text_of(said, "message").or_else(|| text_of(said, "Message")));
         let answer = match said {
-            Err(failure) if not_this_mail => {
+            Err(failure) if is_about_the_account(&kind, failure.words().unwrap_or_default()) => {
                 let words = failure.words().unwrap_or_default().to_owned();
-                return Err(Failure::not_now(format!(
-                    "{LABEL} takes no mail from this account right now (HTTP {status})."
-                ))
-                .said(words));
+                let failure = Failure::not_now("Amazon SES takes no mail from this account right now.");
+
+                return Err(failure.numbered("HTTP", status).said(words));
             }
             said => said?,
         };
 
         Ok(text_of(&answer, "MessageId").map_or_else(SentMessage::default, SentMessage::new))
     }
+}
+
+fn is_about_the_account(kind: &str, words: &str) -> bool {
+    NOT_THIS_MAIL.iter().any(|known| kind.starts_with(known))
+        || kind.starts_with(REJECTED) && words.to_lowercase().contains(NOT_VERIFIED)
 }
 
 /// `eu-west-1`, `us-gov-east-1`: letters, digits and hyphens, and so one part of a host's name.
@@ -154,7 +166,8 @@ async fn body(set: &str, letter: &Letter<'_>) -> Result<Value, Failure> {
     let bare =
         |addresses: &[Address]| -> Vec<String> { addresses.iter().map(|address| address.email().to_owned()).collect() };
     let mut body = json!({
-        "FromEmailAddress": letter.from().to_string(),
+        // Without the name: here it may hold no letters but ASCII's, and the mail itself says it.
+        "FromEmailAddress": letter.from().email(),
         "Destination": {
             "ToAddresses": bare(letter.to()),
             "CcAddresses": bare(letter.cc()),
@@ -242,22 +255,6 @@ fn signing_key(secret: &str, day: &str, region: &str, service: &str) -> Vec<u8> 
     }
 
     key
-}
-
-fn keyed(key: &[u8], text: &[u8]) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("a key of any length");
-    mac.update(text);
-
-    mac.finalize().into_bytes().to_vec()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
 }
 
 #[cfg(test)]

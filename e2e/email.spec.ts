@@ -35,6 +35,8 @@ test.afterEach(() => {
 /** What went wrong: a field's place for its problem is an alert too, and empty while there is none. */
 const alert = (page: Page) => page.getByRole('alert').filter({ hasText: /./ });
 const password = (page: Page) => page.getByLabel('Your password');
+/** Says yes to what a page asks by itself while it shows what emails were about. */
+const agree = (page: Page) => page.getByRole('dialog').getByRole('button', { name: 'OK' }).click();
 
 async function save(page: Page, button: string) {
     await password(page).fill(PASSWORD);
@@ -191,20 +193,16 @@ test('the log keeps who and whether, and what mails say once that is switched on
     );
     await page.goto('/admin/email-log');
     await page.getByRole('link', { name: subject }).click();
-    const frame = page.frameLocator('iframe');
-    await expect(frame.getByRole('heading', { name: 'Autumn' })).toBeVisible();
-    await expect(page).not.toHaveTitle(/taken/);
+    // Its words, and nothing else of a stranger's page.
+    await expect(page.getByRole('group', { name: 'The words of the email' })).toHaveText('Autumn Twelve new books. Look');
+    await expect(page.locator('iframe')).toHaveCount(0);
 
-    page.on('dialog', (dialog) => void dialog.accept());
     await page.getByRole('button', { name: 'Send again' }).click();
+    await agree(page);
     await expect(page.getByRole('status')).toContainText('again');
     const both = taken(subject);
     expect(both).toHaveLength(2);
     expect(both[1]!.to).toEqual(['office@example.test', 'copy@example.test']);
-    // The mail's picture wasn't fetched: whoever sent it isn't told that it was read. What the browser says is that it
-    // held the frame to that, and to running nothing.
-    const said = heard.splice(0);
-    expect(said.filter((one) => !/Content.Security.Policy|Refused to|sandboxed/i.test(one))).toEqual([]);
 });
 
 test('a private mail keeps neither its subject nor its text', async ({ page }) => {
@@ -226,13 +224,14 @@ test('the log is searched, and its entries deleted', async ({ page }) => {
     await page.getByRole('searchbox').fill(named('Autumn list'));
     await page.getByRole('button', { name: 'Search Email Log' }).click();
     await expect(rows).toHaveCount(2);
-    page.on('dialog', (dialog) => void dialog.accept());
     await rows.first().getByRole('checkbox').check();
     await page.getByLabel('Select bulk action').first().selectOption({ label: 'Delete' });
     await page.getByRole('button', { name: 'Apply' }).first().click();
+    await agree(page);
     await expect(rows).toHaveCount(1);
     await page.goto('/admin/email-log');
     await page.getByRole('button', { name: 'Delete all' }).click();
+    await agree(page);
     await expect(password(page)).toBeFocused();
     await password(page).fill('not it');
     await page.getByRole('button', { name: 'Confirm' }).click();
@@ -262,9 +261,13 @@ test('whoever reads the log changes nothing in it, and an editor has no part in 
     await page.goto('/admin/email-log');
     await expect(page.getByRole('link', { name: 'Connections' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Delete all' })).toHaveCount(0);
-    await page.getByRole('link', { name: named('For the clerk') }).click();
+    // Who and whether, and not what: subjects are for people who manage users.
+    const entry = page.locator('tbody tr', { hasText: 'office@example.test' }).first();
+    expect(await page.content()).not.toContain('For the clerk');
+    await entry.getByRole('link', { name: /Email \d+/ }).click();
     await expect(page.getByText('copy@example.test')).toBeVisible();
-    await expect(page.getByRole('button', { name: /Send again|Delete/ })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Send again|Delete|Show/ })).toHaveCount(0);
+    expect(await page.content()).not.toContain('For the clerk');
     expect((await page.goto('/admin/email-connections'))!.status()).toBe(403);
 
     await signIn(page, `eve-${browserName}@example.test`);

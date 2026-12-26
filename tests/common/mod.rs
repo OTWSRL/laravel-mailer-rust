@@ -6,6 +6,7 @@ pub mod post_office;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use laravel::auth::{Authenticatable, RememberToken};
 use laravel::config::mail::MailerConfig;
@@ -17,6 +18,7 @@ use laravel::model::{self, create, model};
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
 use otwdesign_admin::Field;
+use otwdesign_admin::mail::{Awaited, Private};
 use otwdesign_mailer::{Failure, Letter, Problem, RegistersMailer, Service, Settings};
 use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionRegistrar};
@@ -51,10 +53,15 @@ otwdesign_admin::admin_user!(Account, new { staff: false });
 
 /// An account with the role `role`, or with none when `role` is empty.
 pub async fn account(name: &str, role: &str) -> laravel::Result<Account> {
+    account_at(&format!("{}@example.test", name.to_lowercase()), name, role).await
+}
+
+/// Somebody whose address is `email`, as an application's own form took it.
+pub async fn account_at(email: &str, name: &str, role: &str) -> laravel::Result<Account> {
     otwdesign_admin::install().await?;
     let account = create!(Account {
         name: name,
-        email: format!("{}@example.test", name.to_lowercase()),
+        email: email,
         password: PASSWORD,
         staff: false,
     })
@@ -87,6 +94,24 @@ pub enum Mood {
     Later,
     /// It took it, and nobody knows whether it went.
     Unsure,
+    /// It sends it on with the application's own mail.
+    GoesRound,
+    /// It took it for the others and not for the first, and says why with the mail's own words and its key.
+    LeavesOut,
+    /// It took it for the first two, or for as many as there is room for, and has too many then.
+    Tires,
+    /// It will never take this mail, and says so with the mail's own words.
+    Quotes,
+    /// It can't take it now, and says why in a few sentences.
+    Explains,
+    /// It takes a mail in a second, and turns away whoever comes when it has as many as it takes at once.
+    Crowded,
+    /// It has the mail at once and says so after thirteen seconds.
+    Dawdles,
+    /// It keeps its thread to itself for eight seconds.
+    Blocks,
+    /// It says no, with twenty million letters.
+    Rambles,
     Hangs,
     Panics,
 }
@@ -108,6 +133,14 @@ pub struct Arrived {
     pub private: bool,
 }
 
+/// A mail with a code in it, as it goes out after the right password.
+pub fn a_code() -> Message {
+    note("Your code").with(Private).with(Awaited)
+}
+
+/// What a service says to a mail.
+pub type Answer = fn(&Settings, &Letter<'_>) -> Result<SentMessage, Failure>;
+
 #[derive(Default)]
 pub struct Outside {
     pub arrived: Vec<Arrived>,
@@ -122,6 +155,36 @@ pub struct Outside {
     pub meanwhile: Option<Meanwhile>,
     /// How many times something was asked to send.
     pub asked: usize,
+    /// How many mails a loft takes at once.
+    pub room: Option<usize>,
+    /// How many are out from a loft that is crowded, and the most there were.
+    pub out: (usize, usize),
+    /// What the pigeons say to a mail, instead of what they do otherwise.
+    pub answer: Option<Answer>,
+    /// A sender the pigeons carry nothing for.
+    pub unwanted: Option<String>,
+    /// How many they carry in a second, and how many they were given since when.
+    pub in_a_second: Option<usize>,
+    pub given: Option<(std::time::Instant, usize)>,
+    /// Whether they break down when they are asked how many they carry at once.
+    pub cant_count: bool,
+    /// How many judge what was typed at the moment, and the most there were.
+    pub judges: (usize, usize),
+    /// Which version of the pigeons an application is made with.
+    pub version: Version,
+}
+
+/// The versions of the pigeons.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Version {
+    #[default]
+    First,
+    /// The note says where the whistle goes.
+    TellingNote,
+    /// The loft doesn't say so any more.
+    FreeLoft,
+    /// They hear a bell.
+    WithABell,
 }
 
 pub type Meanwhile = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, laravel::Result<()>> + Send>;
@@ -155,7 +218,7 @@ impl World {
 }
 
 /// The application's own mailer.
-struct Own(World);
+pub struct Own(pub World);
 
 impl Transport for Own {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
@@ -183,7 +246,7 @@ impl Transport for Own {
             text: email.text().unwrap_or_default().to_owned(),
             html: email.html().unwrap_or_default().to_owned(),
             files,
-            private: otwdesign_admin::mail::Private::marks(email),
+            private: Private::marks(email),
         });
 
         Ok(SentMessage::new("own-1"))
@@ -191,7 +254,24 @@ impl Transport for Own {
 }
 
 /// An email service that another package adds.
-pub struct Pigeons(pub World);
+pub struct Pigeons {
+    world: World,
+    version: Version,
+}
+
+impl Pigeons {
+    fn of(world: &World) -> Self {
+        Self {
+            world: world.clone(),
+            version: world.state().version,
+        }
+    }
+}
+
+/// More than a person reads.
+const LONG_REASON: &str = "The pigeons are out. The pigeons are out. The pigeons are out. The pigeons are out. The pigeons \
+                           are out. The pigeons are out. The pigeons are out. The pigeons are out. The pigeons are \
+                           out. The pigeons are out. The pigeons are out. The pigeons are out. The pigeons are out. ";
 
 impl Service for Pigeons {
     fn id(&self) -> &str {
@@ -206,18 +286,31 @@ impl Service for Pigeons {
         vec![
             Field::text("loft", "Loft").required(),
             Field::text("note", "Note"),
-            Field::password("whistle", "Whistle"),
+            match self.version {
+                Version::WithABell => Field::password("bell", "Bell").required(),
+                _ => Field::password("whistle", "Whistle"),
+            },
         ]
     }
 
     fn free(&self) -> &[&str] {
-        &["note"]
+        match self.version {
+            Version::TellingNote => &[],
+            Version::FreeLoft => &["note", "loft"],
+            Version::First | Version::WithABell => &["note"],
+        }
+    }
+
+    fn at_once(&self, _: &Settings) -> usize {
+        let state = self.world.state();
+        assert!(!state.cant_count, "a pigeon that can't count");
+        state.room.unwrap_or(10)
     }
 
     async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Problem>> {
         let whistle = settings.get("whistle").to_owned();
         let (mood, meanwhile) = {
-            let mut state = self.0.state();
+            let mut state = self.world.state();
             state.judged = (settings.get("note").to_owned(), whistle.clone());
             (state.judging, state.meanwhile.take())
         };
@@ -229,25 +322,42 @@ impl Service for Pigeons {
                 Ok(Err(Problem::field("loft", "No pigeon knows that loft.")))
             }
             Mood::Well => Ok(Ok(())),
-            Mood::Refuses => Ok(Err(Problem::form("The pigeons are on strike."))),
+            Mood::Refuses | Mood::LeavesOut | Mood::GoesRound | Mood::Tires => {
+                Ok(Err(Problem::form("The pigeons are on strike.")))
+            }
+            Mood::Quotes => Ok(Err(Problem::field(
+                "whistle",
+                format!("Nobody hears {whistle} up here."),
+            ))),
             // A field nobody has.
             Mood::Unsure => Ok(Err(Problem::field("_form\"><script>", "What is this?"))),
-            Mood::Later => Err(laravel::Error::msg(format!("no judge for {whistle}"))),
-            Mood::Hangs => std::future::pending().await,
+            Mood::Rambles => Ok(Err(Problem::form("Coo ".repeat(5_000_000)))),
+            Mood::Later | Mood::Explains => Err(laravel::Error::msg(format!("no judge for {whistle}"))),
+            Mood::Hangs | Mood::Crowded | Mood::Dawdles => std::future::pending().await,
+            Mood::Blocks => {
+                {
+                    let mut state = self.world.state();
+                    state.judges.0 += 1;
+                    state.judges.1 = state.judges.1.max(state.judges.0);
+                }
+                std::thread::sleep(Duration::from_secs(8));
+                self.world.state().judges.0 -= 1;
+                Ok(Ok(()))
+            }
             Mood::Panics => panic!("a cat with {whistle}"),
         }
     }
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
         let loft = settings.get("loft").to_owned();
-        self.0.state().asked += 1;
+        self.world.state().asked += 1;
         assert_eq!(
             settings.get("whistle"),
             format!("whistle of {loft}"),
             "the secret is this loft's"
         );
         let (mood, meanwhile) = {
-            let mut state = self.0.state();
+            let mut state = self.world.state();
             (
                 state.lofts.get(&loft).copied().unwrap_or_default(),
                 state.meanwhile.take(),
@@ -256,25 +366,95 @@ impl Service for Pigeons {
         if let Some(meanwhile) = meanwhile {
             meanwhile().await.expect("what happens meanwhile works");
         }
+        if self.world.state().unwanted.as_deref() == Some(letter.from().email()) {
+            return Err(Failure::not_now("The pigeons don't know this sender."));
+        }
+        {
+            let mut state = self.world.state();
+            if let Some(most) = state.in_a_second {
+                let (since, given) = match state.given {
+                    Some((since, given)) if since.elapsed() < Duration::from_secs(1) => (since, given + 1),
+                    _ => (std::time::Instant::now(), 1),
+                };
+                state.given = Some((since, given));
+                if given > most {
+                    return Err(Failure::busy("The pigeons carried enough for this second."));
+                }
+            }
+        }
+        let answer = self.world.state().answer;
+        if let Some(answer) = answer {
+            return answer(settings, letter);
+        }
         match mood {
             Mood::Well => {}
-            Mood::Refuses => {
-                return Err(
-                    Failure::refused("The pigeons refused the mail (feather 5).").said(format!(
-                        "not {}, says {}",
-                        letter.subject(),
-                        settings.get("whistle")
-                    )),
-                );
+            Mood::GoesRound => {
+                let sent = laravel::mail::to("ada@example.test").send(note("Round")).await;
+                return sent.map_err(|_| Failure::not_now("The pigeons flew in a circle."));
             }
+            Mood::LeavesOut => {
+                let first = letter.to().first().expect("somebody to leave out");
+                let said = format!("no loft for {}, says {}", letter.subject(), settings.get("whistle"));
+                letter.left_out(first, &Failure::refused("no such loft").said(said));
+                return Ok(SentMessage::new(format!(
+                    "id-{}",
+                    settings.get("whistle").to_uppercase()
+                )));
+            }
+            Mood::Refuses => {
+                return Err(Failure::refused("The pigeons refused the mail.")
+                    .numbered("feather", 5)
+                    .said(format!("not {}, says {}", letter.subject(), settings.get("whistle"))));
+            }
+            Mood::Tires => {
+                letter.handing_over();
+                let all: Vec<_> = letter.recipients().cloned().collect();
+                let mut state = self.world.state();
+                let (all, others) = all.split_at(state.room.unwrap_or(2).min(all.len()));
+                let all: Vec<String> = all.iter().map(|one| one.email().to_owned()).collect();
+                if !all.is_empty() {
+                    state.arrived.push(Arrived {
+                        by: loft,
+                        to: all,
+                        ..Arrived::default()
+                    });
+                }
+                drop(state);
+                letter.went_to_all_but(others);
+                return Err(Failure::busy("The pigeons have too many letters."));
+            }
+            Mood::Quotes => {
+                let said = format!("Pigeons that quote: “{}”.", letter.subject());
+
+                return Err(Failure::refused("The pigeons quote.").said(said));
+            }
+            Mood::Explains => return Err(Failure::not_now(LONG_REASON)),
             Mood::Later => return Err(Failure::not_now("The pigeons are asleep.")),
+            Mood::Rambles => return Err(Failure::refused("They coo.").said("Coo ".repeat(5_000_000))),
             Mood::Unsure => return Err(Failure::not_known("The pigeon didn't come back.")),
             Mood::Hangs => std::future::pending().await,
             Mood::Panics => panic!("a cat with {}", settings.get("whistle")),
+            Mood::Crowded => {
+                {
+                    let mut state = self.world.state();
+                    if state.out.0 >= state.room.unwrap_or(10) {
+                        return Err(Failure::not_now("There is no pigeon left."));
+                    }
+                    state.out.0 += 1;
+                    state.out.1 = state.out.1.max(state.out.0);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                self.world.state().out.0 -= 1;
+            }
+            Mood::Blocks => std::thread::sleep(Duration::from_secs(8)),
+            Mood::Dawdles => {
+                letter.handing_over();
+                tokio::time::sleep(Duration::from_secs(13)).await;
+            }
         }
         let bare = |addresses: &[laravel::mail::Address]| addresses.iter().map(|one| one.email().to_owned()).collect();
         let files = letter.files().await?;
-        self.0.state().arrived.push(Arrived {
+        self.world.state().arrived.push(Arrived {
             by: loft,
             id: letter.id().to_owned(),
             from: letter.from().to_string(),
@@ -314,14 +494,49 @@ pub fn database() -> (String, String) {
 }
 
 /// A host whose own mailer gives its mails to `world`, with the admin and nothing of this package.
+///
+/// The framework runs all of it in one transaction that is undone in the end, so there is one
+/// connection to the database and nothing happens at the same time. For that see [`apart`].
 pub fn without(world: &World) -> ApplicationBuilder {
-    let (connection, url) = database();
+    let (_, url) = database();
+
+    host(world, &url).refresh_database()
+}
+
+/// The same with this package, in a database called `name` that is this test's alone and that many
+/// connections can use at once. It stays there afterwards, and is emptied when the test runs again.
+pub async fn apart(world: &World, name: &str, build: impl Fn(ApplicationBuilder) -> ApplicationBuilder) -> Application {
+    let app = another(world, name, build);
+    app.command("migrate:fresh --force").await.assert_successful();
+
+    app
+}
+
+/// Another copy of the application of [`apart`], beside it or after it.
+pub fn another(world: &World, name: &str, build: impl Fn(ApplicationBuilder) -> ApplicationBuilder) -> Application {
+    build(installed(host(world, &database_called(name)), world)).create()
+}
+
+/// The address of another database on the server the tests run on, or of another file.
+pub fn database_called(name: &str) -> String {
+    match database().1.rsplit_once('/') {
+        Some((server, _)) => format!("{server}/mailer_{name}"),
+        None => {
+            let file = std::env::temp_dir().join(format!("mailer-{}-{name}.db", std::process::id()));
+
+            format!("sqlite://{}?mode=rwc", file.display())
+        }
+    }
+}
+
+fn host(world: &World, url: &str) -> ApplicationBuilder {
+    let (connection, _) = database();
     let world = world.clone();
 
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("DB_CONNECTION", &connection)
-        .with_env("DATABASE_URL", &url)
+        .with_env("DATABASE_URL", url)
         .with_env("ADMIN_NAME", "Acme")
         .with_env("APP_NAME", "Acme Site")
         .with_env("MAIL_MAILER", "own")
@@ -332,7 +547,6 @@ pub fn without(world: &World) -> ApplicationBuilder {
             config.mail.add_mailer("own", MailerConfig::custom("own"));
         })
         .with_migrations(migrations())
-        .refresh_database()
         .with_auth(|auth, _| {
             auth.session::<model::Users<Account>>();
         })
@@ -347,16 +561,32 @@ pub fn without(world: &World) -> ApplicationBuilder {
         })
 }
 
+/// The same, with that mailer of its own in the place of the framework's driver `driver`.
+pub fn in_the_place_of(driver: &'static str, builder: ApplicationBuilder, world: &World) -> ApplicationBuilder {
+    let world = world.clone();
+
+    builder.with_services(move |app| {
+        app.mail().extend(driver, move |_, _| {
+            let world = world.clone();
+            async move { Ok(Own(world)) }
+        });
+    })
+}
+
 /// The same with this package, and pigeons beside its own services.
 pub fn with(world: &World) -> ApplicationBuilder {
+    installed(without(world), world)
+}
+
+fn installed(builder: ApplicationBuilder, world: &World) -> ApplicationBuilder {
     let pigeons = world.clone();
 
-    without(world)
+    builder
         .with_providers(|providers| {
             providers.add(otwdesign_mailer::service_provider::<Account>());
         })
         .with_services(move |app| {
-            app.mailer().service(Pigeons(pigeons.clone()));
+            app.mailer().service(Pigeons::of(&pigeons));
         })
 }
 
@@ -365,6 +595,13 @@ pub fn with_office(world: &World, office: &PostOffice) -> ApplicationBuilder {
     with(world)
         .with_env("MAILER_HOSTS_INSIDE", format!("localhost:{}", office.port))
         .with_env("MAILER_CA_FILE", office.authority.display().to_string())
+}
+
+/// The same with two, who speak without encryption.
+pub fn with_offices(world: &World, [one, other]: [&PostOffice; 2]) -> ApplicationBuilder {
+    let inside = format!("localhost:{},localhost:{}", one.port, other.port);
+
+    with(world).with_env("MAILER_HOSTS_INSIDE", inside)
 }
 
 // ── What is set up ──────────────────────────────────────────────────────────────────────────
@@ -406,13 +643,17 @@ pub async fn loft(loft: &str) -> laravel::Result<i64> {
 
 /// A connection to the mail server `office` with `more` settings.
 pub async fn smtp(office: &PostOffice, more: Value, password: &str) -> laravel::Result<i64> {
+    smtp_called("Office", office, more, password).await
+}
+
+pub async fn smtp_called(name: &str, office: &PostOffice, more: Value, password: &str) -> laravel::Result<i64> {
     let mut settings =
         json!({ "host": "localhost", "port": office.port.to_string(), "encryption": "none", "user": "" });
     for (key, value) in more.as_object().unwrap() {
         settings[key] = value.clone();
     }
 
-    connection("Office", "smtp", settings, json!({ "password": password })).await
+    connection(name, "smtp", settings, json!({ "password": password })).await
 }
 
 /// Stores the settings as the screen would, without its rules.
@@ -502,6 +743,16 @@ pub async fn role_with(name: &str, capabilities: &[&'static str]) -> laravel::Re
         .await?
         .give_permissions_to(capabilities.iter().copied().chain(["access_admin"]))
         .await
+}
+
+/// Takes this package's migration out of the list of those that ran, as if it never had.
+pub async fn forget_the_migration() -> laravel::Result<()> {
+    db::table("migrations")
+        .filter(col("migration").like("%create_mailer_tables"))
+        .delete()
+        .await?;
+
+    Ok(())
 }
 
 /// Waits until the application's background work ended with what `done` waits for.

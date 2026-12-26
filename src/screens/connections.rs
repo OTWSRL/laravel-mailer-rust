@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use laravel::mail::{self, Message};
 use laravel::prelude::*;
@@ -10,13 +11,16 @@ use otwdesign_admin::{
     Press, Resource, Row, Values, When, fingerprint, seen, shown,
 };
 
-use super::{TOP, access, notice, now, number, person, standing};
+use super::{TOP, access, managing, now, number, person, quoted, standing};
 use crate::engine::{Test, Unsent};
 use crate::names::{MAILER, MANAGE_MAIL};
+use crate::notice;
 use crate::presses::{self, What};
 use crate::secret;
 use crate::service::{Mailer, Offered, Problem, Settings, in_a_line, is_secret};
 use crate::store::{self, Choices, Connection, MOST_CONNECTIONS, Stored};
+
+const NEEDED: &str = "This is needed.";
 
 const NAME: &str = "name";
 const SERVICE: &str = "service";
@@ -24,9 +28,9 @@ const TO: &str = "to";
 const TEST: &str = "test";
 const DELETE: &str = "delete";
 
-/// The most a connection's settings weigh, and its secrets: what MySQL's `TEXT` holds, with room
-/// for what encrypting adds.
-const LARGEST: usize = 40_000;
+/// The most a connection's settings weigh as they are written, and its secrets once they are encrypted,
+/// in bytes: a little less than MySQL's `TEXT` holds.
+const LARGEST: usize = 60_000;
 
 pub(super) struct Connections<U> {
     user: PhantomData<fn() -> U>,
@@ -89,9 +93,10 @@ impl<U: AdminUser> Resource for Connections<U> {
         true
     }
 
-    async fn list(&self, _: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+    async fn list(&self, request: &Request, query: &ListQuery) -> laravel::Result<Listing> {
+        managing(request).await?;
         let mailer = laravel::resolve::<Mailer>().await?;
-        let choices = store::state(None).await?.choices;
+        let choices = store::shown().await?.choices;
         let connections = store::connections(Some((query.offset(), query.per_page))).await?;
 
         Ok(Listing {
@@ -112,7 +117,7 @@ impl<U: AdminUser> Resource for Connections<U> {
         let Some(connection) = find(id).await? else {
             return Ok(vec![name]);
         };
-        let state = store::state(None).await?;
+        let state = store::shown().await?;
 
         Ok(fields_of(name, &connection, &state.choices, &mailer))
     }
@@ -124,7 +129,7 @@ impl<U: AdminUser> Resource for Connections<U> {
     }
 
     async fn withholds(&self, _: &Request, id: &str) -> laravel::Result<Vec<String>> {
-        let choices = store::state(None).await?.choices;
+        let choices = store::shown().await?.choices;
         let used = id.parse().is_ok_and(|id| role(id, &choices).is_some());
 
         Ok(if used { vec![DELETE.to_owned()] } else { Vec::new() })
@@ -135,12 +140,20 @@ impl<U: AdminUser> Resource for Connections<U> {
         let Some(service) = values.get(SERVICE).and_then(|id| mailer.find(id)) else {
             return Ok(Err(Invalid::field(SERVICE, "Choose one of the services.")));
         };
-        let name = name_in(values);
+        let name = match name_in(values) {
+            Ok(name) => name,
+            Err(invalid) => return Ok(Err(invalid)),
+        };
         let stored = match judged(&service, values, None).await? {
             Ok(stored) => stored,
             Err(invalid) => return Ok(Err(invalid)),
         };
-        let what = format!("email connection \u{201c}{name}\u{201d} ({}) added", service.id);
+        let what = format!(
+            "email connection {} ({}) added{}",
+            quoted(&name),
+            service.id,
+            recorded(&service, values, None, &stored)
+        );
         let add = async move {
             if store::is_named(&name, None).await? {
                 return Err(name_taken().into());
@@ -174,13 +187,23 @@ impl<U: AdminUser> Resource for Connections<U> {
         if seen(request).is_some_and(|seen| seen != fingerprint(&drawn)) {
             return Ok(Some(Err(Invalid::stale())));
         }
-        let name = name_in(values);
-        let mut goes_elsewhere = false;
+        let name = match name_in(values) {
+            Ok(name) => name,
+            Err(invalid) => return Ok(Some(Err(invalid))),
+        };
+        // What the managers are told of it, when mail goes elsewhere after it.
+        let mut about = None;
+        let mut what = format!("email connection {} {} changed", held.id, quoted(&held.name));
+        if name != held.name {
+            what.push_str(&format!(", its name to {}", quoted(&name)));
+        }
         let stored = match mailer.find(&held.service) {
             Some(service) => match judged(&service, values, Some(&held)).await? {
                 Ok(stored) => {
+                    what.push_str(&recorded(&service, values, Some(&held), &stored));
                     // A new name takes no mail anywhere else.
-                    goes_elsewhere = !stored.is_as_in(&held, &service);
+                    about = (!stored.is_as_in(&held))
+                        .then(|| format!("what was typed for it (connection {}, {})", held.id, service.label));
                     Some(stored)
                 }
                 Err(invalid) => return Ok(Some(Err(invalid))),
@@ -190,7 +213,6 @@ impl<U: AdminUser> Resource for Connections<U> {
         };
 
         let by = person::<U>(request).await?;
-        let what = format!("email connection {} \u{201c}{name}\u{201d} changed", held.id);
         let change = async move {
             if store::connection(held.id).await?.as_ref() != Some(&held) {
                 return Err(Invalid::stale().into());
@@ -198,11 +220,11 @@ impl<U: AdminUser> Resource for Connections<U> {
             if store::is_named(&name, Some(held.id)).await? {
                 return Err(name_taken().into());
             }
-            let before = store::state(None).await?;
+            let before = store::shown().await?;
             store::change(held.id, &name, stored.as_ref()).await?;
-            if let Some(role) = role(held.id, &before.choices).filter(|_| goes_elsewhere) {
-                let what = format!("the {role} connection \u{201c}{}\u{201d}", held.name);
-                notice::after(&by, before, what).await?;
+            if let Some((role, about)) = role(held.id, &before.choices).zip(about) {
+                let about = format!("the {role} connection: {about}");
+                notice::after::<U>(&by, before, vec![&about]).await?;
             }
 
             Ok(())
@@ -217,7 +239,12 @@ impl<U: AdminUser> Resource for Connections<U> {
             laravel::abort!(403);
         }
         let ids: Vec<i64> = ids.iter().filter_map(|id| id.parse().ok()).collect();
-        let what = format!("email connections deleted: {ids:?}");
+        let names = store::names(ids.iter().copied()).await?;
+        let named: Vec<String> = names
+            .iter()
+            .map(|(id, name)| format!("{id} {}", quoted(name)))
+            .collect();
+        let what = format!("email connections deleted: {}", named.join(", "));
         let delete = async move {
             if used(&ids).await? {
                 return Err(InUse.into());
@@ -238,8 +265,9 @@ impl<U: AdminUser> Resource for Connections<U> {
     }
 
     async fn card(&self, request: &Request, id: Option<&str>) -> laravel::Result<Option<Card>> {
+        managing(request).await?;
         let Some(id) = id else {
-            let state = store::state(None).await?;
+            let state = store::shown().await?;
 
             let stands = standing(&state).await?;
             // A warning says what to do itself.
@@ -295,9 +323,15 @@ impl<U: AdminUser> Resource for Connections<U> {
             laravel::abort!(403);
         }
         let who = number(&now)?;
-        if !presses::may(who, What::Test).await? {
+        if !presses::may(who, What::Test, Some(to)).await? {
             return Ok(Answer::refused(Invalid::form(What::Test.refused())));
         }
+        // Before it goes: whoever sends it may leave while it does.
+        tracing::info!(
+            actor = who,
+            connection = connection.id,
+            "Email: a test email is sent from the admin"
+        );
         let sent = mail::mailer(MAILER)
             .to(to)
             .send(test_message().with(Test {
@@ -308,7 +342,7 @@ impl<U: AdminUser> Resource for Connections<U> {
             actor = who,
             connection = connection.id,
             went = sent.is_ok(),
-            "Email: a test email was sent from the admin"
+            "Email: a test email from the admin has ended"
         );
 
         Ok(match sent {
@@ -369,7 +403,7 @@ impl std::error::Error for InUse {}
 
 /// Whether the settings name one of these connections.
 async fn used(ids: &[i64]) -> laravel::Result<bool> {
-    let choices = store::state(None).await?.choices;
+    let choices = store::shown().await?.choices;
 
     Ok(ids.iter().any(|id| role(*id, &choices).is_some()))
 }
@@ -414,8 +448,44 @@ fn label(connection: &Connection, mailer: &Mailer) -> String {
         .map_or_else(|| connection.service.clone(), |service| service.label.clone())
 }
 
-fn name_in(values: &Values) -> String {
-    in_a_line(values.get(NAME).map_or("", String::as_str))
+/// The name the form brought. One of letters that don't show is no name.
+fn name_in(values: &Values) -> Result<String, Invalid> {
+    let name = in_a_line(values.get(NAME).map_or("", String::as_str));
+    if name.is_empty() {
+        return Err(Invalid::field(NAME, NEEDED));
+    }
+
+    Ok(name)
+}
+
+/// What a save writes of a connection's settings, for the application's log: what differs from `held`, or
+/// all of them for a new one. Of a password or a key only that it was typed.
+fn recorded(service: &Offered, values: &Values, held: Option<&Connection>, stored: &Stored) -> String {
+    let before = held.and_then(Connection::settings).unwrap_or_default();
+    let mut words = String::new();
+    for field in &service.fields {
+        let label = in_a_line(&field.label);
+        if is_secret(field) {
+            if values
+                .get(&service.form_key(&field.key))
+                .is_some_and(|typed| !typed.is_empty())
+            {
+                words.push_str(&format!(", {label} typed anew"));
+            }
+            continue;
+        }
+        let of = |settings: &Values| settings.get(&field.key).cloned().unwrap_or_default();
+        let (before, after) = (of(&before), of(&stored.settings));
+        if before == after {
+            continue;
+        }
+        words.push_str(&match held {
+            Some(_) => format!(", {label} from {} to {}", quoted(&before), quoted(&after)),
+            None => format!(", {label} {}", quoted(&after)),
+        });
+    }
+
+    words
 }
 
 fn name_taken() -> Invalid {
@@ -509,11 +579,15 @@ fn values_of(connection: &Connection, mailer: &Mailer) -> Values {
 /// What the form brought for `service`, once the service itself finds nothing wrong with it. With
 /// nothing held: a service may take its time.
 async fn judged(
-    service: &Offered,
+    service: &Arc<Offered>,
     values: &Values,
     held: Option<&Connection>,
 ) -> laravel::Result<Result<Stored, Invalid>> {
-    let (settings, secrets) = match taken_apart(service, values, held) {
+    let Typed {
+        settings,
+        secrets,
+        typed_with,
+    } = match taken_apart(service, values, held) {
         Ok(typed) => typed,
         Err(invalid) => return Ok(Err(invalid)),
     };
@@ -521,15 +595,18 @@ async fn judged(
     if let Err(problem) = service.check(&whole).await {
         return Ok(Err(on_the_form(service, &problem)));
     }
-    let weight = |values: &Values| values.iter().map(|(key, value)| key.len() + value.len()).sum::<usize>();
-    if weight(&settings) > LARGEST || weight(&secrets) > LARGEST {
+    let stored = Stored {
+        secrets: secret::seal(&service.id, &typed_with, &secrets)?,
+        settings,
+    };
+    // Weighed as it is written: a quote takes two letters there, and what is encrypted a third more.
+    let settings = serde_json::to_string(&stored.settings)?.len();
+    let secrets = stored.secrets.as_ref().map_or(0, String::len);
+    if settings > LARGEST || secrets > LARGEST {
         return Ok(Err(Invalid::form("That is too much text for one connection.")));
     }
 
-    Ok(Ok(Stored {
-        secrets: secret::seal(&service.id, &store::bound(service, &settings), &secrets)?,
-        settings,
-    }))
+    Ok(Ok(stored))
 }
 
 fn on_the_form(service: &Offered, problem: &Problem) -> Invalid {
@@ -542,9 +619,18 @@ fn on_the_form(service: &Offered, problem: &Problem) -> Invalid {
     }
 }
 
+/// What the form brought.
+struct Typed {
+    settings: Values,
+    secrets: Values,
+    /// The settings the secrets were typed with. One that says nothing of where they go may have changed
+    /// since, and says it with the service's next version, perhaps.
+    typed_with: Values,
+}
+
 /// The settings and the secrets the form brought. A secret that was left empty is the one there is,
 /// as long as nothing changed that says where it goes.
-fn taken_apart(service: &Offered, values: &Values, held: Option<&Connection>) -> Result<(Values, Values), Invalid> {
+fn taken_apart(service: &Offered, values: &Values, held: Option<&Connection>) -> Result<Typed, Invalid> {
     let typed = |field: &Field| values.get(&service.form_key(&field.key)).cloned().unwrap_or_default();
     let settings: Values = service
         .fields
@@ -553,40 +639,64 @@ fn taken_apart(service: &Offered, values: &Values, held: Option<&Connection>) ->
         .map(|field| (field.key.clone(), typed(field)))
         .collect();
 
-    let bound = store::bound(service, &settings);
-    let there = held.and_then(|held| held.secrets_for(&bound));
-    let missing = match held {
-        Some(held) if held.secrets_as_kept(service).is_some() => {
-            "Type it again: you changed something that says where it goes, and it is sent only where it was typed for."
+    let there = held.and_then(|held| held.opened().ok());
+    let is_for = |settings: &Values| {
+        there
+            .as_ref()
+            .is_some_and(|there| there.is_for(settings, service.telling()))
+    };
+    let is_kept = is_for(&settings);
+    let kept = |field: &Field| {
+        let there = there.as_ref()?;
+
+        there.secrets.get(&field.key).filter(|value| !value.is_empty())
+    };
+    let missing = |field: &Field| match held {
+        Some(_) if there.is_none() => "Type it again: the one there was can't be read any more.",
+        Some(held) if kept(field).is_some() => {
+            if held.settings().is_some_and(|settings| is_for(&settings)) {
+                "Type it again: you changed something that says where it goes, and it is sent only where it was typed \
+                 for."
+            } else {
+                "Type it again: it was typed for other settings than these."
+            }
         }
-        Some(_) => "Type it again: the one there was can't be read any more.",
-        None => "This is needed.",
+        _ => NEEDED,
     };
     let mut secrets = Values::new();
+    let mut is_all_new = true;
     let mut problems: Option<Invalid> = None;
     for field in service.secrets() {
         let mut value = typed(field);
-        if value.is_empty() {
-            value = there
-                .as_ref()
-                .and_then(|there| there.get(&field.key))
-                .cloned()
-                .unwrap_or_default();
+        if value.is_empty()
+            && let Some(kept) = kept(field).filter(|_| is_kept)
+        {
+            is_all_new = false;
+            value.clone_from(kept);
         }
         if value.is_empty() && field.required {
             let key = service.form_key(&field.key);
             problems = Some(match problems {
-                Some(others) => others.and(key, missing),
-                None => Invalid::field(key, missing),
+                Some(others) => others.and(key, missing(field)),
+                None => Invalid::field(key, missing(field)),
             });
         }
         secrets.insert(field.key.clone(), value);
     }
-
-    match problems {
-        Some(invalid) => Err(invalid),
-        None => Ok((settings, secrets)),
+    if let Some(invalid) = problems {
+        return Err(invalid);
     }
+
+    let mut typed_with = settings.clone();
+    if let Some(there) = there.as_ref().filter(|_| !is_all_new) {
+        typed_with.extend(there.typed_with().clone());
+    }
+
+    Ok(Typed {
+        settings,
+        secrets,
+        typed_with,
+    })
 }
 
 /// Whether `text` is one address. The mail server says whether there is such a one.

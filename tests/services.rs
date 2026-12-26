@@ -9,6 +9,8 @@ use base64::engine::general_purpose::STANDARD;
 use common::*;
 use laravel::http::client::{self, response};
 use laravel::mail::{self, Attachment, Message, resend};
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use otwdesign_admin::mail::{Reach, reaches_people};
 use otwdesign_mailer::{End, Failure, http};
 use serde_json::{Value, json};
@@ -40,6 +42,7 @@ async fn send_whole() -> laravel::Result<laravel::mail::SentMessage> {
 }
 
 async fn chosen(service: &str, settings: Value, secret: &str) -> laravel::Result<()> {
+    laravel::db::table("mailer_connections").delete().await?;
     let id = connection("Service", service, settings, json!({ secret: KEY })).await?;
 
     choose(Some(id), None).await
@@ -329,7 +332,8 @@ async fn amazon_ses_is_asked_as_it_asks_to_be() -> laravel::Result<()> {
         assert!(!signed.contains(KEY));
         assert_eq!(asked.header("Content-Type"), Some("application/json"));
         let body: Value = asked.json()?;
-        assert_eq!(body["FromEmailAddress"], FROM);
+        // Amazon takes a name of other letters than ASCII's only in the mail itself.
+        assert_eq!(body["FromEmailAddress"], "shop@example.test");
         assert_eq!(
             body["Destination"],
             json!({
@@ -398,12 +402,335 @@ async fn a_services_no_is_told_by_its_number_and_its_words_stay_out() -> laravel
             assert!(said.contains(&format!("HTTP {status}")), "{said}");
             assert!(!said.contains(KEY) && !said.contains("The text of"), "{said}");
             assert_eq!(laravel_queue::queue::delivery::refused(&error), is_final, "{status}");
-            http.assert_sent_count(1);
+            // It was asked too often at that moment, and may take it in the next.
+            http.assert_sent_count(if status == 429 { 5 } else { 1 });
         }
         let _http = client::fake().with("*", client::failed_connection());
         let why = send("Hello").await.unwrap_err().to_string();
         assert!(why.contains("Resend"), "{why}");
         assert!(world.arrived().is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+/// Postmark says every no with one status. Which it is says whether the queue's next try can help.
+#[laravel::test]
+async fn a_no_that_is_about_the_account_is_not_the_mails_end() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        for (service, secret, url, settings) in [
+            (
+                "postmark",
+                "token",
+                "https://api.postmarkapp.com/email",
+                json!({ "stream": "" }),
+            ),
+            ("brevo", "key", "https://api.brevo.com/v3/smtp/email", json!({})),
+        ] {
+            chosen(service, settings, secret).await?;
+            for (status, code, is_final) in [(422, 300, true), (422, 406, true), (422, 405, false), (402, 0, false)] {
+                if service == "brevo" && status == 422 {
+                    continue;
+                }
+                let _http = client::fake().with(
+                    url,
+                    response()
+                        .status(status)
+                        .json(json!({ "ErrorCode": code, "Message": "no credit", "message": "no credit" })),
+                );
+                let error = send("Hello").await.unwrap_err();
+                assert_eq!(
+                    laravel_queue::queue::delivery::refused(&error),
+                    is_final,
+                    "{service} {status} {code}: {error}"
+                );
+            }
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The number says whether it is about this mail. An address that isn't there, or a way of asking that a service
+/// takes no more, is about the connection, and the mails that wait in the queue meanwhile aren't lost.
+#[laravel::test]
+async fn only_a_no_to_the_mail_itself_gives_the_mail_up() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        let services = [
+            ("resend", json!({}), "https://api.resend.com/emails"),
+            ("postmark", json!({ "stream": "" }), "https://api.postmarkapp.com/email"),
+            (
+                "sendgrid",
+                json!({ "region": "" }),
+                "https://api.sendgrid.com/v3/mail/send",
+            ),
+            ("brevo", json!({}), "https://api.brevo.com/v3/smtp/email"),
+            (
+                "mailgun",
+                json!({ "domain": "mg.example.com", "region": "us" }),
+                "https://api.mailgun.net/v3/mg.example.com/messages",
+            ),
+            (
+                "ses",
+                json!({ "key": "AK", "region": "eu-west-1", "set": "" }),
+                "https://email.eu-west-1.amazonaws.com/v2/email/outbound-emails",
+            ),
+        ];
+        for (service, settings, url) in services {
+            chosen(service, settings, secret_of(service)).await?;
+            for status in [
+                400, 401, 402, 403, 404, 405, 406, 409, 410, 413, 415, 422, 429, 451, 500, 503,
+            ] {
+                let _http = client::fake().with(url, response().status(status).json(json!({})));
+                let error = send("Hello").await.unwrap_err();
+                assert!(
+                    error.to_string().contains(&format!("HTTP {status}")),
+                    "{service}: {error}"
+                );
+                assert_eq!(
+                    laravel_queue::queue::delivery::refused(&error),
+                    [400, 413, 422].contains(&status),
+                    "{service} {status}: {error}"
+                );
+            }
+        }
+        for (status, kind, words, is_final) in [
+            (400, "MailFromDomainNotVerifiedException", "", false),
+            (404, "NotFoundException", "Configuration set <x> does not exist.", false),
+            (
+                400,
+                "MessageRejected",
+                "Email address is not verified. The following identities failed the check",
+                false,
+            ),
+            (
+                400,
+                "MessageRejected:http://internal.amazon.com/",
+                "The body holds what it must not.",
+                true,
+            ),
+        ] {
+            let _http = client::fake().with(
+                "https://email.eu-west-1.amazonaws.com/v2/email/outbound-emails",
+                response()
+                    .status(status)
+                    .header("x-amzn-ErrorType", kind)
+                    .json(json!({ "message": words })),
+            );
+            let error = send("Hello").await.unwrap_err();
+            assert_eq!(
+                laravel_queue::queue::delivery::refused(&error),
+                is_final,
+                "{kind} {words}: {error}"
+            );
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The key a service's connection has as its secret.
+fn secret_of(service: &str) -> &'static str {
+    match service {
+        "postmark" => "token",
+        "ses" => "secret",
+        _ => "key",
+    }
+}
+
+/// Resend is told the mail's id with each try, and brings a mail it knows no second time. So a mail that may have
+/// gone is tried as often as any other.
+#[laravel::test]
+async fn resend_is_asked_again_when_nobody_knows_whether_it_took_a_mail() -> laravel::Result<()> {
+    let app = with(&World::default())
+        .with_env("QUEUE_CONNECTION", "database")
+        .create();
+    app.scope(async || {
+        chosen("resend", json!({}), "key").await?;
+        laravel::mail::to("ada@example.test").queue(note("Invoice")).await
+    })
+    .await?;
+    let mut keys = Vec::new();
+    for status in [502, 502, 200] {
+        app.scope(async || {
+            let http = client::fake().with("*", response().status(status).json(json!({ "id": "r-1" })));
+            app.command("queue:work --stop-when-empty").await;
+            let asked = http.sent();
+            keys.extend(
+                asked
+                    .iter()
+                    .map(|one| one.header("Idempotency-Key").unwrap_or_default().to_owned()),
+            );
+        })
+        .await;
+        app.travel(120.seconds());
+    }
+    assert_eq!(keys.len(), 3, "three tries");
+    assert!(keys.iter().all(|key| *key == keys[0] && !key.is_empty()), "{keys:?}");
+    let entry = app.scope(async || entries().await).await?.remove(0);
+    assert_eq!((entry.status.as_str(), entry.tries), ("sent", 3));
+
+    Ok(())
+}
+
+/// Postmark takes a mail for those it delivers to, and names the others beside its yes.
+#[laravel::test]
+async fn whom_postmark_leaves_out_is_in_the_log() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        chosen("postmark", json!({ "stream": "" }), "token").await?;
+        let _http = client::fake().with(
+            "https://api.postmarkapp.com/email",
+            response().json(json!({
+                "ErrorCode": 0,
+                "Message": "Message OK, but will not deliver to these inactive addresses: Bo@example.test, x@y.test.",
+                "MessageID": "p-1",
+            })),
+        );
+        laravel::mail::to(["ada@example.test", "bo@example.test", "o@example.test"])
+            .send(note("Hello"))
+            .await?;
+        let entry = entries().await?.remove(0);
+        assert_eq!(entry.status, "partly");
+        let problem = entry.problem.unwrap_or_default();
+        assert!(problem.contains("Not to bo@example.test: Postmark"), "{problem}");
+        assert!(!problem.contains("ada@") && !problem.contains(" o@"), "{problem}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Resend fetches it by itself, as it does for the framework's own mailer. For the others it is
+/// fetched here, where a stranger's address leads to nothing inside.
+#[laravel::test]
+async fn a_file_named_by_an_address_is_resends_to_fetch_and_not_this_servers() -> laravel::Result<()> {
+    const FILE: &str = "https://files.example.com/file.txt";
+
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        let export = |url: &str| {
+            mail::to("ada@example.test").send(
+                Message::new()
+                    .subject("Your export")
+                    .text("x")
+                    .attach(Attachment::from_url(url).content_type("text/plain")),
+            )
+        };
+        chosen("resend", json!({}), "key").await?;
+        let http = client::fake()
+            .with(
+                "https://api.resend.com/emails",
+                response().json(json!({ "id": "re-1" })),
+            )
+            .with(
+                "https://api.brevo.com/v3/smtp/email",
+                response().json(json!({ "messageId": "b-1" })),
+            )
+            .with(FILE, response().body("what it holds"))
+            .prevent_stray_requests();
+        for url in [FILE, "https://localhost/file.txt"] {
+            export(url).await?;
+        }
+        let asked: Vec<Value> = http.sent().iter().map(|one| one.json().unwrap()).collect();
+        assert_eq!(asked.len(), 2, "this server fetched nothing");
+        assert_eq!(
+            asked[1]["attachments"],
+            json!([{ "filename": "file.txt", "content_type": "text/plain", "path": "https://localhost/file.txt" }])
+        );
+
+        chosen("brevo", json!({}), "key").await?;
+        assert!(export("https://localhost/file.txt").await.is_err());
+        http.assert_sent_count(2);
+        export(FILE).await?;
+        let asked: Value = http.sent()[3].json()?;
+        assert_eq!(asked["attachment"][0]["content"], STANDARD.encode("what it holds"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// For a package whose service asks an address that somebody typed.
+#[laravel::test]
+async fn an_address_that_somebody_named_leads_to_nothing_inside() -> laravel::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        for url in [
+            format!("http://localhost:{port}/"),
+            format!("http://127.0.0.1:{port}/"),
+            format!("http://127.1:{port}/"),
+            format!("http://[::ffff:127.0.0.1]:{port}/"),
+            "http://169.254.169.254/latest/".to_owned(),
+            "file:///etc/passwd".to_owned(),
+            "ftp://files.example.com/".to_owned(),
+            "not an address".to_owned(),
+        ] {
+            assert_eq!(http::client_to(&url).unwrap_err().end(), End::NotNow, "{url}");
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    let app = with(&World::default())
+        .with_env("MAILER_HOSTS_INSIDE", format!("localhost:{port}"))
+        .create();
+    app.scope(async || {
+        let url = format!("http://localhost:{port}/");
+        let client = http::client_to(&url)?;
+        let asked = async { client.get(&url).stream().await.map(|_| ()) };
+        tokio::select! {
+            asked = asked => panic!("it ended: {:?}", asked.is_ok()),
+            called = listener.accept() => assert!(called.is_ok(), "one's own is called"),
+        }
+        assert!(http::client_to(&format!("http://localhost:{}/", port ^ 1)).is_err());
+
+        Ok(())
+    })
+    .await
+}
+
+/// A name of the internet's own form may lead inside. Whoever runs the application names it with a port, and its
+/// other ports stay out of reach.
+#[laravel::test]
+async fn a_server_of_ones_own_is_asked_at_the_port_that_was_named_and_at_no_other() -> laravel::Result<()> {
+    let one = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
+    let (named, unnamed) = (port(&one), port(&other));
+    let app = with(&World::default())
+        .with_env("MAILER_HOSTS_INSIDE", format!("files.localhost:{named}"))
+        .create();
+    app.scope(async || {
+        // A system may not know that every name under `localhost` is its own.
+        if otwdesign_mailer::host::addresses("files.localhost", named)
+            .await
+            .is_none()
+        {
+            return Ok(());
+        }
+        let ask = async |port: u16| {
+            let url = format!("http://files.localhost:{port}/");
+            let client = http::client_to(&url)?;
+            let answer = client.get(&url).stream().await;
+
+            Ok::<_, Failure>(answer.is_ok())
+        };
+        tokio::select! {
+            asked = ask(named) => panic!("it ended: {asked:?}"),
+            called = one.accept() => assert!(called.is_ok()),
+        }
+        tokio::select! {
+            asked = ask(unnamed) => assert!(!asked.unwrap_or_default(), "it isn't asked"),
+            _ = other.accept() => panic!("a port that nobody named was called"),
+        }
 
         Ok(())
     })
@@ -447,6 +774,28 @@ async fn an_answer_that_never_ends_is_read_up_to_a_limit() -> laravel::Result<()
         })
         .await;
         assert_eq!(asked(&url).await?.status(), 200);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The status says whether the mail was taken. What comes after it, drop by drop, is only words.
+#[laravel::test]
+async fn an_answer_that_drips_is_not_waited_for() -> laravel::Result<()> {
+    let app = with(&World::default()).create();
+    app.scope(async || {
+        let url = service(async |mut stream| {
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n";
+            stream.write_all(head).await.unwrap();
+            while stream.write_all(b" ").await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let began = std::time::Instant::now();
+        assert_eq!(asked(&url).await?.status(), 200);
+        assert!(began.elapsed().as_secs() < 4);
 
         Ok(())
     })

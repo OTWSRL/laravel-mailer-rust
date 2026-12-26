@@ -39,6 +39,7 @@ impl Service for SendGrid {
     }
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+        letter.says_when();
         let host = if settings.get("region") == "eu" {
             "https://api.eu.sendgrid.com"
         } else {
@@ -48,6 +49,7 @@ impl Service for SendGrid {
             .post(format!("{host}/v3/mail/send"))
             .token(settings.get("key"))
             .json(body(letter).await?);
+        letter.handing_over();
         let answer = http::ask(LABEL, request).await?;
         // Its answer to a yes is empty, and the id stands beside it.
         let id = answer.header("x-message-id").map(ToOwned::to_owned);

@@ -24,19 +24,23 @@ default = ["smtp"]
 # reached by the framework's own HTTP client.
 smtp = ["dep:lettre"]
 
+# Each version that is asked for is one with no known hole: an older lock file would keep the hole otherwise.
 [dependencies]
 # How a mail's files are written in what a service is sent.
 base64 = "0.23"
 # Catches a service that panics, and joins what is waited for. The framework's own.
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.7", default-features = false, features = ["std"] }
 # The signature Amazon SES asks for, and the framework's own hashes at its versions, so the two
 # add nothing to a build.
 hmac = "0.13"
+# The framework writes a mail's domains with it, so the log is searched for what it writes.
+idna = "1"
 laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = ["database"] }
 # The error that tells the framework's queue not to try a refused mail again.
 laravel-queue = { package = "laravel-rust-queue", version = "0.5", default-features = false }
-# SMTP, with the TLS the framework already builds.
-lettre = { version = "0.11", optional = true, default-features = false, features = [
+# SMTP, with the TLS the framework already builds. Not before 0.11.26: 0.11.24 ended four holes, one of
+# them lines slipped in before the encryption, and 0.11.26 one in the headers.
+lettre = { version = "0.11.26", optional = true, default-features = false, features = [
     "smtp-transport",
     "tokio1-rustls",
     "aws-lc-rs",
@@ -48,10 +52,11 @@ mail-builder = { version = "2", default-features = false }
 # published crate asks for the version, which cargo puts in the path's place.
 otwdesign-laravel-admin = { version = "0.2.0", path = "../laravel-admin-rust" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# What a service answers is read with it, and 1.0.157 ended a way to overflow the stack with that.
+serde_json = "1.0.157"
 sha2 = "0.11"
-tokio = { version = "1", default-features = false, features = ["net", "sync", "time"] }
-tracing = "0.1"
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "sync", "time"] }
+tracing = "0.1.40"
 
 [dev-dependencies]
 # Every driver: the tests run on each database in turn.
@@ -66,9 +71,9 @@ laravel = { package = "laravel-rust", version = "0.5", default-features = false,
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # With the logging that another crate of an application may switch on: a test holds that nothing
 # of a password or a mail comes out of it.
-lettre = { version = "0.11", default-features = false, features = ["tracing"] }
+lettre = { version = "0.11.26", default-features = false, features = ["tracing"] }
 spatie-laravel-permission = "0.1.7"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [lints.rust]

@@ -22,21 +22,32 @@ mod check;
 mod config;
 mod console;
 mod engine;
+mod gate;
 pub mod host;
 pub mod http;
 mod letter;
 mod log;
 mod names;
+mod notice;
+mod options;
 mod own;
 mod presses;
+mod quiet;
+mod readers;
+mod rest;
+mod room;
 mod screens;
 mod secret;
 mod service;
 mod services;
+mod sight;
 mod store;
 mod sweep;
 mod token;
 mod when;
+mod whom;
+mod words;
+mod work;
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -49,6 +60,7 @@ use otwdesign_admin::{AdminUser, RegistersAdmin};
 pub use config::{MailerConfig, take_over};
 pub use letter::{File, Letter};
 pub use names::{MAILER, MANAGE_MAIL, READ_MAIL_LOG};
+pub use options::Reads;
 pub use service::{End, Failure, Mailer, Problem, RegistersMailer, Service, Settings};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -78,8 +90,10 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
     }
 
     fn register(&self, app: &mut Registrar) {
+        quiet::listen();
         app.migrations().add(migrations());
         services::add_to(app.mailer());
+        app.mailer().look_with(|| Box::pin(notice::look::<U>()));
         app.mail().extend(MAILER, async |_, _| Ok(engine::Connections));
         let admin = app.admin();
         admin.mail_driver(MAILER, check::Reaches);
@@ -88,7 +102,7 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
         screens::add_to::<U>(admin);
         app.commands()
             .add::<console::Status>()
-            .add::<console::Own>()
+            .add::<console::Own<U>>()
             .add::<console::Clean>()
             .add::<console::Forget>();
         // At an hour of its own, for a site whose other work begins on the hour.
@@ -108,6 +122,19 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
                 "Email: this application writes its own mail configuration, so the connections set up in the admin \
                  aren't used. Call `otwdesign_mailer::take_over(config)` in `with_config`, or set \
                  MAILER_TAKE_OVER=false if that is meant"
+            );
+        } else if let Some(name) = config::passed_by(app.config()) {
+            tracing::warn!(
+                "Email: this application sets its mailer `{name}` up after this package took its place. An email in the \
+                 queue that names it goes past the connections, and past \"Do not send any email\". Call \
+                 `otwdesign_mailer::take_over(config)` in `with_config`, after the mailer"
+            );
+        }
+        for name in config::unheard_of(app.config()) {
+            tracing::warn!(
+                "Email: MAILER_INSTEAD_OF names `{name}`, and the application has no mailer of that name. That is right \
+                 for one that is gone, whose mails may still wait in the queue. If it is a slip, the mails of the one that \
+                 was meant go past the connections, and past \"Do not send any email\""
             );
         }
 
