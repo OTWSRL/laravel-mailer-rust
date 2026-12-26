@@ -320,7 +320,9 @@ async fn what_everybody_heard_of_is_let_go_while_somebody_is_owed_the_next_word(
         app.travel(8.hours());
         world.arrived();
         clean(&app).await;
-        assert_eq!((words(&world).is_empty(), owed().await?), (false, 0));
+        // The application's own task may be at it already: then the command leaves it to that one.
+        until(async || owed().await.is_ok_and(|owed| owed == 0)).await;
+        assert!(!words(&world).is_empty());
         app.travel(25.hours());
         clean(&app).await;
         assert_eq!(rows("mailer_changes").await?, 0);
