@@ -602,7 +602,8 @@ async fn large_files_have_so_much_room_together_and_small_ones_need_none() -> la
     let app = with(&world).create();
     app.scope(async || {
         choose(Some(loft("Coop").await?), None).await?;
-        world.loft("Coop", Mood::Crowded);
+        // Long enough for all of them to have asked, however busy the machine is.
+        world.loft("Coop", Mood::Dawdles);
         let of = |megabytes: usize| laravel::http::client::response().body(vec![b'x'; megabytes * 1024 * 1024]);
         let _http = laravel::http::client::fake()
             .with("https://files.example.com/large", of(12))
