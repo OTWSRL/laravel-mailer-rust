@@ -11,7 +11,7 @@ use laravel::db::{self, values};
 use laravel::mail;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::mail::Private;
+use otwdesign_admin::mail::{Private, Reach, reaches_people};
 use otwdesign_mailer::RegistersMailer;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
@@ -443,6 +443,85 @@ async fn what_waits_for_a_mailer_of_before_is_held_with_the_rest() -> laravel::R
         Ok::<_, laravel::Error>(())
     })
     .await
+}
+
+/// The mailer of before is a member of today's, and the application's own has to reach it as it did: the next member
+/// may be the log, which writes a code out in full.
+#[laravel::test]
+async fn a_mailer_of_before_is_still_there_for_the_applications_own() -> laravel::Result<()> {
+    use laravel::config::mail::MailerConfig as Definition;
+
+    keep_the_log();
+    let world = World::default();
+    let today = |builder: laravel::foundation::ApplicationBuilder, instead: &str| {
+        builder
+            .with_env("MAILER_INSTEAD_OF", instead)
+            .with_env("MAIL_MAILER", "both")
+    };
+    let both = |config: &mut laravel::config::Config| {
+        config.mail.add_mailer("inner", Definition::failover(["own", "log"]));
+        config.mail.add_mailer("both", Definition::failover(["inner", "log"]));
+    };
+    for (nth, instead) in ["", "own", "own, inner"].into_iter().enumerate() {
+        let app = today(with(&world), instead)
+            .with_config(move |config, _| {
+                both(config);
+                otwdesign_mailer::take_over(config);
+                otwdesign_mailer::take_over(config);
+            })
+            .create();
+        app.scope(async || {
+            let subject = format!("Code number {nth}.");
+            let called = if instead.is_empty() { "both" } else { "own" };
+            mail::mailer(called).to("ada@example.test").send(note(&subject)).await?;
+            send(&subject).await?;
+            assert_eq!(world.brought_by(), ["own", "own"], "{instead}");
+            assert_eq!(logged(&subject).len(), 0, "{instead}");
+            choose(Some(loft("Coop").await?), None).await?;
+            send(&subject).await?;
+            assert_eq!(world.brought_by(), ["Coop"], "{instead}");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+    // Two that both reach people: it is said of the application's own as it was before.
+    let app = today(with(&world), "own")
+        .with_config(|config, _| {
+            config.mail.add_mailer("spare", Definition::custom("own"));
+            config.mail.add_mailer("both", Definition::failover(["own", "spare"]));
+            otwdesign_mailer::take_over(config);
+        })
+        .create();
+    app.scope(async || {
+        assert_eq!(reaches_people().await, Reach::People);
+    })
+    .await;
+
+    // Set up after the connections took their place: it stops the start where the mails would go round, and is said
+    // where they would go past the connections.
+    let app = today(with(&world), "resend")
+        .with_config(|config, _| {
+            config.mail.add_mailer("both", Definition::failover(["resend", "log"]));
+        })
+        .create();
+    let said = app.boot().await.expect_err("it doesn't start").to_string();
+    assert!(
+        said.contains("`both` hands its mails to `resend`") && said.contains("take_over(config)"),
+        "{said}"
+    );
+    let before = logged("one that MAILER_INSTEAD_OF names").len();
+    let app = with(&world)
+        .with_env("MAILER_INSTEAD_OF", "old")
+        .with_config(|config, _| {
+            otwdesign_mailer::take_over(config);
+            config.mail.add_mailer("old", Definition::custom("own"));
+        })
+        .create();
+    app.boot().await?;
+    assert_eq!(logged("one that MAILER_INSTEAD_OF names").len(), before + 1);
+
+    Ok(())
 }
 
 /// The framework finds a mailer that isn't there when the application starts, and so it stays.

@@ -120,9 +120,9 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
             );
         } else if config::is_passed_by(app.config()) {
             tracing::warn!(
-                "Email: this application sets its own mailer up after this package took its place. An email that was \
-                 queued before the package was added goes past the connections, and past \"Do not send any email\". Call \
-                 `otwdesign_mailer::take_over(config)` in `with_config`, after the mailer"
+                "Email: this application sets its own mailer, or one that MAILER_INSTEAD_OF names, up after this package \
+                 took its place. An email in the queue that names it goes past the connections, and past \"Do not send any \
+                 email\". Call `otwdesign_mailer::take_over(config)` in `with_config`, after the mailer"
             );
         }
 

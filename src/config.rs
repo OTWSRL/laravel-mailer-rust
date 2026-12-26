@@ -1,5 +1,7 @@
 //! What the environment says.
 
+use std::collections::BTreeMap;
+
 use laravel::config::mail::MailerConfig as Definition;
 use laravel::config::{Config, Section};
 
@@ -46,8 +48,12 @@ pub struct MailerConfig {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Own(pub(crate) Option<String>);
 
-/// The name the application's own mailer goes by once the connections stand under the one it had.
-const BEHIND: &str = "connections.own";
+/// The mailers whose names the connections stand under now, as the application set them up.
+#[derive(Debug, Clone, Default)]
+struct Before(BTreeMap<String, Definition>);
+
+/// What stands before the name of a mailer that only the application's own one hands mails to.
+const BEHIND: &str = "connections.behind.";
 
 /// Puts the connections in front of the mailer the application has, and remembers that one.
 ///
@@ -66,19 +72,14 @@ const BEHIND: &str = "connections.own";
 ///
 /// With `MAILER_TAKE_OVER=false` it adds the mailer `connections` and leaves the default alone.
 pub fn take_over(config: &mut Config) {
+    // From what the application set up, however often this is asked and whatever was set up meanwhile.
+    give_back(config);
     config.mail.add_mailer(MAILER, Definition::custom(MAILER));
-    let is_theirs = config
-        .mail
-        .mailers
-        .get(&config.mail.default)
-        .is_none_or(|mailer| !is_the_connections(mailer));
-    if is_theirs && config.section::<MailerConfig>().take_over {
-        give_back(config);
+    if config.section::<MailerConfig>().take_over {
         let own = std::mem::replace(&mut config.mail.default, MAILER.to_owned());
-        config.set(Own(Some(own)));
-    } else if config.section::<MailerConfig>().take_over {
-        // The application named its mailer once more, and the connections stand under that name by now.
-        MAILER.clone_into(&mut config.mail.default);
+        if !config.mail.mailers.get(&own).is_some_and(is_the_connections) {
+            config.set(Own(Some(own)));
+        }
     }
     if config.get::<Own>().is_none() {
         config.set(Own::default());
@@ -89,31 +90,68 @@ pub fn take_over(config: &mut Config) {
     }
     // A job in the queue names the mailer it was queued with, and one that was queued before names the
     // application's own.
-    if let Some(own) = config.get::<Own>().and_then(|own| own.0.clone())
-        && let Some(mailer) = config.mail.mailers.get(&own).cloned()
-        && !is_the_connections(&mailer)
-    {
-        config.mail.add_mailer(BEHIND, mailer);
-        config.mail.add_mailer(own, Definition::custom(MAILER));
+    let own = config.section::<Own>().0.clone();
+    let is_there = |name: &String| config.mail.mailers.contains_key(name);
+    let mut names: Vec<String> = own.iter().filter(|own| is_there(own)).cloned().collect();
+    names.extend(others(&config.section::<MailerConfig>().instead_of));
+    let theirs = names.iter().filter_map(|name| {
+        let mailer = config
+            .mail
+            .mailers
+            .get(name)
+            .filter(|mailer| !is_the_connections(mailer))?;
+
+        Some((name.clone(), mailer.clone()))
+    });
+    let before = Before(theirs.collect());
+    if let Some(own) = &own {
+        behind(config, &before, own);
     }
-    for name in others(&config.section::<MailerConfig>().instead_of) {
+    for name in names {
         config.mail.add_mailer(name, Definition::custom(MAILER));
     }
+    config.set(before);
 }
 
-/// Gives the mailer that stood behind the connections its name back, before another one takes its place: a
-/// mail that names it is meant for it, and `log` may be what it is.
+/// Gives each mailer its name back: a mail that names it is meant for it, and `log` may be what it is.
 fn give_back(config: &mut Config) {
-    let Some(name) = config.get::<Own>().and_then(|own| own.0.clone()) else {
-        return;
+    let Before(before) = config.get::<Before>().cloned().unwrap_or_default();
+    for (name, mailer) in before {
+        // The application may have set up another under that name meanwhile.
+        if config.mail.mailers.get(&name).is_some_and(is_the_connections) {
+            config.mail.add_mailer(name, mailer);
+        }
+    }
+    config.mail.mailers.retain(|name, _| !name.starts_with(BEHIND));
+}
+
+/// Sets the mailer `name` up once more under a name of its own, before the connections take that name, and says
+/// the other one. So with each that a failover hands its mails to: the application's own mailer reaches every
+/// one of them as it did.
+fn behind(config: &mut Config, before: &Before, name: &str) -> String {
+    let Some(mailer) = config.mail.mailers.get(name).cloned() else {
+        return name.to_owned();
     };
-    // The application may have set up another under that name meanwhile.
-    if !config.mail.mailers.get(&name).is_some_and(is_the_connections) {
-        return;
+    let other = format!("{BEHIND}{name}");
+    // One that comes round to itself does so here too, and the framework says that it does.
+    if config.mail.mailers.contains_key(&other) {
+        return other;
     }
-    if let Some(mailer) = config.mail.mailers.remove(BEHIND) {
-        config.mail.add_mailer(name, mailer);
+    if let Definition::Failover(failover) = &mailer {
+        config.mail.add_mailer(other.clone(), mailer.clone());
+        let members: Vec<String> = failover
+            .mailers
+            .iter()
+            .map(|member| behind(config, before, member))
+            .collect();
+        config.mail.add_mailer(other.clone(), Definition::failover(members));
+    } else if before.0.contains_key(name) {
+        config.mail.add_mailer(other.clone(), mailer);
+    } else {
+        return name.to_owned();
     }
+
+    other
 }
 
 /// The names in a list with commas.
@@ -143,7 +181,7 @@ pub(crate) fn own() -> Option<Behind> {
     let config = laravel::config();
     let called = config.section::<Own>().0.clone()?;
 
-    Some(behind(&config, called))
+    Some(found(&config, called))
 }
 
 /// What sends where no connection is chosen: the mailer behind the connections, or the default one where
@@ -159,25 +197,54 @@ pub(crate) fn without_connections() -> Option<Behind> {
     })
 }
 
-fn behind(config: &Config, called: String) -> Behind {
+fn found(config: &Config, called: String) -> Behind {
+    let other = format!("{BEHIND}{called}");
     let is_moved =
-        config.mail.mailers.get(&called).is_some_and(is_the_connections) && config.mail.mailers.contains_key(BEHIND);
+        config.mail.mailers.get(&called).is_some_and(is_the_connections) && config.mail.mailers.contains_key(&other);
 
     Behind {
-        name: if is_moved { BEHIND.to_owned() } else { called.clone() },
+        name: if is_moved { other } else { called.clone() },
         called,
     }
 }
 
-/// Whether mails that were queued before this package was there go past the connections: the
-/// application's own mailer was set up after they took its place.
+/// The names that the application's own mailer hands its mails on to although the connections stand under them:
+/// the one that does it, and its member. They would ask each other in a circle, and whoever is next in the
+/// failover would have the mail.
+fn goes_round(config: &Config, own: &str, instead: &[String]) -> Option<(String, String)> {
+    let mut seen = vec![found(config, own.to_owned()).name];
+    let mut at = 0;
+    while let Some(name) = seen.get(at).cloned() {
+        at += 1;
+        let Some(Definition::Failover(failover)) = config.mail.mailers.get(&name) else {
+            continue;
+        };
+        for member in &failover.mailers {
+            let is_theirs = member == own || instead.contains(member);
+            if is_theirs && config.mail.mailers.get(member).is_some_and(is_the_connections) {
+                return Some((name.trim_start_matches(BEHIND).to_owned(), member.clone()));
+            }
+            if !seen.contains(member) {
+                seen.push(member.clone());
+            }
+        }
+    }
+
+    None
+}
+
+/// Whether mails that wait in the queue go past the connections: the application's own mailer, or one that
+/// MAILER_INSTEAD_OF names, was set up after they took its place.
 pub(crate) fn is_passed_by(config: &Config) -> bool {
+    let own = config.get::<Own>().and_then(|own| own.0.clone());
+    let named = others(&config.section::<MailerConfig>().instead_of);
+
     config.mail.default == MAILER
-        && config
-            .get::<Own>()
-            .and_then(|own| own.0.as_ref())
-            .and_then(|own| config.mail.mailers.get(own))
-            .is_some_and(|mailer| !is_the_connections(mailer))
+        && own
+            .into_iter()
+            .chain(named)
+            .filter_map(|name| config.mail.mailers.get(&name))
+            .any(|mailer| !is_the_connections(mailer))
 }
 
 /// The mail servers whoever runs the application named as their own. The list was read when the
@@ -213,6 +280,12 @@ pub(crate) fn problem(config: &Config) -> Option<String> {
     }
     if !instead.is_empty() && config.mail.default != MAILER {
         return Some("MAILER_INSTEAD_OF is set, and the connections aren't this application's mailer".to_owned());
+    }
+    if let Some((one, member)) = own.and_then(|own| goes_round(config, own, &instead)) {
+        return Some(format!(
+            "the mailer `{one}` hands its mails to `{member}`, and the connections stand in the place of that one. Call \
+             `otwdesign_mailer::take_over(config)` in `with_config`, after the mailer"
+        ));
     }
     if let Err(problem) = Inside::read(&settings.hosts_inside) {
         return Some(problem);
