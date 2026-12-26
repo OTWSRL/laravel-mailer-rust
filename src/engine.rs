@@ -17,7 +17,7 @@ use crate::letter::Letter;
 use crate::log::{self, Before, Outcome, Status};
 use crate::notice;
 use crate::own;
-use crate::rest;
+use crate::rest::{self, Later};
 use crate::secret;
 use crate::service::{End, Failure, Mailer, Offered, Settings};
 use crate::store::{self, Choices, Connection, State};
@@ -60,6 +60,9 @@ const WHOLE: Duration = Duration::from_secs(50);
 
 /// How many addresses a mail didn't go to are named with one reason.
 const MOST_LISTED: usize = 100;
+
+/// How long all the named addresses are together, in characters. The log keeps twice that, so the reasons fit beside them.
+const LONGEST_LIST: usize = 8_000;
 
 /// The driver, which holds nothing: what is set up is read with every mail, so a change counts
 /// at once in every copy of the application and in every worker.
@@ -361,28 +364,36 @@ async fn through(
         }
         let left = letter.whom.left();
         let how_many = left.len();
-        let mut again = 0;
+        let mut later = Later::No;
         if how_many > 0 {
             // Inside a transaction on SQLite the queue has to wait for its end, and the sender with it.
             if rank != Rank::Word && !place.is_asked_here() {
-                again = rest::goes_on(mailer, email, letter.whom.open()).await;
+                later = rest::goes_on(mailer, email, letter.whom.open()).await;
             }
             tracing::warn!(
                 mail = email.id(),
                 connection = left.first().map(|one| &one.by),
                 left_out = how_many,
-                again,
+                ?later,
                 "Email: a mail went to some of its recipients and not to others. The email log names them, when one is \
                  kept"
             );
         }
         let mut problem: Vec<String> = (!tried.is_empty()).then(|| told(&tried)).into_iter().collect();
-        problem.extend(listed(&left));
-        if again > 0 {
-            problem.push(format!(
-                "An email of its own waits in the queue for {again} of them, and gets an entry of its own."
-            ));
-        }
+        let addresses = listed(&left);
+        // Before the long list, since a text that is too long loses its end.
+        problem.extend(match later {
+            Later::Waits(many, queue) => Some(format!(
+                "An email of its own, with its own entry, waits in the queue `{queue}` for those without it ({many} of \
+                 {how_many})."
+            )),
+            Later::MayCome => Some(
+                "The queue didn't answer in time, so an email of its own may still come to those without it."
+                    .to_owned(),
+            ),
+            Later::No => None,
+        });
+        problem.extend(addresses);
         let problem = problem.join(" ");
         let sent = sent.unwrap_or_default();
         let outcome = Outcome {
@@ -442,21 +453,33 @@ impl Turn {
 
 /// Whom a mail didn't go to, in words for people: those with one reason together.
 fn listed(left: &[Left]) -> Vec<String> {
-    let mut by_reason: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+    let mut by_reason: BTreeMap<(&str, bool, &str), Vec<&str>> = BTreeMap::new();
     for one in left {
-        by_reason.entry((&one.by, &one.why)).or_default().push(&one.address);
+        let reason = (one.by.as_str(), one.may_have_it, one.why.as_str());
+        by_reason.entry(reason).or_default().push(&one.address);
     }
+    let mut room = LONGEST_LIST;
 
     by_reason
         .into_iter()
-        .map(|((by, why), addresses)| {
-            let more = match addresses.len().saturating_sub(MOST_LISTED) {
+        .map(|((by, may_have_it, why), addresses)| {
+            let fitting = addresses.iter().take(MOST_LISTED).take_while(|address| {
+                let left = room.checked_sub(address.chars().count());
+                room = left.unwrap_or(0);
+
+                left.is_some()
+            });
+            // Each reason names one at least.
+            let named = fitting.count().max(1);
+            let more = match addresses.len() - named {
                 0 => String::new(),
                 more => format!(" and {more} more"),
             };
-            let addresses = addresses[..addresses.len().min(MOST_LISTED)].join(", ");
+            let addresses = addresses[..named].join(", ");
 
-            format!("{by}: Not to {addresses}{more}: {why}")
+            let not = if may_have_it { "Perhaps not" } else { "Not" };
+
+            format!("{by}: {not} to {addresses}{more}: {why}")
         })
         .collect()
 }

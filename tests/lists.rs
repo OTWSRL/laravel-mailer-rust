@@ -117,7 +117,11 @@ async fn one_hidden_recipient_who_is_turned_down_holds_up_no_other() -> laravel:
             } else {
                 assert_eq!(entry.status, "partly", "{said}: {problem}");
                 assert!(
-                    problem.contains("Barn: Not to 02@example.test: Barn"),
+                    problem.contains(if said.starts_with("nobody") {
+                        "Barn: Perhaps not to 02@example.test: Barn"
+                    } else {
+                        "Barn: Not to 02@example.test: Barn"
+                    }),
                     "{said}: {problem}"
                 );
                 assert_eq!(problem.matches("@example.test").count(), 1, "{said}: {problem}");
@@ -199,7 +203,10 @@ async fn hidden_recipients_whose_turn_didnt_come_get_the_mail_later() -> laravel
             let entry = entries().await?.pop().expect("an entry");
             let problem = entry.problem.unwrap_or_default();
             assert_eq!(entry.status, "partly", "{problem}");
-            assert!(problem.contains("waits in the queue for 2 of them"), "{problem}");
+            assert!(
+                problem.contains("waits in the queue `default` for those without it (2 of "),
+                "{problem}"
+            );
             for left in &list(4)[1..] {
                 assert!(problem.contains(left), "{problem}");
             }
@@ -395,7 +402,7 @@ async fn whoever_is_left_gets_the_mail_later_as_one_of_their_own() -> laravel::R
                 "{said}"
             );
             assert_eq!(
-                problem.contains("waits in the queue for 3 of them"),
+                problem.contains("waits in the queue `default` for those without it (3 of "),
                 tries == 3,
                 "{said}: {problem}"
             );
@@ -614,6 +621,22 @@ async fn a_long_list_that_a_service_leaves_out_is_read_in_a_moment() -> laravel:
         let why = entry.problem.expect("why");
         assert!(why.contains(" and 4899 more: No such person."), "{why}");
         assert_eq!(why.matches("@example.test").count(), 100, "{why}");
+
+        // Long addresses leave room for the reason, and for how many there are.
+        let long = "a".repeat(60);
+        let all: Vec<String> = (0..150)
+            .map(|nth| format!("{nth}.{long}@{long}.{long}.{long}.test"))
+            .collect();
+        mail::to(all).send(note("News")).await?;
+        let why = entries().await?.pop().and_then(|entry| entry.problem).expect("why");
+        assert!(why.ends_with(" more: No such person."), "{why}");
+        let (named, more) = why.rsplit_once(" and ").expect("how many more");
+        let more: usize = more
+            .split(' ')
+            .next()
+            .and_then(|more| more.parse().ok())
+            .expect("a number");
+        assert_eq!(named.matches(".test").count() + more, 149, "{why}");
 
         Ok(())
     })

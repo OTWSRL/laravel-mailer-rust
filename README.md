@@ -134,9 +134,12 @@ without an answer goes once more. A Resend connection has no such gap.
   time, and hidden recipients don't see one another. Each address gets a mail once, however often it stands on it. An
   address at which a mail server ends the call is asked about after all the others.
 - **Whoever is still without it then gets it later, as an email of their own:** through the queue, with an entry of its own,
-  and to nobody else. That needs a queue that a worker works through. With `QUEUE_CONNECTION=sync`, and for an email that is
-  sent inside a transaction on SQLite, they stay without it. Those whom a service refuses for good do so as well. The
-  log's entry says "Not to everybody", names up to a hundred of them with the reason, and counts the rest. The queue doesn't
+  and to nobody else. That needs a queue that a worker works through: the one that `MAIL_QUEUE_CONNECTION` and `MAIL_QUEUE`
+  name, or the application's default, also when the email itself was queued with `on_queue("..")`. With
+  `QUEUE_CONNECTION=sync`, and for an email that is sent inside a transaction on SQLite, they stay without it. Those whom a
+  service refuses for good do so as well, and those who may have it already. The log's entry says "Not to everybody" and in
+  which queue the email waits, names up to a hundred of them with the reason (fewer when the addresses are long), and counts
+  the rest. The queue doesn't
   try the first email again: it would go to all of them once more.
 - **A mail with an option that the connection's service doesn't read isn't sent through it.** A package tells its own mailer
   about a mail with a transport option, and it may be what keeps the mail from the person it is addressed to. Resend reads

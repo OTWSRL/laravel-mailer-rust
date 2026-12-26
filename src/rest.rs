@@ -39,13 +39,23 @@ impl RestOf {
     }
 }
 
-/// Has `email` go on to those in `open`, and says to how many. To none where the application has no queue that would
-/// try it later: then the email log names them, and that is all.
-pub(crate) async fn goes_on(mailer: &Mailer, email: &Email, open: Open) -> usize {
+/// Whether those who are still without a mail get one of their own.
+#[derive(Debug)]
+pub(crate) enum Later {
+    /// It waits in the queue of this name, for so many of them. A mail doesn't say which queue it came from itself.
+    Waits(usize, String),
+    /// The queue said nothing in time. A database that was held up may still take what it was told.
+    MayCome,
+    No,
+}
+
+/// Has `email` go on to those in `open`. To none where the application has no queue that would try it later: then the
+/// email log names them, and that is all.
+pub(crate) async fn goes_on(mailer: &Mailer, email: &Email, open: Open) -> Later {
     let many = open.how_many();
-    if many == 0 || !has_a_queue() {
-        return 0;
-    }
+    let Some(queue) = queue().filter(|_| many > 0) else {
+        return Later::No;
+    };
     let message = match own::once_more(mailer, email).await {
         Ok(Some(message)) => message.with(RestOf(RestOf::first(email))),
         Ok(None) => {
@@ -54,7 +64,7 @@ pub(crate) async fn goes_on(mailer: &Mailer, email: &Email, open: Open) -> usize
                 "Email: a mail can't go on to those who are without it, since it carries what a package told its mailer \
                  about it (a transport option). Name the option with `app.mailer().carries::<TheOption>()`"
             );
-            return 0;
+            return Later::No;
         }
         Err(error) => {
             tracing::error!(
@@ -62,7 +72,7 @@ pub(crate) async fn goes_on(mailer: &Mailer, email: &Email, open: Open) -> usize
                 error = format!("{error:#}"),
                 "Email: a mail couldn't be made anew"
             );
-            return 0;
+            return Later::No;
         }
     };
     let queued = laravel::mail::mailer(MAILER)
@@ -71,10 +81,10 @@ pub(crate) async fn goes_on(mailer: &Mailer, email: &Email, open: Open) -> usize
         .bcc(open.bcc)
         .queue(message)
         .delay(LATER.seconds());
-    let problem = match tokio::time::timeout(ACCEPTING, queued.into_future()).await {
-        Ok(Ok(())) => return many,
-        Ok(Err(error)) => format!("{error:#}"),
-        Err(_) => "the queue didn't answer in time".to_owned(),
+    let (later, problem) = match tokio::time::timeout(ACCEPTING, queued.into_future()).await {
+        Ok(Ok(())) => return Later::Waits(many, queue),
+        Ok(Err(error)) => (Later::No, format!("{error:#}")),
+        Err(_) => (Later::MayCome, "the queue didn't answer in time".to_owned()),
     };
     tracing::error!(
         mail = email.id(),
@@ -82,14 +92,16 @@ pub(crate) async fn goes_on(mailer: &Mailer, email: &Email, open: Open) -> usize
         "Email: the queue didn't take a mail for those who are without it"
     );
 
-    0
+    later
 }
 
-/// Whether mails that are queued wait for a worker. Otherwise whoever sends the mail would wait for its second try.
-fn has_a_queue() -> bool {
+/// The queue in which mails wait for a worker, if they do. Otherwise whoever sends the mail would wait for its second
+/// try.
+fn queue() -> Option<String> {
     let config = laravel::config();
     let name = config.mail.queue_connection.as_ref().unwrap_or(&config.queue.default);
-    let connection = config.queue.connections.get(name);
+    let connection = config.queue.connections.get(name)?;
+    let queue = config.mail.queue.as_deref().unwrap_or_else(|| connection.queue());
 
-    connection.is_some_and(|connection| !matches!(connection.driver(), "sync" | "discard"))
+    (!matches!(connection.driver(), "sync" | "discard")).then(|| queue.to_owned())
 }

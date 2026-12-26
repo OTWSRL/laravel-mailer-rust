@@ -95,6 +95,8 @@ pub(crate) struct Left {
     pub(crate) by: String,
     pub(crate) address: String,
     pub(crate) why: String,
+    /// Whether nobody can tell that they are.
+    pub(crate) may_have_it: bool,
 }
 
 /// Those a mail of their own is for.
@@ -109,7 +111,8 @@ pub(crate) struct Open {
 /// that can't be seen is left out, and no letter counts as another that looks like it: that is somebody else's address,
 /// and whoever may type one mustn't take a person's place.
 fn delivered_to(address: &Address) -> String {
-    let address = address.email();
+    // Plain spaces around it belong to no address. Others may be letters of somebody's.
+    let address = address.email().trim_ascii();
     let ascii = address.rsplit_once('@').and_then(|(local, domain)| {
         let domain = idna::domain_to_ascii(domain).ok()?;
 
@@ -402,6 +405,7 @@ impl Whom {
                 by: without.by.clone(),
                 address: in_a_line(one.address.email()),
                 why: without.why.why().to_owned(),
+                may_have_it: one.may_have_it,
             })
         })
         .collect()

@@ -856,7 +856,7 @@ async fn a_service_that_passes_on_what_it_was_told_puts_none_of_it_into_the_log(
                 letter.left_out(&" BO@Example.test".into(), &Failure::not_now("no such loft"));
                 Ok(SentMessage::new("1"))
             },
-            "Coop: Not to bo@example.test: no such loft An email of its own waits in the queue for 1 of them, and gets an entry of its own.",
+            "An email of its own, with its own entry, waits in the queue `default` for those without it (1 of 1). Coop: Not to bo@example.test: no such loft",
         ),
         (
             "an answer as the mail's number",
@@ -1139,8 +1139,9 @@ async fn who_has_a_mail_gets_it_no_more_and_the_others_get_it_from_the_backup() 
         assert_eq!(
             entry.problem.as_deref(),
             Some(
-                "Coop, after 2 had it: The pigeons have too many letters. Barn: Not to c@example.test, \
-                 d@example.test: The pigeons are asleep. An email of its own waits in the queue for 2 of them, and gets an entry of its own."
+                "Coop, after 2 had it: The pigeons have too many letters. An email of its own, with its own \
+                 entry, waits in the queue `default` for those without it (2 of 2). Barn: Not to c@example.test, \
+                 d@example.test: The pigeons are asleep."
             )
         );
         assert_eq!((last.status.as_str(), last.tries, last.problem), ("sent", 1, None));

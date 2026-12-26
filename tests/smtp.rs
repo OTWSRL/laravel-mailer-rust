@@ -417,7 +417,7 @@ async fn whom_a_server_takes_nothing_for_yet_is_asked_for_again() -> laravel::Re
         assert_eq!(whom(&office), some(6));
         let problem = entries().await?.pop().unwrap().problem.unwrap_or_default();
         assert!(
-            problem.contains("Not to 02@example.test, 03@example.test: ") && problem.contains("may have gone"),
+            problem.contains("Perhaps not to 02@example.test, 03@example.test: ") && problem.contains("may have gone"),
             "{problem}"
         );
         office.state().silent_at = None;
@@ -734,9 +734,9 @@ async fn a_mail_that_went_to_some_in_time_goes_to_the_others_alone() -> laravel:
         let problem = entry.problem.unwrap_or_default();
         assert_eq!(entry.status, "partly");
         assert!(
-            problem.contains("Not to 03@example.test: There was no time left for this address, so it may not")
+            problem.contains("Perhaps not to 03@example.test: There was no time left for this address, so it may not")
                 && problem.contains("Not to 04@example.test, 05@example.test: It wasn't asked about")
-                && problem.contains("waits in the queue for 2 of them"),
+                && problem.contains("waits in the queue `default` for those without it (2 of 3)"),
             "{problem}"
         );
 

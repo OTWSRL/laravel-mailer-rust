@@ -9,7 +9,7 @@ use common::post_office::PostOffice;
 use common::*;
 use futures_util::future::join_all;
 use laravel::db::{self, values};
-use laravel::mail;
+use laravel::mail::{self, SentMessage};
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::Field;
@@ -883,6 +883,48 @@ async fn a_log_that_is_locked_holds_a_mail_for_two_seconds() -> laravel::Result<
             "{took:?}"
         );
         assert_eq!(world.brought_by(), ["Coop"]);
+        drop(free);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Something else holds the queue's table when a mail for those who are left is to be queued. The database may take it
+/// once the table is free, so the entry mustn't say that they get nothing.
+#[laravel::test]
+async fn a_queue_that_is_locked_leaves_it_open_whether_the_rest_get_the_mail() -> laravel::Result<()> {
+    let lock = match database().0.as_str() {
+        "postgres" => "lock table jobs in access exclusive mode",
+        "mysql" | "mariadb" => "lock tables jobs write",
+        _ => return Ok(()),
+    };
+    let world = World::default();
+    world.state().answer = Some(|_, letter| {
+        letter.left_out(&"bo@example.test".into(), &Failure::not_now("The pigeons are tired."));
+
+        Ok(SentMessage::default())
+    });
+    let app = apart(&world, "locked_queue", |builder| {
+        builder.with_env("QUEUE_CONNECTION", "database")
+    })
+    .await;
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        let (locked, is_locked) = oneshot::channel();
+        let (free, is_free) = oneshot::channel::<()>();
+        laravel::task::background(hold(lock, locked, is_free))?;
+        is_locked.await.expect("it is locked");
+        let began = Instant::now();
+        mail::to(["ada@example.test", "bo@example.test"])
+            .send(note("News"))
+            .await?;
+        assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+        let entry = entries().await?.pop().expect("an entry");
+        let problem = entry.problem.unwrap_or_default();
+        assert_eq!(entry.status, "partly");
+        assert!(problem.contains("may still come to those without it."), "{problem}");
+        assert!(!problem.contains("waits in the queue"), "{problem}");
         drop(free);
 
         Ok(())
