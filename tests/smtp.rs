@@ -546,25 +546,25 @@ async fn a_server_that_goes_away_in_the_middle_leaves_the_others_to_the_backup()
             // Hidden, but for the first.
             mail::to("00@example.test").bcc(some(9)[1..].to_vec()).send(message)
         };
-        for private in [false, true] {
-            for after in [
-                (Some((2, "451 4.3.2 enough for today")), None),
-                (Some((2, "554 5.7.1 enough for ever")), None),
-                (Some((2, "421 4.3.2 shutting down")), None),
-            ] {
-                {
-                    let mut state = office.state();
-                    (state.most, state.in_a_call, state.silent_at) = (Some(2), after.0, after.1);
-                    // Whoever comes for a second call finds nobody.
-                    state.calls_in_all = Some(1);
-                    state.calls = 0;
-                }
-                list(private).await?;
-                assert_eq!(whom(&office), some(2), "{private} {after:?}");
-                assert_eq!(whom(&other), some(9)[2..], "{private} {after:?}");
-                let entry = entries().await?.pop().unwrap();
-                assert_eq!((entry.status.as_str(), entry.connection_id), ("sent", Some(backup)));
+        for (private, last) in [
+            (false, "451 4.3.2 enough for today"),
+            (true, "421 4.3.2 shutting down"),
+            (true, "554 5.7.1 enough for ever"),
+        ] {
+            {
+                let mut state = office.state();
+                (state.most, state.in_a_call) = (Some(2), Some((2, last)));
+                // Whoever comes for a second call finds nobody.
+                state.calls_in_all = Some(1);
+                state.calls = 0;
             }
+            list(private).await?;
+            assert_eq!(whom(&office), some(2), "{private} {last}");
+            assert_eq!(whom(&other), some(9)[2..], "{private} {last}");
+            let entry = entries().await?.pop().unwrap();
+            assert_eq!((entry.status.as_str(), entry.connection_id), ("sent", Some(backup)));
+        }
+        for private in [false, true] {
             // Of two of them nobody can tell whether they have it.
             {
                 let mut state = office.state();

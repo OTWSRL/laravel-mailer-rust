@@ -35,6 +35,8 @@ test.afterEach(() => {
 /** What went wrong: a field's place for its problem is an alert too, and empty while there is none. */
 const alert = (page: Page) => page.getByRole('alert').filter({ hasText: /./ });
 const password = (page: Page) => page.getByLabel('Your password');
+/** Says yes to what a page asks by itself while it shows what emails were about. */
+const agree = (page: Page) => page.getByRole('dialog').getByRole('button', { name: 'OK' }).click();
 
 async function save(page: Page, button: string) {
     await password(page).fill(PASSWORD);
@@ -200,8 +202,8 @@ test('the log keeps who and whether, and what mails say once that is switched on
     await page.getByRole('button', { name: 'Show its HTML' }).click();
     await expect(page.getByRole('group', { name: 'The email as HTML' })).toContainText('<p style="color:#a03000">Twelve new <b>books</b>');
 
-    page.on('dialog', (dialog) => void dialog.accept());
     await page.getByRole('button', { name: 'Send again' }).click();
+    await agree(page);
     await expect(page.getByRole('status')).toContainText('again');
     const both = taken(subject);
     expect(both).toHaveLength(2);
@@ -231,13 +233,14 @@ test('the log is searched, and its entries deleted', async ({ page }) => {
     await page.getByRole('searchbox').fill(named('Autumn list'));
     await page.getByRole('button', { name: 'Search Email Log' }).click();
     await expect(rows).toHaveCount(2);
-    page.on('dialog', (dialog) => void dialog.accept());
     await rows.first().getByRole('checkbox').check();
     await page.getByLabel('Select bulk action').first().selectOption({ label: 'Delete' });
     await page.getByRole('button', { name: 'Apply' }).first().click();
+    await agree(page);
     await expect(rows).toHaveCount(1);
     await page.goto('/admin/email-log');
     await page.getByRole('button', { name: 'Delete all' }).click();
+    await agree(page);
     await expect(password(page)).toBeFocused();
     await password(page).fill('not it');
     await page.getByRole('button', { name: 'Confirm' }).click();
