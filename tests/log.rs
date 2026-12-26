@@ -1331,12 +1331,17 @@ async fn an_address_with_a_letter_that_nobody_sees_is_another_one() -> laravel::
     app.scope(async || {
         coop().await?;
         mail::to("ada@example.test").send(note("To Ada")).await?;
+        let far = format!("@{}.{}", "a".repeat(60), "b".repeat(60));
+        let unseen = format!("{}{far}.test", "\u{200b}".repeat(21));
+        let cut = format!("{}{}…", r"\u{200b}".repeat(21), &far[..85]);
         for (typed, shown) in [
             ("\u{200b}ada@example.test", r"\u{200b}ada@example.test"),
             ("a\u{ad}da@example.test", r"a\u{ad}da@example.test"),
             ("ada\u{feff}@example.test", r"ada\u{feff}@example.test"),
             // The sign for angstrom has the same small letter as the one of the alphabet.
             ("\u{212b}sa@example.test", "\u{212b}sa@example.test"),
+            // Written as numbers it is longer than the column, and every database takes it.
+            (&unseen, &cut),
         ] {
             let other = account_at(typed, "Eve", "").await?;
             mail::to(typed).send(note("To Eve")).await?;
