@@ -741,23 +741,62 @@ async fn nobody_rests_for_an_address_at_which_a_server_ends_the_call() -> larave
     let app = with_office(&world, &office).create();
     app.scope(async || {
         choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        // Two at once: at a server that says so of the site, the second would wait for what the first one hears.
+        office.state().pace = Duration::from_millis(600);
         for answer in ["421 4.7.0 come back later\r\n", "432 4.7.12 come back later\r\n"] {
             office.state().ends_at = [("stranger@example.test", answer)].into();
             let strange = mail::to("stranger@example.test").send(note("A question"));
             let order = async {
                 sleep(Duration::from_millis(250)).await;
                 let began = Instant::now();
-                send("An order").await?;
+                let (one, other) = tokio::join!(send("An order"), send("Another"));
+                one?;
+                other?;
 
                 Ok::<_, laravel::Error>(began.elapsed())
             };
             let (strange, order) = tokio::join!(strange, order);
             assert!(strange.is_err());
             let took = order?;
-            assert!(took < Duration::from_millis(700), "{answer}: the order took {took:?}");
+            assert!(
+                took < Duration::from_millis(1_000),
+                "{answer}: the orders took {took:?}"
+            );
             // Nor does the one mail call the server again and again. The queue tries it later.
-            assert_eq!(std::mem::take(&mut office.state().calls), 2, "{answer}");
+            assert_eq!(std::mem::take(&mut office.state().calls), 3, "{answer}");
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A server that says once that it has too much to do has all but one mail rest. As soon as it takes that one, the others
+/// go, and not one after the other.
+#[laravel::test]
+async fn as_soon_as_a_server_takes_a_mail_again_all_go() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({ "at_once": "20" }), "").await?), None).await?;
+        {
+            let mut state = office.state();
+            state.pace = Duration::from_millis(200);
+            state.answers = [("MAIL", "421 4.3.2 too many calls")].into();
+        }
+        let orders = async {
+            sleep(Duration::from_millis(100)).await;
+            office.state().answers.clear();
+            let began = Instant::now();
+            let orders = futures_util::future::join_all((0..8).map(|_| send("An order"))).await;
+
+            (orders, began.elapsed())
+        };
+        let (first, (orders, took)) = tokio::join!(send("The first"), orders);
+        first?;
+        assert!(orders.iter().all(Result::is_ok));
+        assert!(took < Duration::from_millis(850), "{took:?}");
 
         Ok(())
     })

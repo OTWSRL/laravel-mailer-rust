@@ -343,6 +343,43 @@ async fn whoever_stands_on_a_mail_twice_has_it_once() -> laravel::Result<()> {
     .await
 }
 
+/// On SQLite a sender who is inside a transaction holds the only connection that writes: the queue could take nothing
+/// before its end, and the sender would wait for the queue.
+#[laravel::test]
+async fn inside_a_transaction_nobody_waits_for_a_queue_that_waits_for_them() -> laravel::Result<()> {
+    if database().0 != "sqlite" {
+        return Ok(());
+    }
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    world.state().answer = Some(not_the_stranger);
+    let app = apart(&world, "in_a_transaction", |app| {
+        app.with_env("QUEUE_CONNECTION", "database")
+    })
+    .await;
+    app.scope(async || {
+        carried().way = 0;
+        choose(Some(loft("Coop").await?), None).await?;
+        let began = std::time::Instant::now();
+        db::transaction(async |_| {
+            mail::to("shop@example.test")
+                .cc("stranger@example.test")
+                .send(note("An invoice"))
+                .await
+                .map(drop)
+        })
+        .await?;
+        assert!(began.elapsed() < Duration::from_millis(1_500), "{:?}", began.elapsed());
+        assert_eq!(rows("jobs").await?, 0);
+        let problem = entries().await?.pop().expect("an entry").problem.unwrap_or_default();
+        assert!(problem.contains("Not to stranger@example.test"), "{problem}");
+        assert!(!problem.contains("may still come"), "{problem}");
+
+        Ok(())
+    })
+    .await
+}
+
 fn not_the_stranger(_: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
     let addresses: Vec<&Address> = letter.recipients().collect();
     carried().to.push(names(&addresses));

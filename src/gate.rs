@@ -586,6 +586,48 @@ mod tests {
         assert!(gates.place(1, 1, an_order(), SOON).await.is_some());
     }
 
+    /// A mail that waits because all places are taken doesn't look at the clock. It has to hear that a rest began, whose
+    /// end nobody else would tell it of.
+    #[tokio::test(start_paused = true)]
+    async fn whoever_waits_hears_of_a_rest_that_began_meanwhile() {
+        let gates = Arc::new(Gates::default());
+        let (first, second) = (
+            gates.place(1, 3, an_order(), SOON).await.unwrap(),
+            gates.place(1, 3, an_order(), SOON).await.unwrap(),
+        );
+        let waits = || {
+            let gates = Arc::clone(&gates);
+
+            tokio::spawn(async move {
+                gates
+                    .place(1, 3, an_order(), REST * 5)
+                    .await
+                    .map(|one| (one, Instant::now()))
+            })
+        };
+        let (asks, other) = (waits(), waits());
+        tokio::time::sleep(SOON).await;
+        let began = Instant::now();
+        first.rest();
+        tokio::time::sleep(SOON).await;
+        drop(second);
+        let (_place, at) = other.await.unwrap().expect("a place when the rest is over");
+        assert!(at - began < REST + SOON, "{:?}", at - began);
+        assert!(asks.await.unwrap().is_some());
+    }
+
+    /// Whoever stands in the line once more is as old as they are.
+    #[tokio::test]
+    async fn an_older_mail_that_comes_back_goes_before_a_newer_one() {
+        let gates = Gates::default();
+        let under_way = gates.place(1, 1, an_order(), SOON).await.unwrap();
+        let gate = gates.gate(1);
+        let (mut newer, older) = (gate.stand(7, an_order()), gate.stand(5, an_order()));
+        drop(under_way);
+        assert!(older.await.is_ok());
+        assert!(newer.try_recv().is_err());
+    }
+
     /// It may have a large file, or a service that says nothing of it. Codes that are told no meanwhile have the others go
     /// on resting.
     #[tokio::test]

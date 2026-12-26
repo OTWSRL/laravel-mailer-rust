@@ -135,12 +135,15 @@ without an answer goes once more. A Resend connection has no such gap.
   address at which a mail server ends the call is asked about after all the others.
 - **Whoever is still without it then gets it later, as an email of their own:** through the queue, with an entry of its own,
   and to nobody else. That needs a queue that a worker works through: the one that `MAIL_QUEUE_CONNECTION` and `MAIL_QUEUE`
-  name, or the application's default, also when the email itself was queued with `on_queue("..")`. With
-  `QUEUE_CONNECTION=sync`, and for an email that is sent inside a transaction on SQLite, they stay without it. Those whom a
-  service refuses for good do so as well, and those who may have it already. The log's entry says "Not to everybody" and in
-  which queue the email waits, names up to a hundred of them with the reason (fewer when the addresses are long), and counts
-  the rest. The queue doesn't
-  try the first email again: it would go to all of them once more.
+  name, or the application's default. A mail doesn't say how it was queued itself, so one that went with `on_queue("..")` or
+  `on_connection("..")` changes nothing about that: when only these are worked through, name them in the two settings. With
+  `QUEUE_CONNECTION=sync`, and for an email that is sent inside a transaction on SQLite, they stay without it. Those whom
+  each service refuses for good do so as well, and those who may have it already. The log's entry says "Not to everybody" and
+  in which queue the email waits, names up to a hundred of them with the reason (fewer when the addresses are long), and
+  counts the rest. The queue doesn't try the first email again: it would go to all of them once more.
+- **An email of their own that nobody takes is over with its entry,** "Failed", when it is their address that is turned
+  down: a stranger may have typed that into a form, and the queue would keep the email and its files among the failed jobs
+  for good. It is tried for a minute and a half. When no connection works, it is a failed job like any other.
 - **A mail with an option that the connection's service doesn't read isn't sent through it.** A package tells its own mailer
   about a mail with a transport option, and it may be what keeps the mail from the person it is addressed to. Resend reads
   `Template` and `Topic`. Of one that is a mere note the application says so, with `app.mailer().ignores::<Campaign>()`.
@@ -176,8 +179,8 @@ Of several codes or private mails that wait the newest goes first, and one addre
 wait, the page that has the most loses one.
 
 When a service says that it was asked too often, all but the codes rest for a second and are then tried again, an ordinary
-mail for up to five seconds. One other mail asks meanwhile, since a service may say so of a single address. When that one goes, the
-rest is over.
+mail for up to five seconds. One other mail asks meanwhile, since a service may say so of a single address, and one more
+for each second that it hears nothing. When it goes, the rest is over.
 
 A mail waits for a place for half of its time at most. Then it is the backup's turn, or the queue's. An ordinary one waits
 for up to fifteen seconds at its last connection. **What comes in bursts belongs into the queue:** `mail::to(..).queue(..)`.
