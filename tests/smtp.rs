@@ -539,6 +539,77 @@ async fn an_address_at_which_a_server_ends_the_call_is_left_to_the_end() -> lara
     .await
 }
 
+/// A no for good is one tomorrow, too. The queue would ask again for a mail that a stranger's wrong address is on, and
+/// keep it with its files.
+#[laravel::test]
+async fn whom_a_server_takes_nothing_for_ever_gets_no_mail_later() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office)
+        .with_env("QUEUE_CONNECTION", "database")
+        .create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        for (answer, later) in [
+            ("550 5.1.1 nobody is there", 0),
+            ("550 no such user", 0),
+            ("554 5.7.1 not from you", 0),
+            ("450 4.1.2 there is no such domain", 1),
+        ] {
+            {
+                let mut state = office.state();
+                state.not_yet = [("stranger@example.test", 99)].into();
+                state.answers = [("EARLY", answer)].into();
+            }
+            mail::to("shop@example.test")
+                .cc("stranger@example.test")
+                .send(note("A question"))
+                .await?;
+            assert_eq!(whom(&office), ["shop@example.test"], "{answer}");
+            assert_eq!(entries().await?.pop().unwrap().status, "partly", "{answer}");
+            assert_eq!(rows("jobs").await?, later, "{answer}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A server that ends each call after a few of them says nothing about whoever was next. Where mails go at once, no
+/// queue would bring it to them later.
+#[laravel::test]
+async fn everybody_gets_the_mail_from_a_server_that_hangs_up_after_a_few() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office)
+        .with_env("QUEUE_CONNECTION", "sync")
+        .create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        for last in ["421 4.5.3 enough for one call\r\n", ""] {
+            for (most, many) in [(1, 10), (2, 10), (2, 40), (3, 60)] {
+                office.state().hangs_up_after = Some((most, last));
+                mail::to(some(many)).send(note("To many")).await?;
+                assert_eq!(whom(&office), some(many), "{most} in a call, {last:?}");
+                assert_eq!(entries().await?.pop().unwrap().status, "sent");
+            }
+            // One at whom it ends each call is still left out, and nobody else.
+            {
+                let mut state = office.state();
+                state.hangs_up_after = Some((1, last));
+                state.ends_at = [("stranger@example.test", last)].into();
+            }
+            let to = [vec!["stranger@example.test".to_owned()], some(6)].concat();
+            mail::to(to).send(note("To many")).await?;
+            assert_eq!(whom(&office), some(6), "{last:?}");
+            office.state().ends_at.clear();
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// However many addresses of a list are wrong, whoever is there gets the mail, as long as there is time. What one server
 /// said of them the next is asked about last.
 #[laravel::test]

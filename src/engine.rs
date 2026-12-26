@@ -17,7 +17,7 @@ use crate::letter::Letter;
 use crate::log::{self, Before, Outcome, Status};
 use crate::notice;
 use crate::own;
-use crate::rest::{self, Later};
+use crate::rest::{self, Later, RestOf};
 use crate::secret;
 use crate::service::{End, Failure, Mailer, Offered, Settings};
 use crate::store::{self, Choices, Connection, State};
@@ -419,6 +419,16 @@ async fn through(
     };
     unsaid.over();
     let before = log::write(email, choices, outcome, place, ahead).await;
+
+    let is_refused = tried.iter().all(|(_, failure)| failure.end() == End::Refused);
+    if letter.whom.is_turned_down() && RestOf::is_over(email, is_refused) {
+        tracing::warn!(
+            mail = email.id(),
+            "Email: no connection takes the addresses of a mail for those whom an earlier one didn't come to, so it \
+             isn't tried again"
+        );
+        return Ok(SentMessage::default());
+    }
 
     // Where nobody can tell what an earlier try came to, there is no other one.
     Err(Unsent::of(tried, may_come_twice && before != Before::Here))

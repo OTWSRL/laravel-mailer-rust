@@ -228,6 +228,8 @@ pub struct Failure {
     /// Whether it is so for this mail alone, as far as anybody can tell.
     is_its_own: bool,
     is_repeatable: bool,
+    /// Whether this service will say the same another time, while the next one may take the mail.
+    is_its_last_word: bool,
     why: String,
     /// Whether the reason ends with a number in brackets.
     is_numbered: bool,
@@ -310,6 +312,7 @@ impl Failure {
             is_busy: false,
             is_its_own: false,
             is_repeatable: false,
+            is_its_last_word: false,
             why: cleaned(why.as_ref()),
             is_numbered: false,
             said: None,
@@ -371,6 +374,7 @@ impl Failure {
     pub(crate) const fn for_now(mut self) -> Self {
         if matches!(self.end, End::Refused) {
             self.end = End::NotNow;
+            self.is_its_last_word = true;
         }
 
         self
@@ -382,6 +386,16 @@ impl Failure {
             End::NotKnown => Self::not_now("It wasn't asked about this address any more."),
             _ => self,
         }
+    }
+
+    /// Whether it makes sense to ask the same service another time.
+    pub(crate) const fn may_change(&self) -> bool {
+        matches!(self.end, End::NotNow) && !self.is_its_last_word
+    }
+
+    /// Whether it is about this mail or its address, as far as anybody can tell.
+    pub(crate) const fn is_its_own(&self) -> bool {
+        self.is_its_own || matches!(self.end, End::Refused)
     }
 
     /// Whether the service only had too much to do at that moment.

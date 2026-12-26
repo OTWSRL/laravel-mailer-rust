@@ -346,10 +346,12 @@ struct Way<'a> {
     sure: usize,
     /// Whom it took nothing for yet, and why.
     waiting: Vec<(Address, Failure)>,
-    /// At whose address it ended a call, and for nothing that came before in it. They are asked about once more, after
-    /// all the others.
+    /// At whose address it ended a call, and for nothing that it turned down before in it. They are asked about again
+    /// after all the others.
     aside: Vec<Address>,
     is_their_turn: bool,
+    /// How many addresses it was asked about in this call.
+    asked: usize,
     /// Whether it turned an address down for good in this call.
     turned_down: bool,
     /// Whom it takes nothing for.
@@ -372,6 +374,7 @@ impl<'a> Way<'a> {
             waiting: Vec::new(),
             aside: Vec::new(),
             is_their_turn: false,
+            asked: 0,
             turned_down: false,
             left_out: Vec::new(),
             reached: 0,
@@ -391,7 +394,8 @@ impl<'a> Way<'a> {
         }
         let address = self.rest.remove(0);
         self.mail.letter.whom.doubts(&named(&address));
-        if self.is_their_turn {
+        // It ends a call for this one only where it wasn't asked about anybody before: it may take a few in each.
+        if self.is_their_turn && self.asked == 1 {
             self.missed(address, why, false);
         } else {
             self.aside.push(address);
@@ -491,7 +495,7 @@ async fn deliver(
 /// Says everything a mail server is told in one call, one thing after the other. Each step says for
 /// itself what it means when it fails: up to the mail's own text nothing was handed over.
 async fn a_call(server: &Server, addresses: &[std::net::SocketAddr], way: &mut Way<'_>) -> Result<(), Failure> {
-    way.turned_down = false;
+    (way.asked, way.turned_down) = (0, false);
     // Who is calling, by a name that is this site's own.
     let hello = ClientId::Domain(way.mail.from.domain().to_owned());
     let from_the_start = match server.encryption {
@@ -571,6 +575,7 @@ async fn a_round(smtp: &mut AsyncSmtpConnection, options: &[MailParameter], way:
     let sure = std::mem::take(&mut way.sure);
     let mut taken = Vec::new();
     while let Some(address) = way.rest.first().cloned() {
+        way.asked += 1;
         let ended = match smtp.command(Rcpt::new(address.clone(), Vec::new())).await {
             Ok(answer) if is_yes(&answer) => {
                 taken.push(address);
@@ -689,9 +694,9 @@ fn at_an_address(error: &Error) -> Failure {
             End::Refused,
             format!("The mail server doesn't take this address (SMTP {code}, 5.1.{detail})."),
         ),
-        (Some(code @ 500..), _) => {
-            Failure::not_now("The mail server doesn't take this address.").numbered("SMTP", code)
-        }
+        (Some(code @ 500..), _) => Failure::refused("The mail server doesn't take this address.")
+            .numbered("SMTP", code)
+            .for_now(),
         _ => return before_the_mail(error).about_this_mail(),
     };
 

@@ -64,6 +64,8 @@ pub struct Office {
     pub nobody: Vec<String>,
     /// How many recipients it takes in one call, and what it says to a mail after them.
     pub in_a_call: Option<(usize, &'static str)>,
+    /// How many recipients it takes in one call, and with what words it ends the call at the next one.
+    pub hangs_up_after: Option<(usize, &'static str)>,
     /// The addresses it takes nothing for as often as it says there.
     pub not_yet: HashMap<&'static str, usize>,
     /// The addresses it ends the call at, with these words or without a word.
@@ -285,6 +287,8 @@ impl Talk {
                 "RCPT" => {
                     let to = between(&line);
                     let last = held(&self.office).ends_at.get(to.as_str()).copied();
+                    let too_many = held(&self.office).hangs_up_after;
+                    let last = last.or(too_many.filter(|(most, _)| self.so_far >= *most).map(|(_, last)| last));
                     if let Some(last) = last {
                         let _ = stream.write_all(last.as_bytes()).await;
                         return None;

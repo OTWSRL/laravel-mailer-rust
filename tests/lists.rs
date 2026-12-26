@@ -343,6 +343,80 @@ async fn whoever_stands_on_a_mail_twice_has_it_once() -> laravel::Result<()> {
     .await
 }
 
+fn not_the_stranger(_: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+    let addresses: Vec<&Address> = letter.recipients().collect();
+    carried().to.push(names(&addresses));
+    let is_strange = |one: &&&Address| one.email() == "stranger@example.test";
+    let why = match carried().way {
+        0 => Failure::not_now("Its server says nothing."),
+        1 => Failure::refused("Nobody is there."),
+        _ => Failure::not_now("The pigeons are away."),
+    };
+    match addresses.iter().find(is_strange) {
+        Some(stranger) if addresses.len() > 1 => letter.left_out(stranger, &why),
+        // The first says it of the address, and the third of itself.
+        Some(stranger) if carried().way == 0 => {
+            letter.left_out(stranger, &why);
+            return Err(why);
+        }
+        Some(_) => return Err(why),
+        None => {}
+    }
+
+    Ok(SentMessage::default())
+}
+
+/// Whoever types a wrong address into a form gets a copy of nothing. Its mail and its file must not stay with the failed
+/// jobs, which nothing deletes.
+#[laravel::test]
+async fn a_mail_for_an_address_that_nobody_takes_is_over_with_its_entry() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    world.state().answer = Some(not_the_stranger);
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    app.scope(async || choose(Some(loft("Coop").await?), None).await)
+        .await?;
+    // How often the later mail is tried, and whether it is a failed job then: when it is about the address, and when the
+    // service is away, which whoever runs the site has to know of.
+    for (way, (tries, failed)) in [(3, 0), (0, 0), (3, 1)].into_iter().enumerate() {
+        app.scope(async || {
+            carried().way = way;
+            carried().to.clear();
+            db::table("mailer_log").delete().await?;
+            mail::to("shop@example.test")
+                .cc("stranger@example.test")
+                .send(note("A question").attach(Attachment::from_bytes("a file", "file.txt")))
+                .await
+                .map(drop)
+        })
+        .await?;
+        for seconds in [16, 11, 61, 200, 200] {
+            app.travel(seconds.seconds());
+            app.command("queue:work --stop-when-empty").await;
+        }
+        app.scope(async || {
+            assert_eq!(brought().len(), 1 + tries, "{way}");
+            assert_eq!((rows("jobs").await?, rows("failed_jobs").await?), (0, failed), "{way}");
+            let all = entries().await?;
+            let status: Vec<&str> = all.iter().map(|one| one.status.as_str()).collect();
+            assert_eq!(
+                status,
+                if tries == 0 {
+                    vec!["partly"]
+                } else {
+                    vec!["partly", "failed"]
+                },
+                "{way}"
+            );
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
 /// Whoever is without a mail that others have gets it later, as a mail that says the same and is for them alone.
 #[laravel::test]
 async fn whoever_is_left_gets_the_mail_later_as_one_of_their_own() -> laravel::Result<()> {

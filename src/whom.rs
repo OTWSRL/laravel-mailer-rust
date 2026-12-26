@@ -45,8 +45,10 @@ struct Delivery {
     without: Option<Without>,
     /// Whether a connection couldn't tell what became of it.
     may_have_it: bool,
-    /// Whether one said that it didn't go now.
+    /// Whether one may take it another time.
     may_go_later: bool,
+    /// Whether one took nothing for this address, where it is no word about the site or the service.
+    is_turned_down: bool,
     /// How often a service turned this one down by itself. Whoever has the most is asked about last.
     turned_down: u32,
 }
@@ -166,6 +168,7 @@ impl Whom {
                         without: None,
                         may_have_it: false,
                         may_go_later: false,
+                        is_turned_down: false,
                         turned_down: 0,
                     });
 
@@ -358,6 +361,7 @@ impl Whom {
             let by_itself = said.left_out.remove(&at);
             let is_without = said.others.as_ref().is_none_or(|others| others.contains(&at));
             let is_refused = by_itself.as_ref().is_some_and(|why| why.end() == End::Refused);
+            self.all[at].is_turned_down |= by_itself.is_some();
             let why = by_itself.or_else(|| {
                 let was_handed = said.handed.as_ref().is_none_or(|handed| handed.contains(&at));
 
@@ -409,7 +413,8 @@ impl Whom {
     fn goes_without(&mut self, at: usize, why: Failure, is_refused: bool) {
         let one = &mut self.all[at];
         one.may_have_it |= why.end() == End::NotKnown;
-        one.may_go_later |= why.end() == End::NotNow;
+        one.may_go_later |= why.may_change();
+        one.is_turned_down |= why.is_its_own();
         one.without = Some(Without {
             by: self.by.clone(),
             turn: self.turn,
@@ -433,6 +438,13 @@ impl Whom {
             })
         })
         .collect()
+    }
+
+    /// Whether a connection turned down each address that is without the mail, and may have it nowhere.
+    pub(crate) fn is_turned_down(&self) -> bool {
+        let mut left = self.all.iter().filter(|one| !one.has_it);
+
+        left.all(|one| one.is_turned_down && !one.may_have_it)
     }
 
     /// Those who don't have the mail for certain, and may get it another time.
