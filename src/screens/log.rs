@@ -269,9 +269,11 @@ impl<U: AdminUser> Log<U> {
         );
 
         match sent {
-            Ok(_) => Ok(Answer::done(
-                "It was sent again. That has an entry of its own in the log.",
-            )),
+            Ok(_) => Ok(Answer::done(if choices.keeps_log {
+                "It was sent again. That has an entry of its own in the log."
+            } else {
+                "It was sent again."
+            })),
             Err(error) => refused(match error.downcast_ref::<Unsent>() {
                 Some(unsent) => format!("It wasn't sent. {}", unsent.told()),
                 None => {

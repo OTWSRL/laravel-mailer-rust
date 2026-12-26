@@ -1508,8 +1508,10 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
         })
         .create();
     app.scope(async || {
-        // The tests of this file write into one log, and none beside this has a second person who sends.
-        account("Eve", "editor").await?;
+        // The tests of this file write into one log, and none beside this has a ninth person who sends.
+        for name in ["Cy", "Dee", "Eve", "Fay", "Gus", "Hal", "Ivy", "Jo"] {
+            account(name, "editor").await?;
+        }
         let ada = account("Ada", "administrator").await?;
         some_mails(&world).await?;
         laravel::mail::to("ada@example.test")
@@ -1539,10 +1541,16 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
         );
         assert!(!bill.contains("Send again"), "{bill}");
         // What a browser adds to the press counts for nothing.
-        browser
+        let answer = browser
             .press(&path(0), "again", json!({ "to": "eve@example.test" }))
-            .await
-            .assert_ok();
+            .await;
+        answer.assert_ok();
+        assert!(
+            answer
+                .json()
+                .to_string()
+                .contains("It was sent again. That has an entry")
+        );
         let arrived = world.arrived();
         assert_eq!(
             (arrived.len(), arrived[0].to.as_slice(), arrived[0].cc.as_slice()),
@@ -1580,6 +1588,14 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
             "{told}"
         );
         assert!(!told.contains("whistle of"), "{told}");
+
+        world.loft("Coop", Mood::Well);
+        settings(values! { keeps_log: false }).await?;
+        app.travel(1.minutes());
+        let answer = browser.press(&path(0), "again", json!({})).await;
+        answer.assert_ok();
+        let said = answer.json().to_string();
+        assert!(said.contains("It was sent again.") && !said.contains("entry"), "{said}");
 
         Ok(())
     })
