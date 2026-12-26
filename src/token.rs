@@ -97,13 +97,30 @@ const DOORS: [&str; 19] = [
     "verify",
 ];
 
+/// Such words where one of them is the whole place: `/code/48213`, and no `/code-of-conduct/en`.
+const DOORS_ALONE: [&str; 11] = [
+    "accept", "access", "code", "enter", "key", "otp", "register", "secret", "session", "sign-up", "signup",
+];
+
+/// The most words a door is written with. What has more is a title: `how-to-reset-your-password`.
+const WORDS_OF_A_DOOR: usize = 4;
+
+/// Pages behind a door that everybody has.
+const PAGES: [&str; 14] = [
+    "change", "comments", "contact", "edit", "email", "faq", "forgot", "help", "index", "new", "now", "settings",
+    "success", "support",
+];
+
 /// What in HTML leads somewhere: an address stands behind it, however short.
 const LEADS: [&str; 5] = ["href", "src", "action", "formaction", "url"];
 
 /// Files a page is made of. Their addresses often end in the time they were last changed, `?v=1613724589`.
 const PARTS_OF_A_PAGE: [&str; 7] = [".css", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"];
 
-/// What an address in a mail ends at, beside a space.
+/// Pictures that a mail holds itself.
+const PICTURES: [&str; 5] = ["gif", "jpeg", "jpg", "png", "webp"];
+
+/// What an address in a mail ends at, beside a space, where it doesn't say itself where it ends.
 const ENDS: [char; 10] = ['"', '\'', '<', '>', '(', ')', '`', '{', '}', ';'];
 
 /// Lengths in a style, such as the `12px/1.5em` of a font.
@@ -120,7 +137,7 @@ pub(crate) fn is_in(content: &str, own: &str) -> bool {
 
     content
         .split(|letter: char| !(letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_')))
-        .any(|run| run.len() >= LONG && !run.split(['-', '_']).all(is_plain))
+        .any(|run| run.len() >= LONG && !run.split(['-', '_']).all(|word| is_plain(word) || is_size(word)))
         || links(&content).any(|link| carries(link, own))
 }
 
@@ -151,10 +168,11 @@ fn links(content: &str) -> impl Iterator<Item = &str> {
         })
 }
 
-/// `content` as its reader's program reads it: the letters that HTML and addresses write as
-/// numbers are letters again, and what the standards write is left out.
+/// `content` as its reader's program reads it: an address goes on to where it ends there, the letters that HTML
+/// and addresses write as numbers are letters again, and what the standards write is left out.
 fn read(content: &str) -> String {
-    let mut content = without_closing_tags(content);
+    let content = with_whole_values(&without_pictures(content));
+    let mut content = without_closing_tags(&content);
     for standard in STANDARDS {
         if content.contains(standard) {
             content = Cow::Owned(content.replace(standard, " "));
@@ -170,7 +188,112 @@ fn read(content: &str) -> String {
         read = again;
     }
 
+    with_whole_addresses(&read)
+}
+
+/// `address` in one piece: with `~` for what would end one that stands in a text.
+fn in_one_piece(address: &str) -> impl Iterator<Item = char> {
+    let ends = |letter: char| letter.is_whitespace() || ENDS.contains(&letter);
+
+    address
+        .chars()
+        .map(move |letter| if ends(letter) { '~' } else { letter })
+}
+
+/// `content` with the values that lead somewhere in one piece each. A program that reads HTML goes on to the
+/// quote a value began with, over every space and sign in it, and leaves its tabs and line ends out.
+fn with_whole_values(content: &str) -> String {
+    let mut read = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(at) = rest.find('=') {
+        let (before, after) = (&rest[..at], &rest[at + 1..]);
+        let name = before.trim_end();
+        let name = &name[name
+            .trim_end_matches(|letter: char| letter.is_ascii_alphanumeric())
+            .len()..];
+        read.push_str(&rest[..=at]);
+        rest = after;
+        if !LEADS.iter().any(|one| name.eq_ignore_ascii_case(one)) {
+            continue;
+        }
+        let value = after.trim_start();
+        let (value, next) = match value.chars().next() {
+            Some(quote @ ('"' | '\'')) => value[1..].split_once(quote).unwrap_or((&value[1..], "")),
+            _ => value.split_at(
+                value
+                    .find(|letter: char| letter.is_whitespace() || letter == '>')
+                    .unwrap_or(value.len()),
+            ),
+        };
+        let value = entities(value).replace(['\t', '\r', '\n'], "");
+        read.push('"');
+        read.extend(in_one_piece(&value));
+        read.push('"');
+        rest = next;
+    }
+    read.push_str(rest);
+
     read
+}
+
+/// `content` with the addresses in its text in one piece each: a mail program makes a link of all of it, up to a
+/// space, to a sign that no address holds, or to the other half of what the address stands in.
+fn with_whole_addresses(content: &str) -> String {
+    let mut read = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(at) = rest.find("://") {
+        let before = &rest[..at];
+        let scheme = before
+            .trim_end_matches(|letter: char| letter.is_ascii_alphabetic())
+            .len();
+        let half = match before[..scheme].chars().next_back() {
+            Some('(') => ')',
+            Some('[') => ']',
+            Some('{') => '}',
+            Some('\'') => '\'',
+            _ => '"',
+        };
+        let address = &rest[scheme..];
+        let end = address
+            .find(|letter: char| letter.is_whitespace() || matches!(letter, '"' | '<' | '>' | '`') || letter == half)
+            .unwrap_or(address.len());
+        read.push_str(&before[..scheme]);
+        read.extend(in_one_piece(&address[..end]));
+        rest = &address[end..];
+    }
+    read.push_str(rest);
+
+    read
+}
+
+/// `content` without the pictures it holds itself, which are long and say nothing.
+fn without_pictures(content: &str) -> Cow<'_, str> {
+    const BEGINS: &str = "data:image/";
+    if !content.contains(BEGINS) {
+        return Cow::Borrowed(content);
+    }
+    let is_of_one = |letter: char| letter.is_ascii_alphanumeric() || matches!(letter, '+' | '/' | '=');
+    let mut read = String::new();
+    let mut parts = content.split(BEGINS);
+    read.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let data = part
+            .split_once(";base64,")
+            .filter(|(kind, _)| PICTURES.contains(kind))
+            .map(|(_, data)| data.trim_start_matches(is_of_one));
+        match data {
+            Some(after) => {
+                read.push_str("picture");
+                read.push_str(after);
+            }
+            None => {
+                read.push_str(BEGINS);
+                read.push_str(part);
+            }
+        }
+    }
+
+    Cow::Owned(read)
 }
 
 /// `content` without the ends of its elements: `</h1>` leads nowhere, and looks like the address
@@ -357,20 +480,12 @@ fn carries(chunk: &str, own: &str) -> bool {
         return true;
     }
 
-    let path = rest.split(['?', '#']).next().unwrap_or_default();
-    let is_part_of_a_page = PARTS_OF_A_PAGE.iter().any(|end| path.ends_with(end));
-    let mut steps = path.split(['/', '\\']).filter(|step| !step.is_empty());
-    let mut was_door = false;
-    if steps.any(|step| {
-        let is_door = is_door(step);
-        let is_behind = was_door && !is_door;
-        was_door = is_door;
-
-        is_behind
-    }) {
+    if is_behind_a_door(rest) {
         return true;
     }
 
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let is_part_of_a_page = PARTS_OF_A_PAGE.iter().any(|end| path.ends_with(end));
     rest.split(['/', '\\', '?', '&', '#', ',', '|']).any(|part| {
         if is_part_of_a_page && is_version(part) {
             return false;
@@ -383,15 +498,40 @@ fn carries(chunk: &str, own: &str) -> bool {
             || is_code(part)
             || !part
                 .split(|letter: char| !letter.is_alphanumeric())
-                .all(|word| is_plain(word) || is_length(word))
+                .all(|word| is_plain(word) || is_length(word) || (is_part_of_a_page && is_size(word)))
     })
 }
 
-/// Whether `step`, one of the names between the strokes of an address, is a door: `login`, `reset-password`.
-fn is_door(step: &str) -> bool {
-    let step = step.to_ascii_lowercase();
+/// Whether something stands behind a door in `rest`, an address without its host: a step of the path, or what the
+/// query or the end of the address says without a name.
+fn is_behind_a_door(rest: &str) -> bool {
+    let mut was_door = false;
 
-    DOORS.contains(&step.as_str()) || step.split(['-', '_', '.']).any(|word| DOORS.contains(&word))
+    rest.split(['/', '\\', '?', '&', '#', ':', '~'])
+        .filter(|step| !step.is_empty() && !step.contains('='))
+        .any(|step| {
+            if is_door(step) {
+                was_door = true;
+                return false;
+            }
+            // A language or a country is written with two letters.
+            let is_page = PAGES.iter().any(|page| step.eq_ignore_ascii_case(page))
+                || (step.len() <= 2 && step.bytes().all(|byte| byte.is_ascii_alphabetic()));
+
+            was_door && !is_page
+        })
+}
+
+/// Whether `step`, one of the names between the strokes of an address, is a door: `login`, `reset-password`,
+/// `verifyEmail`.
+fn is_door(step: &str) -> bool {
+    let words = words_of(step);
+    let words: Vec<&str> = words.split_whitespace().collect();
+    let is_whole = |doors: &[&str]| doors.iter().any(|door| step.eq_ignore_ascii_case(door));
+
+    is_whole(&DOORS)
+        || is_whole(&DOORS_ALONE)
+        || (words.len() <= WORDS_OF_A_DOOR && words.iter().any(|word| DOORS.contains(word)))
 }
 
 /// Whether `part` is when a file was changed last, or its number: `v=1613724589`.
@@ -406,9 +546,19 @@ fn is_version(part: &str) -> bool {
 /// Whether `name`, the name of a value in an address, says that the value is a token. A name of
 /// several words says it with any of them: `reset_password_token`, `accessToken`.
 fn is_telling(name: &str) -> bool {
+    TELLING.contains(&name.to_ascii_lowercase().as_str())
+        || words_of(name).split_whitespace().any(|word| TELLING.contains(&word))
+}
+
+/// The words of `name` in small letters, with spaces between them: `reset_password_token`, `accessToken`,
+/// `HTMLToken`.
+fn words_of(name: &str) -> String {
     let mut words = String::with_capacity(name.len() + 4);
-    for letter in name.chars() {
-        if letter.is_ascii_uppercase() {
+    let mut before = None;
+    let mut letters = name.chars().peekable();
+    while let Some(letter) = letters.next() {
+        let begins = |other: Option<char>| other.is_some_and(|other| other.is_ascii_lowercase());
+        if letter.is_ascii_uppercase() && (begins(before) || begins(letters.peek().copied())) {
             words.push(' ');
         }
         words.push(if letter.is_ascii_alphanumeric() {
@@ -416,9 +566,10 @@ fn is_telling(name: &str) -> bool {
         } else {
             ' '
         });
+        before = Some(letter);
     }
 
-    TELLING.contains(&name.to_ascii_lowercase().as_str()) || words.split(' ').any(|word| TELLING.contains(&word))
+    words
 }
 
 /// `subject` with `…` in the place of what may be a code: six digits or more, whatever signs and
@@ -695,6 +846,16 @@ fn is_plain_label(label: &str) -> bool {
     })
 }
 
+/// Whether `word` is how large a picture is: `1024x683`, `600x`.
+fn is_size(word: &str) -> bool {
+    word.split_once('x').is_some_and(|(width, height)| {
+        !width.is_empty()
+            && [width, height]
+                .iter()
+                .all(|side| side.len() <= 4 && side.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
 fn is_length(word: &str) -> bool {
     // `logo@2x.png` is a picture for a fine screen.
     if matches!(word, "2x" | "3x") {
@@ -756,6 +917,23 @@ mod tests {
             "https://example.com/login?name=Ada%20Lovelace&code=482913".to_owned(),
             "https://example.com/login?name=O%27Hara&token=welcome".to_owned(),
             "<a href='https://example.com/login?name=%22Ada%22%3Bx&amp;code=48213'>".to_owned(),
+            // Nor does what nobody escaped: a program that reads HTML goes on to the quote the address began with.
+            "<a href=\"https://example.com/in?name=O'Hara&token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/in?name=Ada Lovelace&code=4829\">".to_owned(),
+            "<a href=\"https://example.com/in?n=(Ada)&token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/in?n={x}&token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/in?n=<Ada>&token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/in?a=1;token=k3j9x2q7\">".to_owned(),
+            "<a href='https://example.com/in?n=\"Ada\"&token=k3j9x2q7'>".to_owned(),
+            "<a href = 'https://example.com/welcome to us/k3j9x2q7'>".to_owned(),
+            "<a href=https://example.com/in?n='x'&token=k3j9x2q7>".to_owned(),
+            "<a href=\"https://example.com/in?n=&#39;x&#39;&token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/a\n?token=k3j9x2q7\">".to_owned(),
+            "<a href=\"https://example.com/in?to&#9;ken=welcome\">".to_owned(),
+            "<img src=\"https://example.com/a b&code=4829\">".to_owned(),
+            "<a href=\"https://example.com/in?n=O'Hara&token=k3j9x2q7".to_owned(),
+            "See https://example.com/in?name=(Ada)&token=k3j9x2q7 today".to_owned(),
+            "See https://example.com/in?name=O'Hara;token=k3j9x2q7 today".to_owned(),
             // And what stands in front of an address inside an address is one.
             "example.com/login/k3j9x2q7?next=https://example.com/".to_owned(),
             "/login/k3j9x2q7?next=https://example.com/".to_owned(),
@@ -769,6 +947,26 @@ mod tests {
             "https://example.com/en/reset-password/welcome".to_owned(),
             "https://example.com/Invite/QWKZPLMTXV?lang=en".to_owned(),
             "/verify/20261225".to_owned(),
+            // However the door is written, and by whatever sign the key hangs on it.
+            "https://example.com/#/login/kqzvxjwbplmr".to_owned(),
+            "https://example.com/app#/invite/48213".to_owned(),
+            "https://example.com/login?kqzvxjwbplmr".to_owned(),
+            "https://example.com/login.php?48213".to_owned(),
+            "https://example.com/login#kqzvxjwbplmr".to_owned(),
+            "https://example.com/login;kqzvxjwbplmr".to_owned(),
+            "https://example.com/login:kqzvxjwbplmr".to_owned(),
+            "https://example.com/?go=/login/48213".to_owned(),
+            "https://example.com/resetPassword/kqzvxjwbplmr".to_owned(),
+            "https://example.com/magicLink/kqzvxjwbplmr".to_owned(),
+            "https://example.com/RESET-PASSWORD/kqzvxjwbplmr".to_owned(),
+            "https://example.com/in?HTMLToken=welcome".to_owned(),
+            "https://example.com/in?X_TOKEN=welcome".to_owned(),
+            "https://example.com/accept/kqzvxjwbplmr".to_owned(),
+            "https://example.com/register/kqzvxjwbplmr".to_owned(),
+            "https://example.com/sign-up/kqzvxjwbplmr".to_owned(),
+            "https://example.com/otp/48213".to_owned(),
+            "https://example.com/session/kqzvxjwbplmr".to_owned(),
+            "https://example.com/login/help/48213".to_owned(),
             // In every way HTML has to name an address.
             "<a href=k3j9x2q7>".to_owned(),
             "<a href = \"k3j9x2q7\">".to_owned(),
@@ -816,6 +1014,16 @@ mod tests {
             "https://example.com/sale?utm_source=newsletter&utm_medium=email&utm_campaign=winter2026",
             "<a href=\"tel:+44-20-7946-0958\">Call us</a>",
             "Sign in at https://example.com/auth/login or https://example.com/login?lang=en",
+            // A page about a door, and a page behind one that everybody has.
+            "https://example.com/blog/how-to-reset-your-password/comments",
+            "https://example.com/account/password/change",
+            "https://example.com/login/help?lang=en",
+            "https://example.com/join/us",
+            "(See https://example.com/shop; it's open.) Don't miss <a href='https://example.com/a'>it</a>;",
+            "<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk\">",
+            "<img src=\"https://pictures.example.com/2026/12/photo-1024x683.jpg\">",
+            "<style>@media(max-width:600px){.a{background:url(https://example.com/x.png);color:#334455}}</style>",
+            "<style>.a{background:url('https://example.com/x.png');color:#334455}</style>",
         ] {
             assert!(!is_in(mail, "127.0.0.1"), "{mail}");
         }
