@@ -420,6 +420,47 @@ fn with_the_key(site: laravel::foundation::ApplicationBuilder) -> laravel::found
     site.with_env("APP_KEY", "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=")
 }
 
+/// Two copies look at the same moment, and the way takes a second for each: whoever one of them tells, the other
+/// passes over, though it read of them before.
+#[laravel::test]
+async fn two_copies_bring_a_word_once() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "one_word", with_the_key).await;
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        for name in ["Bo", "Cy"] {
+            account(name, "administrator").await?;
+        }
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        for name in ["Coop", "Barn"] {
+            world.loft(name, Mood::Later);
+        }
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        assert_eq!(at_rest(&world).await, 6);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    drop(app);
+
+    for name in ["Coop", "Barn"] {
+        world.loft(name, Mood::Crowded);
+    }
+    let (one, other) = (
+        another(&world, "one_word", with_the_key),
+        another(&world, "one_word", with_the_key),
+    );
+    one.travel(2.minutes());
+    other.travel(2.minutes());
+    tokio::join!(clean(&one), clean(&other));
+    let told: Vec<String> = words(&world).into_iter().map(|(_, to)| to).collect();
+    assert_eq!(told, ["ada@example.test", "bo@example.test", "cy@example.test"]);
+
+    Ok(())
+}
+
 /// The word is written down with the change. Whichever copy of the application is there brings it.
 #[laravel::test]
 async fn a_word_outlives_the_copy_that_owed_it() -> laravel::Result<()> {
