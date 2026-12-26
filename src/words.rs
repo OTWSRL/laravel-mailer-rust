@@ -93,15 +93,14 @@ fn after_a_note(html: &str) -> Option<&str> {
         if let Some(after) = note.strip_prefix('>').or_else(|| note.strip_prefix("->")) {
             return Some(after);
         }
-        let end = |sign: &str| note.find(sign).map(|at| at + sign.len());
+        // Whichever sign comes first: to look for the one and then for the other reads the rest of the mail at each note.
+        let end = note.match_indices('-').find_map(|(at, _)| {
+            let end = &note[at..];
 
-        return Some(
-            end("-->")
-                .into_iter()
-                .chain(end("--!>"))
-                .min()
-                .map_or("", |at| &note[at..]),
-        );
+            end.strip_prefix("-->").or_else(|| end.strip_prefix("--!>"))
+        });
+
+        return Some(end.unwrap_or_default());
     }
     let is_one = html.starts_with("<!")
         || html.starts_with("<?")
@@ -299,6 +298,12 @@ mod tests {
         for piece in [
             "<",
             "<!--",
+            "<!-- -->",
+            "<!-- --!>",
+            "<!-->",
+            "<!x",
+            "<style>x</style>",
+            "<title></x>",
             "<style>",
             "</style",
             "<b title='",
