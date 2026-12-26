@@ -44,8 +44,8 @@ const ADDRESSES: u64 = 20;
 /// the queue's three tries and an entry that waits for the database it is five at most.
 const ON_ITS_WAY: i64 = 10;
 
-/// How far the clocks of two copies of the application may be apart, in minutes.
-const CLOCKS: i64 = 1;
+/// How far the clocks of two copies of the application may be apart, in seconds.
+const CLOCKS: i64 = 5;
 
 /// Whether this copy of the application is at it. Two copies at it do no harm, only the same work.
 #[derive(Debug, Default)]
@@ -248,6 +248,18 @@ struct Asked {
     created_at: Timestamp,
 }
 
+impl Asked {
+    /// Whether the mail with this id was written before the entries had to go. One that was written since is for
+    /// whoever has the address now, the same person again or another. The framework gives a mail an id that begins
+    /// with the time in milliseconds, and keeps it while the queue tries it again.
+    fn was_before(&self, mail: &str) -> bool {
+        let digits: String = mail.chars().filter(|one| *one != '-').take(12).collect();
+        let written = i64::from_str_radix(&digits, 16).ok();
+
+        written.is_none_or(|written| written <= (self.created_at + CLOCKS.seconds()).as_millisecond())
+    }
+}
+
 /// Those `which` holds for, twenty at a time.
 async fn asked(which: Condition) -> laravel::Result<Vec<Asked>> {
     db::table(FORGET)
@@ -260,32 +272,49 @@ async fn asked(which: Condition) -> laravel::Result<Vec<Asked>> {
         .await
 }
 
-/// Deletes the entries of the people who were deleted: at once, and ten minutes later once more those that
-/// were written since, by mails that were on their way.
+/// Deletes the entries of the people who were deleted: at once, and ten minutes later once more those of mails
+/// that were on their way. It is about those who were deleted before it began: the log's old entries wait for
+/// it, and people may be deleted one after the other.
 async fn forget_all() -> laravel::Result<u64> {
+    let over = now() - ON_ITS_WAY.minutes() - CLOCKS.seconds();
+    let last: Option<i64> = db::table(FORGET).use_write_connection().max("id").await?;
+    let there = || col("id").le(last.unwrap_or(0));
     let mut gone = 0;
     loop {
-        let new = asked(col("is_through").eq(false)).await?;
+        let new = asked(there() & col("is_through").eq(false)).await?;
         if new.is_empty() {
             break;
         }
-        gone += forget(new.iter().map(|one| one.address.as_str()), col("id").gt(0)).await?;
+        gone += forget(&new, col("id").gt(0), |_, _| true).await?;
         through(&new).update(values! { is_through: true }).await?;
     }
     loop {
-        let is_over = col("created_at").lt(now() - (ON_ITS_WAY + CLOCKS).minutes());
-        let old = asked(col("is_through").eq(true) & is_over).await?;
+        let old = asked(there() & col("is_through").eq(true) & col("created_at").lt(over)).await?;
         if old.is_empty() {
-            return Ok(gone);
+            break;
         }
-        for one in &old {
-            // And no later ones: somebody else may have the address by now, or the same person again.
-            let (first, last) = (one.created_at - CLOCKS.minutes(), one.created_at + ON_ITS_WAY.minutes());
-            let meanwhile = col("created_at").between(first, last);
-            gone += forget(std::iter::once(one.address.as_str()), meanwhile).await?;
+        // Those whose minutes run into one another are looked for together.
+        for those in old.chunk_by(|one, next| next.created_at <= one.created_at + ON_ITS_WAY.minutes()) {
+            let (Some(first), Some(last)) = (those.first(), those.last()) else {
+                continue;
+            };
+            let meanwhile = col("created_at").between(
+                first.created_at - CLOCKS.seconds(),
+                last.created_at + ON_ITS_WAY.minutes() + CLOCKS.seconds(),
+            );
+            gone += forget(those, meanwhile, Asked::was_before).await?;
         }
         through(&old).delete().await?;
     }
+    if gone > 0 {
+        // The address of whoever was deleted need not have been theirs, so somebody else may miss these.
+        tracing::info!(
+            entries = gone,
+            "Email: entries of the email log went with the people who were deleted"
+        );
+    }
+
+    Ok(gone)
 }
 
 fn through(asked: &[Asked]) -> Builder {
@@ -297,12 +326,19 @@ fn through(asked: &[Asked]) -> Builder {
 /// Deletes the entries that name `address`, for somebody who asks for it, and writes down that those of mails
 /// on their way to it go, too.
 pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
-    let address = as_sent(address);
+    let one = Asked {
+        id: 0,
+        address: as_sent(address),
+        created_at: now(),
+    };
     // Before the log is looked through, so that no mail falls between the two.
     let note: i64 = db::table(FORGET)
-        .insert_get_id(values! { address: address.as_str(), created_at: now() }, "id")
+        .insert_get_id(
+            values! { address: one.address.as_str(), created_at: one.created_at },
+            "id",
+        )
         .await?;
-    let gone = forget(std::iter::once(address.as_str()), col("id").gt(0)).await?;
+    let gone = forget(std::slice::from_ref(&one), col("id").gt(0), |_, _| true).await?;
     db::table(FORGET)
         .filter(col("id").eq(note))
         .update(values! { is_through: true })
@@ -311,35 +347,37 @@ pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
     Ok(gone)
 }
 
-/// Deletes the entries that name one of `addresses`, wherever they name it, of those `which` holds for.
+/// Deletes the entries that name the address of one of `asked`, wherever they name it, of those `which` holds
+/// for, when `goes` says so of the one and of the mail's id.
 ///
 /// The database finds them by its own collation, for which `ada@` and `áda@` may be one address, and
 /// the letters are compared here: nobody's entries go with somebody else's.
-async fn forget(addresses: impl Iterator<Item = &str>, which: Condition) -> laravel::Result<u64> {
+async fn forget(asked: &[Asked], which: Condition, goes: fn(&Asked, &str) -> bool) -> laravel::Result<u64> {
     #[derive(db::FromRow)]
     struct Named {
         id: i64,
+        mail: String,
         to_address: String,
         others: Option<String>,
     }
 
-    let addresses: BTreeSet<String> = addresses.map(as_sent).collect();
+    let addresses: BTreeSet<&str> = asked.iter().map(|one| one.address.as_str()).collect();
     if addresses.is_empty() {
         return Ok(0);
     }
     let named = db::any(addresses.iter().flat_map(|address| {
         [
             col("others").contains(format!(" {address}\n")),
-            col("to_address").eq(address.as_str()),
+            col("to_address").eq(*address),
         ]
     }));
-    let is_theirs = |entry: &Named| {
+    let has_to_go = |entry: &Named| {
         let others = entry.others.iter().flat_map(|lines| lines.lines());
 
         others
             .filter_map(|line| line.split_once(' ').map(|(_, address)| address))
             .chain([entry.to_address.as_str()])
-            .any(|address| addresses.contains(address))
+            .any(|address| asked.iter().any(|one| one.address == address && goes(one, &entry.mail)))
     };
 
     let those = || db::table(LOG).use_write_connection().filter(which.clone());
@@ -354,12 +392,12 @@ async fn forget(addresses: impl Iterator<Item = &str>, which: Condition) -> lara
         let found: Vec<Named> = those()
             .filter(col("id").between(from, to))
             .filter(named.clone())
-            .select(["id", "to_address", "others"])
+            .select(["id", "mail", "to_address", "others"])
             .get()
             .await?;
         let ids: Vec<i64> = found
             .iter()
-            .filter(|entry| is_theirs(entry))
+            .filter(|entry| has_to_go(entry))
             .map(|entry| entry.id)
             .collect();
         gone += log::delete(&ids).await?;
@@ -391,6 +429,31 @@ pub(crate) async fn goes_with<U: AdminUser>(event: Event<Deleted<U>>) -> laravel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clocks of two copies of the application are never quite the same.
+    #[test]
+    fn a_mail_was_before_when_its_number_says_so_or_nothing() {
+        let one = Asked {
+            id: 1,
+            address: "ada@example.test".to_owned(),
+            created_at: Timestamp::from_second(1_766_000_000).expect("a time"),
+        };
+        let written = |seconds: i64| {
+            let digits = format!("{:012x}", (1_766_000_000 + seconds) * 1_000);
+            format!("{}-{}-7abc-8def-0123456789ab", &digits[..8], &digits[8..])
+        };
+        for (mail, was_before) in [
+            (written(-86_400), true),
+            (written(0), true),
+            (written(5), true),
+            (written(6), false),
+            (written(86_400), false),
+            ("old-3-1".to_owned(), true),
+            (String::new(), true),
+        ] {
+            assert_eq!(one.was_before(&mail), was_before, "{mail}");
+        }
+    }
 
     #[test]
     fn whoever_asks_while_it_runs_gets_another_round() {

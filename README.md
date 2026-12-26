@@ -282,21 +282,26 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   with what it said. That holds when the application deletes them as a model, as the Users screen does; a mass deletion by
   a query tells nobody. For those, and for anybody else who asks: `cargo run -- mailer:forget ada@example.com`. An email
   that is on its way at that moment still gets its entry, and the first clean-up after ten minutes takes it.
+- **It goes by the address, not by whose it is.** Where people register without confirming their address, somebody can make
+  an account with another's and delete it, and the entries of that address are gone, emails to guests and copies to your
+  shop among them. The application's log says how many went. So let nobody delete an account of their own whose address
+  was never confirmed.
 - **What stays then until its days are over:** an email to an address they had before, unless you name that one too; an
-  email to somebody else that speaks of them, or that names them as its sender or for the answer; and one that is sent to
-  them after the deletion.
+  email to somebody else that speaks of them, or that names them as its sender or for the answer; and one that was written
+  more than five seconds after the deletion, to whoever has the address then: the same person, added again, or another.
 - **Mail that doesn't go through a connection isn't in it:** see [the table above](#what-goes-through-a-connection).
 - **A log that can't be written fails no mail.** A mail waits two seconds for its entry, which may take a minute more by
   itself, as long as those that wait fill no more than 16 MB. The application's log names a mail whose entry has to wait by
   its id, and says so again when it was never written. It names a mail, too, that was on its way when the application was
   ended: whoever stops one waits `SERVER_SHUTDOWN_TIMEOUT` for it, twenty seconds unless the application says another
   number, and an email can take fifty.
-- **What an email looked like** is drawn when somebody presses for it, by the admin's `Card::html`: nothing in it runs or is
-  fetched, and no link in it leads anywhere.
+- **What an email says in HTML** is there as a plain page, behind a button, and as the HTML it is, behind another: words,
+  headings, lists, tables and where the links lead, without colours, pictures and the rest of its looks. Nothing in it
+  runs or is fetched, and no link in it leads anywhere.
 - **Searching a large log is work for the whole database,** and so is a page more than a thousand emails back. Each copy of
   the application does two of these at once, and one at once for the same person. Of all other pages of the log it reads
-  three at once, since each counts the emails there are. The others wait up to ten seconds for their turn and are then told
-  to try again.
+  three at once, since each counts the emails there are. The others wait up to ten seconds for their turn, ten of one person
+  at the most, and are then told to try again.
 
 ## Who may do what
 

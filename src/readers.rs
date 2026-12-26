@@ -176,7 +176,8 @@ mod tests {
     async fn too_many_of_one_person_are_told_at_once_and_nobody_else_is() {
         let readers = Arc::new(Readers::default());
         let held = readers.place(1, true).await;
-        let waiting: Vec<_> = (0..WAITING)
+        // Ten, as the README says.
+        let waiting: Vec<_> = (0..10)
             .map(|_| {
                 let readers = Arc::clone(&readers);
                 tokio::spawn(async move { readers.place(1, true).await.is_some() })

@@ -1215,7 +1215,7 @@ async fn whoever_manages_nobody_sees_who_was_sent_a_mail_and_not_what() -> larav
         // What no reading of a mail finds: a link in plain words, a code of four, and a service that
         // repeats the subject in its reason.
         laravel::mail::to("ada@example.test")
-            .send(note("Your word is swordfish").html("<a href=\"https://example.test/enter/open-sesame\">Enter</a>"))
+            .send(note("Your word is swordfish").html("<a href=\"https://example.test/hello/open-sesame\">Enter</a>"))
             .await?;
         world.loft("Coop", Mood::Quotes);
         let _ = send("Say 4829 to enter").await;
@@ -1320,8 +1320,14 @@ async fn at_a_browser_that_was_left_open_no_email_is_read_without_the_password()
         assert!(browser.page(&entry).await.to_string().contains("739164"));
 
         app.travel(16.minutes());
+        // Edit User waits for the password in one tab. To look at the log in another doesn't change where that leads.
+        let user = format!("/admin/users/{}/edit", ada.id);
+        browser.send(app.get(&user)).await.assert_redirect_to("/admin/confirm");
         let mut said = browser.page(LOG).await.to_string();
-        assert!(said.contains("Show the subjects"), "{said}");
+        assert!(
+            said.contains("Show the subjects") && !said.contains("\"typed\""),
+            "{said}"
+        );
         assert!(list(&mut browser, &format!("{LOG}?s=4829")).await.is_empty());
         let page = browser.page(&entry).await.to_string();
         assert!(
@@ -1342,12 +1348,24 @@ async fn at_a_browser_that_was_left_open_no_email_is_read_without_the_password()
             assert!(!said.contains(secret), "{secret}: {said}");
         }
         assert_eq!(world.arrived().len(), 1);
+        let typed = browser
+            .send(app.post("/admin/confirm").form([("password", PASSWORD)]))
+            .await;
+        typed.assert_redirect_to(&user);
 
+        app.travel(16.minutes());
         let pressed = json!({ "action": "show", "values": {}, "password": format!("\"{PASSWORD}\"") });
         let answer = browser.send(app.post(&entry).json(pressed)).await;
         answer.assert_ok();
-        assert!(answer.text().contains("739164") && answer.text().contains("Send again"));
-        assert!(browser.page(LOG).await.to_string().contains("4829"), "for a while");
+        // The rest of a press may come long after its first line, and whoever began it may be nobody by then. So it
+        // shows nothing: the page is asked for once more, by whoever it is then.
+        assert_eq!(answer.json(), json!({ "leave": "" }));
+        let page = browser.page(&entry).await;
+        assert!(page.to_string().contains("739164") && page.to_string().contains("Send again"));
+        // It says how long that may stand, and so does the list.
+        assert!((890..=900).contains(&page["props"]["typed"].as_i64().unwrap()));
+        let page = browser.page(LOG).await;
+        assert!(page.to_string().contains("4829") && page["props"]["typed"].is_i64());
 
         Ok(())
     })

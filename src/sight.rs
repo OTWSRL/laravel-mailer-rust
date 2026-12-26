@@ -34,9 +34,10 @@ impl Sight {
             return Ok(Self::Envelope);
         }
 
-        Ok(match confirm::required(request, request.uri().path())? {
-            Some(_) => Self::Asked,
-            None => Self::Whole,
+        Ok(if confirm::is_typed(request) {
+            Self::Whole
+        } else {
+            Self::Asked
         })
     }
 

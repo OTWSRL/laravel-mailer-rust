@@ -196,12 +196,9 @@ impl<U: AdminUser> Resource for Log<U> {
 
     async fn press(&self, request: &Request, press: &Press) -> laravel::Result<Answer> {
         match (press.action(), press.id()) {
-            // Their password was typed by now, so what is drawn again is all of it.
-            (SHOW, None) => Ok(Answer::to_list("")),
-            (SHOW, Some(id)) => match self.card(request, Some(id)).await? {
-                Some(card) => Ok(Answer::show(card)),
-                None => laravel::abort!(404),
-            },
+            // Their password was typed by now. What they may see is the page's own to say, when it is asked for: the
+            // rest of a press may come long after its first line.
+            (SHOW, _) => Ok(Answer::afresh()),
             (CLEAR, None) => self.clear(request).await,
             (AGAIN, Some(id)) => self.again(request, id).await,
             (DELETE, Some(id)) => {
