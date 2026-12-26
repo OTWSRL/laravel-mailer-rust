@@ -540,6 +540,99 @@ async fn a_word_waits_for_no_place() -> laravel::Result<()> {
     .await
 }
 
+/// The clean-up tells whoever is owed a word as well, and one mail in a hundred starts it. Beside the task that is at
+/// it already there would be two at once, and a service that a flood leaves room for one turns the second away.
+#[laravel::test]
+async fn a_copy_sends_one_word_at_a_time() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        account("Bo", "administrator").await?;
+        account("Cy", "administrator").await?;
+        choose(Some(loft("Coop").await?), None).await?;
+        world.loft("Coop", Mood::Crowded);
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("from_name", "Somebody")]).await;
+        assert_eq!(said(browser.last()), "");
+        until(async || world.state().out.0 == 1).await;
+        clean(&app).await;
+        until(async || world.state().arrived.len() >= 3).await;
+        let to: Vec<String> = words(&world).into_iter().map(|(_, to)| to).collect();
+        assert_eq!(to, ["ada@example.test", "bo@example.test", "cy@example.test"]);
+        assert_eq!(world.state().out.1, 1, "words at once");
+
+        Ok(())
+    })
+    .await
+}
+
+/// The application's own mailer has no limit of its own. One that never answers keeps neither the others' word nor the
+/// clean-up, which tells people as well.
+#[laravel::test]
+async fn an_own_mailer_that_never_answers_holds_nobody_elses_word() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        account("Bo", "administrator").await?;
+        let coop = loft("Coop").await?;
+        world.state().own = Mood::Hangs;
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &coop.to_string())]).await;
+        assert_eq!(said(browser.last()), "");
+        until(async || world.state().asked == 1).await;
+        world.state().own = Mood::Well;
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(56)).await;
+        tokio::time::resume();
+        until(async || world.state().arrived.len() == 2).await;
+        // One of them by the new way, since the one before brought it to nobody, and the other by that all the same.
+        let mut by: Vec<String> = words(&world).into_iter().map(|(by, _)| by).collect();
+        by.sort();
+        assert_eq!(by, ["Coop", "own"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Where the way before is out, the word goes the way since. Whoever changed it can have the site's own form fill that.
+#[laravel::test]
+async fn a_word_that_goes_the_new_way_waits_behind_no_flood_either() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        choose(Some(coop), None).await?;
+        world.loft("Coop", Mood::Later);
+        world.loft("Barn", Mood::Later);
+        let mut browser = Browser::of(&app, &ada).await;
+        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        assert_eq!(said(browser.last()), "");
+        assert_eq!(at_rest(&world).await, 2, "it was tried both ways");
+
+        world.loft("Barn", Mood::Crowded);
+        world.state().room = Some(3);
+        let one = || async { laravel::mail::to("office@example.test").send(note("Contact")).await };
+        let crowd: Vec<_> = (0..24).map(|_| laravel::task::spawn(one())).collect();
+        until(async || world.state().out.0 == 2).await;
+        app.travel(2.minutes());
+        clean(&app).await;
+        let arrived = world.arrived();
+        let word = arrived.iter().position(|one| one.text.contains("How Acme Site"));
+        // Two of the crowd are out at a time.
+        assert!(word.is_some_and(|before| before <= 6), "{word:?} of {}", arrived.len());
+        for mail in crowd {
+            mail.abort();
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// The mail comes from the site itself. What somebody called a connection, or themselves, isn't in it.
 #[laravel::test]
 async fn a_word_holds_nobody_elses_words() -> laravel::Result<()> {

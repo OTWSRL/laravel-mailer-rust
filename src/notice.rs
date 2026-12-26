@@ -34,7 +34,7 @@ use laravel::time::{Timestamp, ToSpan};
 use otwdesign_admin::mail::{Reach, mailer_reaches_people, managers};
 use otwdesign_admin::{AdminUser, Person, transaction_within};
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 
 use crate::log::as_sent;
 use crate::names::MAILER;
@@ -64,6 +64,11 @@ const COLLECTED: i64 = 5;
 
 /// How long whoever tells somebody has them alone, in minutes: longer than any mail takes by both ways.
 const CLAIMED: i64 = 3;
+
+/// How long one way has to bring it, in seconds: more than a mail has by all its connections, and three of these are
+/// no longer than [`CLAIMED`]. The application's own mailer may know no limit, and a word is waited for.
+const BY_ONE_WAY: u64 = 55;
+const _: () = assert!(3 * BY_ONE_WAY < 60 * CLAIMED.unsigned_abs());
 
 /// How long the word is put off when it couldn't be brought, in minutes, one time after the other. From
 /// then on it is the last of them.
@@ -99,6 +104,9 @@ pub(crate) struct Notices {
     owed: Notify,
     /// When this copy last looked who manages users, in seconds since 1970.
     looked: AtomicI64,
+    /// Held while somebody is told: the clean-up tells people beside that task, and a word takes no place at the
+    /// connection, so of two at once the service may turn one away.
+    telling: Mutex<()>,
 }
 
 impl Default for Notices {
@@ -107,6 +115,7 @@ impl Default for Notices {
             is_at_it: AtomicBool::new(false),
             owed: Notify::new(),
             looked: AtomicI64::new(i64::MAX),
+            telling: Mutex::default(),
         }
     }
 }
@@ -431,6 +440,7 @@ pub(crate) async fn tell_all() -> laravel::Result<Option<Timestamp>> {
     let Some(newest) = store::settings_row().value::<Option<i64>>("owed").await?.flatten() else {
         return Ok(None);
     };
+    let mailer = laravel::resolve::<Mailer>().await?;
     loop {
         let due: Vec<Known> = owing(newest)
             .filter(col("next_at").le(now()))
@@ -443,9 +453,10 @@ pub(crate) async fn tell_all() -> laravel::Result<Option<Timestamp>> {
         if due.is_empty() {
             break;
         }
-        // One after the other: they take no place at the connection, and it has one that is kept free of
-        // the ordinary mails.
+        // One after the other, whoever else of this copy is at it: they take no place at the connection, and it has one
+        // that is kept free of the ordinary mails.
         for one in &due {
+            let _one_at_a_time = mailer.notices().telling.lock().await;
             tell(one, newest).await?;
         }
     }
@@ -672,12 +683,11 @@ async fn first_that_reaches(written: Builder) -> laravel::Result<Option<Way>> {
 /// Whether the mail went that way.
 async fn goes(way: Way, address: &str, message: Message) -> bool {
     let sending = async { mail::mailer(&way.mailer).to(address).send(message).await };
-    let sent = match way.before {
-        Some(before) => engine::as_before(before, sending).await,
-        None => sending.await,
-    };
 
-    sent.is_ok()
+    let sending = engine::as_a_word(way.before, sending);
+    let sent = tokio::time::timeout(Duration::from_secs(BY_ONE_WAY), sending).await;
+
+    matches!(sent, Ok(Ok(_)))
 }
 
 /// What they read. It holds no word that somebody chose but the addresses of those who made the changes.

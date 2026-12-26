@@ -227,8 +227,10 @@ impl Transport for Own {
             state.asked += 1;
             state.own
         };
-        if mood != Mood::Well {
-            return Err(laravel::Error::msg("the application's own mailer failed"));
+        match mood {
+            Mood::Well => {}
+            Mood::Hangs => std::future::pending().await,
+            _ => return Err(laravel::Error::msg("the application's own mailer failed")),
         }
         let mut files = Vec::new();
         for file in email.attachments() {

@@ -96,15 +96,16 @@ impl TransportOption for Repeats {
 }
 
 tokio::task_local! {
-    static BEFORE: State;
+    /// There for the word that the way was changed, with the way it goes when that isn't today's.
+    static WORD: Option<State>;
     /// There while a connection's service has a mail.
     static WITH_A_SERVICE: ();
 }
 
-/// Runs `sending` with the settings and connections as they were in `before`, whatever they are now:
-/// for the word to whoever changed them.
-pub(crate) async fn as_before<T>(before: State, sending: impl Future<Output = T>) -> T {
-    BEFORE.scope(before, sending).await
+/// Runs `sending`, which sends the word that the way was changed: with the settings and connections as they were in
+/// `before`, whatever they are now, or as they are now.
+pub(crate) async fn as_a_word<T>(before: Option<State>, sending: impl Future<Output = T>) -> T {
+    WORD.scope(before, sending).await
 }
 
 async fn send(email: &Email) -> laravel::Result<SentMessage> {
@@ -117,9 +118,9 @@ async fn send(email: &Email) -> laravel::Result<SentMessage> {
     let test: Option<Test> = email.option()?;
     let also = test.map(|test| test.connection);
     let place = log::Place::of_this_task().await?;
-    let before = BEFORE.try_with(Clone::clone).ok();
-    let is_word = before.is_some();
-    let mut known = match before {
+    let word = WORD.try_with(Clone::clone).ok();
+    let is_word = word.is_some();
+    let mut known = match word.flatten() {
         Some(before) => Some(Ok(Some(before))),
         None if place.is_asked_here() => Some(store::settled(also).await),
         None => None,
