@@ -567,7 +567,10 @@ impl Entry {
         let others = self.others.iter().flat_map(|lines| lines.lines());
         let others = others.filter_map(|line| line.split_once(' ').map(|(_, address)| address));
         let everybody = std::iter::once(self.to_address.as_str()).chain(others);
-        if sweep::came_too_late(&self.written, everybody).await? {
+        // One for the rest of a mail is younger than that one by its own number, and that is what the look goes by which
+        // takes such entries away later.
+        let is_for_the_rest = self.written != self.mail;
+        if sweep::came_too_late(&self.written, is_for_the_rest, everybody).await? {
             return Ok(Written::Not);
         }
         let at = now();

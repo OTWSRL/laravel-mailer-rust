@@ -839,41 +839,56 @@ fn all_but_the_first(_: &Settings, letter: &Letter<'_>) -> Result<SentMessage, F
     Err(Failure::not_now("Coop was tired."))
 }
 
-/// Whoever is left gets a mail of their own, which is written when the first one goes and is as old as that one.
+/// Whoever is left gets a mail of their own, which is written when the first one goes and is as old as that one: whether
+/// it goes after the log was looked through for a deleted reader, or before.
 #[laravel::test]
 async fn a_mail_for_those_who_are_left_is_as_old_as_the_first() -> laravel::Result<()> {
-    let world = World::default();
-    world.state().answer = Some(all_but_the_first);
-    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
-    app.scope(async || {
-        coop().await?;
-        for who in ["ada", "dee"] {
-            mail::to(format!("{who}@example.test"))
-                .cc("bo@example.test")
-                .queue(note(&format!("To {who}")))
-                .await?;
+    for is_looked_through in [true, false] {
+        let world = World::default();
+        world.state().answer = Some(all_but_the_first);
+        let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+        app.scope(async || {
+            coop().await?;
+            settings(values! { keeps_content: true }).await?;
+            for who in ["ada", "dee"] {
+                mail::to(format!("{who}@example.test"))
+                    .cc("bo@example.test")
+                    .queue(note(&format!("To {who}")))
+                    .await?;
+            }
+            account("Ada", "").await?.delete().await?;
+            until(async || !not_through().await.expect("the table is there")).await;
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        let looks = async || {
+            app.travel(12.minutes());
+            app.command("mailer:clean").await.assert_successful();
+        };
+        if is_looked_through {
+            looks().await;
         }
-        account("Ada", "").await?.delete().await?;
-        until(async || !not_through().await.expect("the table is there")).await;
-        app.travel(12.minutes());
-        app.command("mailer:clean").await.assert_successful();
+        // A mail's number has the machine's own time, and one of the next five seconds counts as written before.
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        for _ in 0..2 {
+            app.command("queue:work --stop-when-empty").await;
+            app.travel(1.minutes());
+        }
+        if !is_looked_through {
+            looks().await;
+        }
+        app.scope(async || {
+            assert_eq!((rows("jobs").await?, rows("failed_jobs").await?), (0, 0));
+            assert_eq!(subjects().await?, ["To dee", "To dee"], "{is_looked_through}");
+            assert_eq!(rows("mailer_contents").await?, 2);
 
-        Ok::<_, laravel::Error>(())
-    })
-    .await?;
-    // A mail's number has the machine's own time, and one of the next five seconds counts as written before.
-    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-    for _ in 0..2 {
-        app.command("queue:work --stop-when-empty").await;
-        app.travel(1.minutes());
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
     }
-    app.scope(async || {
-        assert_eq!((rows("jobs").await?, rows("failed_jobs").await?), (0, 0));
-        assert_eq!(subjects().await?, ["To dee", "To dee"]);
 
-        Ok(())
-    })
-    .await
+    Ok(())
 }
 
 /// The number of a mail that was written `ago` seconds ago: it begins with the time.

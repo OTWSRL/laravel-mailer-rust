@@ -272,10 +272,14 @@ fn written(mail: &str) -> Option<i64> {
 /// Whether the mail with this id was written to somebody who was deleted since, going by the addresses of all it goes to.
 /// Its entry would stay for all of the log's days: [`forget_all`] looked for the last time ten minutes after the deletion.
 ///
-/// Only a mail that is as old asks the database.
-pub(crate) async fn came_too_late(mail: &str, addresses: impl Iterator<Item = &str>) -> laravel::Result<bool> {
+/// Only a mail that is as old asks the database, or one that that look can't know by its number, with `asks`.
+pub(crate) async fn came_too_late(
+    mail: &str,
+    asks: bool,
+    addresses: impl Iterator<Item = &str>,
+) -> laravel::Result<bool> {
     let is_long_ago = |written: i64| written < (now() - (ON_ITS_WAY - 1).minutes()).as_millisecond();
-    if !written(mail).is_some_and(is_long_ago) {
+    if !asks && !written(mail).is_some_and(is_long_ago) {
         return Ok(false);
     }
     let marks: BTreeSet<String> = addresses.flat_map(marks).collect();
