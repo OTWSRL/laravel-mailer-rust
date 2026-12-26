@@ -12,7 +12,7 @@ use laravel::mail::{Address, Email};
 use sha2::{Digest, Sha256};
 
 use crate::secret::hex;
-use crate::service::{End, Failure, in_a_line};
+use crate::service::{End, Failure, is_plain};
 
 pub(crate) struct Whom {
     /// The mail's own id.
@@ -107,19 +107,43 @@ pub(crate) struct Open {
     pub(crate) bcc: Vec<Address>,
 }
 
-/// Where a mail to `address` goes: capital letters make no difference, and neither does a domain's way of writing. Nothing
-/// that can't be seen is left out, and no letter counts as another that looks like it: that is somebody else's address,
-/// and whoever may type one mustn't take a person's place.
-fn delivered_to(address: &Address) -> String {
+/// Whose mailbox an address is, in letters that a line can show: whoever compares two addresses compares these.
+///
+/// Capital letters make no difference, and neither does a domain's way of writing: the framework sends to
+/// `xn--bcher-kva.example`. Everything else does. A letter that nobody sees, or that turns the letters behind it round,
+/// is written as its number, `\u{200b}ada@example.test`: whoever may type an address must not be taken for somebody
+/// else, and a reader has to see that it isn't theirs. `text` can be a piece of one.
+pub(crate) fn mailbox(text: &str) -> String {
     // Plain spaces around it belong to no address. Others may be letters of somebody's.
-    let address = address.email().trim_ascii();
-    let ascii = address.rsplit_once('@').and_then(|(local, domain)| {
-        let domain = idna::domain_to_ascii(domain).ok()?;
+    let address = text.trim_ascii();
+    let (local, domain) = address.split_at(address.rfind('@').map_or(0, |at| at + 1));
+    let mut mailbox = String::with_capacity(address.len());
+    let mut write = |part: &str| {
+        for letter in part.chars() {
+            if letter != ' ' && letter.is_whitespace() || !is_plain(letter) {
+                mailbox.extend(letter.escape_unicode());
+            } else {
+                mailbox.push(small(letter));
+            }
+        }
+    };
+    write(local);
+    match idna::domain_to_ascii(domain) {
+        Ok(domain) => write(&domain),
+        Err(_) => write(domain),
+    }
 
-        Some(format!("{local}@{domain}"))
-    });
+    mailbox
+}
 
-    ascii.unwrap_or_else(|| address.to_owned()).to_ascii_lowercase()
+/// The small form of a capital letter. A letter that shares it with another one stays as it is, such as the sign for
+/// kelvin, whose small form is `k`: two people's addresses must not become one.
+fn small(letter: char) -> char {
+    let mut small = letter.to_lowercase();
+    match (small.next(), small.next()) {
+        (Some(small), None) if small.to_uppercase().eq([letter]) => small,
+        _ => letter,
+    }
 }
 
 impl Whom {
@@ -134,7 +158,7 @@ impl Whom {
         let mut places = HashMap::new();
         for (addresses, stands) in lists {
             for address in addresses {
-                places.entry(delivered_to(address)).or_insert_with(|| {
+                places.entry(mailbox(address.email())).or_insert_with(|| {
                     all.push(Delivery {
                         address: address.clone(),
                         stands,
@@ -206,7 +230,7 @@ impl Whom {
     }
 
     fn place(&self, address: &Address) -> Option<usize> {
-        self.places.get(&delivered_to(address)).copied()
+        self.places.get(&mailbox(address.email())).copied()
     }
 
     pub(crate) fn leaves_out(&self, address: &Address, why: &Failure) {
@@ -294,7 +318,7 @@ impl Whom {
         // second for the first.
         self.key.clone_from(&self.id);
         if places.len() < self.all.len() {
-            let mut sorted: Vec<String> = places.iter().map(|at| delivered_to(&self.all[*at].address)).collect();
+            let mut sorted: Vec<String> = places.iter().map(|at| mailbox(self.all[*at].address.email())).collect();
             sorted.sort_unstable();
             let whom = hex(&Sha256::digest(sorted.join(" ")));
             self.key = format!("{}-{}", self.id, &whom[..16]);
@@ -403,7 +427,7 @@ impl Whom {
 
             Some(Left {
                 by: without.by.clone(),
-                address: in_a_line(one.address.email()),
+                address: mailbox(one.address.email()),
                 why: without.why.why().to_owned(),
                 may_have_it: one.may_have_it,
             })

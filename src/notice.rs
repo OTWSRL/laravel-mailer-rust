@@ -42,6 +42,7 @@ use crate::secret::hex;
 use crate::service::{Mailer, in_a_line};
 use crate::store::{self, State, now};
 use crate::sweep::HOLDS;
+use crate::whom::mailbox;
 use crate::{config, engine, when, work};
 
 /// Who manages users, and who did until lately.
@@ -189,7 +190,7 @@ pub(crate) async fn owe<U: AdminUser>(by: Option<&Person>, mut before: State, ab
     if let Some(by) = by {
         people.insert(mark(by.email()), by.email().to_owned());
     }
-    let by = by.map_or_else(|| ON_THE_SERVER.to_owned(), |by| in_a_line(by.email()));
+    let by = by.map_or_else(|| ON_THE_SERVER.to_owned(), |by| as_sent(by.email()));
     let is_kept = db::table(CHANGES).use_write_connection().count().await? < WAYS;
     let mut way = if is_kept {
         Some(serde_json::to_string(&before)?)
@@ -243,7 +244,7 @@ async fn addresses<U: AdminUser>() -> laravel::Result<BTreeMap<String, String>> 
 
 /// An address in small letters, hashed: databases don't agree on which letters are the same.
 pub(crate) fn mark(address: &str) -> String {
-    hex(&Sha256::digest(as_sent(address).as_bytes()))
+    hex(&Sha256::digest(mailbox(address).as_bytes()))
 }
 
 /// Writes down that `people` manage users now. Those who weren't known yet have heard of every change up
@@ -689,8 +690,8 @@ fn message(one: &Known, changes: &Unheard, is_before: bool) -> Message {
         format!("between {from} and {to}")
     };
     let mut text = format!("How {site} ({}) sends its email was changed {at}.\n\n", app.url);
-    let own = as_sent(&one.address);
-    let is_theirs = changes.by.iter().all(|by| as_sent(by) == own);
+    let own = mailbox(&one.address);
+    let is_theirs = changes.by.iter().all(|by| mailbox(by) == own);
     // Whoever manages users no more is told that something was changed, and not by whom or what.
     let is_manager = one.seen_at >= changes.from;
     if is_manager {
@@ -700,7 +701,7 @@ fn message(one: &Known, changes: &Unheard, is_before: bool) -> Message {
         }
         text.push_str("\nWho changed it:\n");
         for by in &changes.by {
-            let _ = if as_sent(by) == own {
+            let _ = if mailbox(by) == own {
                 writeln!(text, "- somebody signed in as you ({by})")
             } else {
                 writeln!(text, "- {by}")

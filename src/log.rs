@@ -21,6 +21,7 @@ use crate::rest::RestOf;
 use crate::service::{Mailer, cleaned, in_a_line};
 use crate::sight::Sight;
 use crate::store::{self, Choices, now};
+use crate::whom::mailbox;
 use crate::{options, sweep, token, work};
 
 pub(crate) const LOG: &str = "mailer_log";
@@ -49,6 +50,9 @@ const MOST_READ: usize = 1_000;
 /// The longest text about what went wrong with a mail, in characters: whom it didn't go to can be a hundred
 /// addresses.
 const LONGEST_PROBLEM: usize = 16_000;
+
+/// How many letters of an address are kept: the length of its column.
+const LONGEST_ADDRESS: usize = 254;
 
 /// With one mail in so many the old entries are looked for, for an application that runs no
 /// scheduler. It goes by chance: some databases give only every second id, or every tenth.
@@ -506,7 +510,7 @@ impl Entry {
         let own = own_host();
         let everybody = || {
             let named = |kind: &'static str, addresses: &[Address]| -> Vec<(&'static str, String)> {
-                addresses.iter().map(|one| (kind, lowered(one.email()))).collect()
+                addresses.iter().map(|one| (kind, as_sent(one.email()))).collect()
             };
             let mut all = named(TO, email.to());
             all.extend(named(CC, email.cc()));
@@ -771,37 +775,14 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
     (Content::Kept, Some(kept))
 }
 
-/// An address as a mail to it carries it: the framework writes a domain in other letters than ours as
-/// `xn--bcher-kva.example`, and that is what the log has. `text` can be a piece of one.
-pub(crate) fn as_sent(text: &str) -> String {
-    let (local, domain) = match text.trim().rsplit_once('@') {
-        Some((local, domain)) => (format!("{local}@"), domain),
-        None => (String::new(), text.trim()),
-    };
-
-    lowered(&match idna::domain_to_ascii(domain) {
-        Ok(domain) => format!("{local}{domain}"),
-        Err(_) => text.to_owned(),
-    })
-}
-
-/// An address as the log keeps it: in small letters and no longer than its column.
-///
-/// A letter that has a plain one of another alphabet for its small form stays as it is, such as the
-/// sign for kelvin, whose small form is `k`: two people's addresses must not become one.
-pub(crate) fn lowered(address: &str) -> String {
-    let mut lowered = String::with_capacity(address.len());
-    for letter in in_a_line(address).chars() {
-        if letter.is_ascii() {
-            lowered.push(letter.to_ascii_lowercase());
-        } else if letter.to_lowercase().any(|small| small.is_ascii()) {
-            lowered.push(letter);
-        } else {
-            lowered.extend(letter.to_lowercase());
-        }
+/// An address as the log keeps it: [whose it is](mailbox), no longer than its column. One that was cut can't be taken
+/// for one that wasn't.
+pub(crate) fn as_sent(address: &str) -> String {
+    let mailbox = mailbox(address);
+    match mailbox.char_indices().nth(LONGEST_ADDRESS) {
+        None => mailbox,
+        Some(_) => mailbox.chars().take(LONGEST_ADDRESS - 1).chain(['…']).collect(),
     }
-
-    lowered.chars().take(254).collect()
 }
 
 /// An entry, as the list and its page read it.

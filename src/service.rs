@@ -459,7 +459,7 @@ pub(crate) fn cleaned(text: &str) -> String {
 /// Whether `letter` can stand in a line without changing how the rest is read: no control
 /// characters, and none of those that turn the direction of a text around or don't show. (Those are
 /// Unicode's default ignorable characters, and the empty pattern of braille.)
-fn is_plain(letter: char) -> bool {
+pub(crate) fn is_plain(letter: char) -> bool {
     !letter.is_control()
         && !matches!(
             letter,

@@ -621,6 +621,37 @@ async fn the_changes_of_five_minutes_come_in_one_mail() -> laravel::Result<()> {
     .await
 }
 
+/// A manager whose address only looks like somebody else's. Nobody is told that they made the change themselves.
+#[laravel::test]
+async fn a_change_by_an_address_that_looks_like_ones_own_was_somebody_elses() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        account("Ada", "administrator").await?;
+        let eve = account("Eve", "administrator").await?;
+        choose(Some(loft("Coop").await?), None).await?;
+        let mut browser = Browser::of(&app, &eve).await;
+        // The admin's own forms take no such address. An application's may.
+        db::table("accounts")
+            .filter(col("id").eq(eve.id))
+            .update(values! { email: "\u{200b}ada@example.test" })
+            .await?;
+        browser.save(SETTINGS, PASSWORD, &[("from_name", "Eve's")]).await;
+        assert_eq!(said(browser.last()), "");
+        until(async || world.state().arrived.len() >= 2).await;
+        let told = world.arrived();
+        let to_ada = told
+            .iter()
+            .find(|one| one.to == ["ada@example.test"])
+            .expect("a word to Ada");
+        assert!(to_ada.text.contains(r"- \u{200b}ada@example.test"), "{}", to_ada.text);
+        assert!(!to_ada.text.contains("signed in as you"), "{}", to_ada.text);
+
+        Ok(())
+    })
+    .await
+}
+
 /// A server takes no mail from an address it doesn't know. Whoever is about to change the connection could name
 /// one first.
 #[laravel::test]

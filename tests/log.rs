@@ -1271,6 +1271,41 @@ async fn an_address_in_a_sign_that_looks_like_a_letter_is_another_one() -> larav
     .await
 }
 
+/// The framework takes an address with a letter that nobody sees. Whoever has an account with one takes nobody's entries
+/// with them when it is deleted, and the log shows what is different about it.
+#[laravel::test]
+async fn an_address_with_a_letter_that_nobody_sees_is_another_one() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        mail::to("ada@example.test").send(note("To Ada")).await?;
+        for (typed, shown) in [
+            ("\u{200b}ada@example.test", r"\u{200b}ada@example.test"),
+            ("a\u{ad}da@example.test", r"a\u{ad}da@example.test"),
+            ("ada\u{feff}@example.test", r"ada\u{feff}@example.test"),
+            // The sign for angstrom has the same small letter as the one of the alphabet.
+            ("\u{212b}sa@example.test", "\u{212b}sa@example.test"),
+        ] {
+            let other = account_at(typed, "Eve", "").await?;
+            mail::to(typed).send(note("To Eve")).await?;
+            assert_eq!(
+                entries().await?.last().map(|one| one.to_address.clone()).as_deref(),
+                Some(shown)
+            );
+            other.delete().await?;
+            until(async || rows("mailer_log").await.is_ok_and(|rows| rows < 2)).await;
+            assert_eq!(
+                entries().await?.pop().map(|one| one.to_address).as_deref(),
+                Some("ada@example.test")
+            );
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// A database that others read from may be a moment behind. What is deleted is looked for where it
 /// is written. Here the copy has the tables and none of the entries.
 #[laravel::test]

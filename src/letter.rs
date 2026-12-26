@@ -12,10 +12,9 @@ use tokio::sync::OnceCell;
 
 use crate::engine::Test;
 use crate::http;
-use crate::log::lowered;
 use crate::room::{Kept, Room};
 use crate::service::{End, Failure};
-use crate::whom::Whom;
+use crate::whom::{Whom, mailbox};
 
 /// The most the files of one mail may weigh together, in bytes. The framework's own limit for a
 /// mail it writes itself, which a service that is handed the files one by one is held to here.
@@ -221,11 +220,11 @@ impl<'a> Letter<'a> {
         self.whom.to()
     }
 
-    /// The first address it is for, in small letters.
+    /// Whose mailbox the first address it is for is.
     pub(crate) fn whom(&self) -> String {
         let all = [self.email.to(), self.email.cc(), self.email.bcc()];
 
-        lowered(all.concat().first().map_or("", Address::email))
+        mailbox(all.concat().first().map_or("", Address::email))
     }
 
     /// Whether what it says is for nobody but who it is for.

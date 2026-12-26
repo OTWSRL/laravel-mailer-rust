@@ -53,10 +53,15 @@ otwdesign_admin::admin_user!(Account, new { staff: false });
 
 /// An account with the role `role`, or with none when `role` is empty.
 pub async fn account(name: &str, role: &str) -> laravel::Result<Account> {
+    account_at(&format!("{}@example.test", name.to_lowercase()), name, role).await
+}
+
+/// Somebody whose address is `email`, as an application's own form took it.
+pub async fn account_at(email: &str, name: &str, role: &str) -> laravel::Result<Account> {
     otwdesign_admin::install().await?;
     let account = create!(Account {
         name: name,
-        email: format!("{}@example.test", name.to_lowercase()),
+        email: email,
         password: PASSWORD,
         staff: false,
     })

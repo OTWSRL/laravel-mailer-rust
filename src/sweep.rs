@@ -20,6 +20,7 @@ use crate::log::{self, CONTENTS, LOG, as_sent};
 use crate::secret::{hex, keyed};
 use crate::service::Mailer;
 use crate::store::{self, now};
+use crate::whom::mailbox;
 use crate::{config, notice, presses};
 
 const FORGET: &str = "mailer_forget";
@@ -303,7 +304,7 @@ pub(crate) async fn came_too_late(
 /// against it. The first is of today's key, and the others of those that were in use before.
 fn marks(address: &str) -> Vec<String> {
     let app = &laravel::config().app;
-    let address = as_sent(address);
+    let address = mailbox(address);
     let before = app.previous_keys.iter().map(String::as_str);
 
     std::iter::once(app.key.as_deref().unwrap_or_default())
@@ -399,7 +400,7 @@ pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
         .insert_get_id(
             values! {
                 address: one.address.as_str(),
-                mark: mark(&one.address),
+                mark: mark(address),
                 created_at: one.created_at,
             },
             "id",
@@ -479,12 +480,12 @@ async fn forget(asked: &[Asked], which: Condition, goes: fn(&Asked, &str) -> boo
 /// deletes them, so both happen or neither does; the entries themselves go after it, since there
 /// may be many.
 pub(crate) async fn goes_with<U: AdminUser>(event: Event<Deleted<U>>) -> laravel::Result<()> {
-    let address = as_sent(&event.model.admin_email());
+    let address = event.model.admin_email();
     if address.is_empty() || !store::is_installed().await? {
         return Ok(());
     }
     db::table(FORGET)
-        .insert(values! { mark: mark(&address), address: address, created_at: now() })
+        .insert(values! { mark: mark(&address), address: as_sent(&address), created_at: now() })
         .await?;
     db::after_commit(async || {
         in_the_background();
