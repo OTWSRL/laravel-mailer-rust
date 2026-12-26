@@ -501,7 +501,7 @@ async fn attempt(
         None
     } else {
         let places = service.at_once(&settings)?;
-        let page = mailer.gates().page(letter.line(), letter.subject());
+        let page = letter.line();
         let asks = if letter.is_awaited() {
             Asks::Awaited(letter.whom())
         } else if turn.rank == Rank::First {

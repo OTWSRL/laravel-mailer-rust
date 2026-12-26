@@ -160,10 +160,10 @@ waits for one or two of them and no longer. Nobody but you knows which page a ma
 the name when the application starts, `app.admin().mail_line("shop.orders")` in a provider's `register`, and with each mail:
 `.with(otwdesign_admin::mail::Line::of("shop.orders"))`. Only a name that was said at the start counts, so nobody makes one up.
 
-**All mails without a name stand in one line together,** and among themselves go by their subject. A page that puts a
-visitor's words into its subjects can fill that line, and then nothing of the other pages in it goes. So name the lines of
-the pages that matter: a password, an order, a booking. A page that is flooded still holds up its own mails: limit how often
-one visitor may ask, as the framework's `throttle` does.
+**All mails without a name are one page together.** A flooded page among them leaves nothing for the others in it: a contact
+form without a name can keep an order without one from going. So name the lines of the pages that matter: a password, an order,
+a booking. A page that is flooded still holds up its own mails, named or not. So a public form that sends mail needs a limit of
+its own on how often one visitor may ask, as the framework's `throttle` does.
 
 **The number is each copy's own.** With three copies of the application a server that takes six calls at once needs a "2" under
 "Emails at once". With more the server turns some away, and a flood in one copy takes the others' calls.

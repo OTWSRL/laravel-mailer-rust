@@ -15,10 +15,8 @@
 //! Of one kind the pages of the application take turns as well, so a flood of one page's mails holds up that page's own.
 //! Which page a mail is from nobody can tell but whoever wrote it, and only what stands in the program counts: the name
 //! of its [`Line`](otwdesign_admin::mail::Line), which the application says at its start. **All mails without such a
-//! name are one line,** so nobody who chooses the words of a mail gets more turns by it. Among themselves these go by
-//! their subject, without the numbers in it: a page's mails have the same one. Where a page puts a stranger's words
-//! there, each looks like a page that wasn't seen before, and those have one turn together. A flood of such mails leaves
-//! nothing for the others without a name.
+//! name are one page together,** so nobody who chooses the words of a mail gets a turn by it. A flood of such mails
+//! leaves nothing for the others without a name.
 //!
 //! Among the first two kinds the newest goes first: somebody is there who waits for it, and of the oldest nobody
 //! knows. One whose address has none under way goes before one whose address has, and no address has all places.
@@ -32,9 +30,8 @@
 //! **A mail has its place only while the service is asked.** One that was told so stands in the line again, so nobody
 //! fills the places with mails that a service takes nothing for.
 
-use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::hash::{BuildHasher, Hash};
+use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -49,13 +46,6 @@ pub(crate) const MOST_PLACES: usize = 100;
 /// which is told so at once: it would wait in vain, and the memory they wait in is everybody's.
 const MOST_WAITING: usize = 200;
 
-/// How many pages without a name are known by the subject of their mails, those that had their turn last. The others
-/// have one turn together.
-const MOST_KNOWN: usize = 16;
-
-/// As much of a subject says which page it is from.
-const SUBJECT: usize = 200;
-
 /// How long all but the awaited mails rest after the service was asked too often.
 const REST: Duration = Duration::from_secs(1);
 
@@ -66,8 +56,6 @@ const PAUSE: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(crate) struct Gates {
     gates: Mutex<HashMap<i64, Arc<Gate>>>,
-    /// Tells pages by the subjects of their mails, in this copy of the application.
-    subjects: RandomState,
 }
 
 #[derive(Default)]
@@ -86,30 +74,12 @@ pub(crate) enum Asks {
     Awaited(String),
 }
 
-/// Which page of the application a mail is from, as far as that can be told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Page {
-    /// By the name of its line, which stands in the program.
-    Named(&'static str),
-    /// By its subject.
-    Like(u64),
-}
+/// Which page of the application a mail is from: the one whose line has this name, or one of all the others.
+pub(crate) type Page = Option<&'static str>;
 
-/// What takes turns with others: a page with a name, or all those without one.
-type Row = Option<&'static str>;
-
-/// How soon a mail goes, the smaller the sooner: when its row and its page had their last turn, and how many are under
-/// way to its address.
-type Rank = ((u64, u64), usize);
-
-impl Page {
-    pub(crate) const fn row(self) -> Row {
-        match self {
-            Self::Named(name) => Some(name),
-            Self::Like(_) => None,
-        }
-    }
-}
+/// How soon a mail goes, the smaller the sooner: when its page had its last turn, and how many are under way to its
+/// address.
+type Rank = (u64, usize);
 
 impl Asks {
     /// Whether it goes through the places that everybody can fill.
@@ -186,11 +156,8 @@ struct Kind {
     waiting: VecDeque<Waiting>,
     /// How many are under way to each address.
     of: HashMap<String, usize>,
-    /// When each row had its last turn, counted in turns.
-    rows: HashMap<Row, u64>,
-    /// The same of the pages without a name that are known by a subject, and of all others of these together.
-    known: HashMap<u64, u64>,
-    strange: u64,
+    /// When each page had its last turn, counted in turns.
+    pages: HashMap<Page, u64>,
     turns: u64,
 }
 
@@ -245,17 +212,11 @@ impl Drop for Place {
 }
 
 impl Kind {
-    /// When the row of `asks` had its last turn, and its page there.
-    fn last_turn(&self, asks: &Asks) -> (u64, u64) {
-        let Some(page) = asks.page() else {
-            return (0, 0);
-        };
-        let row = self.rows.get(&page.row()).copied().unwrap_or(0);
+    /// When the page of `asks` had its last turn.
+    fn last_turn(&self, asks: &Asks) -> u64 {
+        let turn = asks.page().and_then(|page| self.pages.get(&page));
 
-        match page {
-            Page::Named(_) => (row, 0),
-            Page::Like(subject) => (row, self.known.get(&subject).copied().unwrap_or(self.strange)),
-        }
+        turn.copied().unwrap_or(0)
     }
 
     /// Where the one stands whose turn it is: one of the page that waited longest for a turn, and of those the newest or
@@ -285,16 +246,7 @@ impl Kind {
         }
         self.turns += 1;
         if let Some(page) = next.asks.page() {
-            self.rows.insert(page.row(), self.turns);
-        }
-        if let Some(Page::Like(subject)) = next.asks.page() {
-            if self.known.insert(subject, self.turns).is_none() {
-                self.strange = self.turns;
-            }
-            if self.known.len() > MOST_KNOWN {
-                let oldest = self.known.iter().min_by_key(|(_, turn)| **turn).map(|(page, _)| *page);
-                oldest.map(|page| self.known.remove(&page));
-            }
+            self.pages.insert(page, self.turns);
         }
 
         Some(next)
@@ -313,24 +265,15 @@ impl Kind {
         }
     }
 
-    /// With more than there is room for, the row with the most of them loses one, of its page that has the most, and so
-    /// the one whose turn comes last: its oldest, or its newest where the oldest goes first.
+    /// With more than there is room for, the page with the most of them loses the one whose turn comes last: its oldest, or
+    /// its newest where the oldest goes first.
     fn make_room(&mut self, is_newest: bool) {
         if self.waiting.len() <= MOST_WAITING {
             return;
         }
-        let row = |one: &Waiting| one.asks.page().and_then(Page::row);
-        let page = |one: &Waiting| match one.asks.page() {
-            Some(Page::Like(subject)) if self.known.contains_key(&subject) => Some(subject),
-            _ => None,
-        };
-        let Some(fullest) = most_of(self.waiting.iter().map(row)) else {
-            return;
-        };
-        let Some(most) = most_of(self.waiting.iter().filter(|one| row(one) == fullest).map(page)) else {
-            return;
-        };
-        let is_of_it = |one: &Waiting| row(one) == fullest && page(one) == most;
+        let page = |one: &Waiting| one.asks.page();
+        let fullest = most_of(self.waiting.iter().map(page));
+        let is_of_it = |one: &Waiting| Some(page(one)) == fullest;
         let last = if is_newest {
             self.waiting.iter().position(is_of_it)
         } else {
@@ -548,18 +491,6 @@ fn most_of<T: Eq + Hash>(all: impl Iterator<Item = T>) -> Option<T> {
 }
 
 impl Gates {
-    /// The page whose mails stand in the line called `name`, or else have this `subject`.
-    pub(crate) fn page(&self, name: Option<&'static str>, subject: &str) -> Page {
-        name.map_or_else(
-            || {
-                let letters = subject.chars().take(SUBJECT).filter(|letter| !letter.is_numeric());
-
-                Page::Like(self.subjects.hash_one(letters.collect::<String>()))
-            },
-            Page::Named,
-        )
-    }
-
     /// A place at the connection `id`, which sends `places` mails at once, or `None` when there was
     /// none `within` the time.
     pub(crate) async fn place(&self, id: i64, places: usize, asks: Asks, within: Duration) -> Option<Place> {
@@ -604,11 +535,11 @@ mod tests {
 
     /// A private mail that anybody can have sent.
     fn a_link(who: &str) -> Asks {
-        Asks::Private(who.to_owned(), Page::Like(0))
+        Asks::Private(who.to_owned(), None)
     }
 
     fn an_order() -> Asks {
-        Asks::Ordinary(Page::Like(0))
+        Asks::Ordinary(None)
     }
 
     #[tokio::test]
@@ -819,8 +750,8 @@ mod tests {
         let mut honest = Vec::new();
         for nth in 0..8 {
             tokio::time::sleep(Duration::from_millis(1370)).await;
-            honest.push((0, send(Asks::Ordinary(Page::Named("orders")), false)));
-            honest.push((1, send(Asks::Private(format!("ada{nth}"), Page::Named("links")), false)));
+            honest.push((0, send(Asks::Ordinary(Some("orders")), false)));
+            honest.push((1, send(Asks::Private(format!("ada{nth}"), Some("links")), false)));
             honest.push((2, send(to(&format!("ada{nth}")), false)));
         }
         let mut went = [(0, Duration::ZERO); 3];
@@ -1019,117 +950,40 @@ mod tests {
         }
     }
 
-    /// A private mail from a page: by its subject, or by the name of its line.
-    fn from(gates: &Gates, who: &str, subject: &str, name: Option<&'static str>) -> Asks {
-        Asks::Private(who.to_owned(), gates.page(name, subject))
-    }
-
-    /// Whoever floods one page holds up the mails of that page, and of no other.
+    /// Whoever floods one page holds up the mails of that page, and of no other: a page with a name waits for one mail of
+    /// each other page at most, and all those without a name are one.
     #[tokio::test]
     async fn the_pages_of_one_kind_take_turns() {
-        for is_private in [true, false] {
+        for (is_private, flooded) in [
+            (true, None),
+            (false, None),
+            (true, Some("contact")),
+            (false, Some("contact")),
+        ] {
             let gates = Arc::new(Gates::default());
-            let subjects = Gates::default();
-            let held = gates.place(1, 2, an_order(), SOON).await;
-            let asks = |who: usize, subject: &str| {
-                let page = subjects.page(None, subject);
-                if is_private {
-                    Asks::Private(who.to_string(), page)
-                } else {
-                    Asks::Ordinary(page)
-                }
-            };
-            let release = async {
-                all_stand(&gates, 33).await;
-                drop(held);
-            };
-            let mut mails = vec![
-                ("lost", asks(0, "Choose a new password")),
-                ("invoice", asks(1, "Invoice 17")),
-                ("invoice 2", asks(2, "Invoice 18")),
-            ];
-            mails.extend((0..30).map(|nth| ("flood", asks(10 + nth, &format!("Your table for {nth}")))));
-            let (went, ()) = tokio::join!(order(&gates, 2, mails), release);
-            let honest = went.iter().rposition(|one| *one != "flood").unwrap();
-            assert!(honest < 7, "{is_private}: {went:?}");
-        }
-    }
-
-    /// With a stranger's words in the subject each mail looks like a page of its own.
-    #[tokio::test]
-    async fn made_up_subjects_have_one_turn_together() {
-        let gates = Arc::new(Gates::default());
-        let subjects = Gates::default();
-        let asks = |who: &str, subject: &str, name| from(&subjects, who, subject, name);
-        // Its page had a turn already.
-        drop(
-            gates
-                .place(1, 2, asks("eve", "Choose a new password", None), SOON)
-                .await
-                .unwrap(),
-        );
-        let held = gates.place(1, 2, an_order(), SOON).await;
-        let release = async {
-            all_stand(&gates, 32).await;
-            drop(held);
-        };
-        let made_up = |nth: usize| asks(&nth.to_string(), &format!("{} wrote", "x".repeat(nth + 1)), None);
-        let mut mails = vec![
-            ("lost", asks("ada", "Choose a new password", None)),
-            ("named", asks("bo", "x wrote to you", Some("shop.orders"))),
-        ];
-        mails.extend((0..30).map(|nth| ("flood", made_up(nth))));
-        let (went, ()) = tokio::join!(order(&gates, 2, mails), release);
-        let at = |name: &str| went.iter().position(|one| *one == name).unwrap();
-        assert!(at("lost") < 4 && at("named") < 4, "{went:?}");
-        assert_eq!(
-            gates.gate(1).queue().private.known.len(),
-            MOST_KNOWN,
-            "it remembers no more"
-        );
-    }
-
-    /// Whatever a stranger does with the words of a mail, a page with a name waits for one of theirs and no longer.
-    #[tokio::test]
-    async fn a_page_with_a_name_waits_for_one_mail_of_all_those_without() {
-        for (subjects, is_private) in [(1, true), (16, true), (17, false), (200, true), (200, false)] {
-            let gates = Arc::new(Gates::default());
-            let asks = |who: String, subject: &str, name| {
-                let page = gates.page(name, subject);
+            let asks = |who: String, page: Page| {
                 if is_private {
                     Asks::Private(who, page)
                 } else {
                     Asks::Ordinary(page)
                 }
             };
-            let made_up = |nth: usize| asks(nth.to_string(), &"x".repeat(nth % subjects + 1), None);
-            // Each of them had a turn already, and the names had, too.
-            for nth in 0..60 {
-                drop(gates.place(1, 2, made_up(nth), SOON).await.unwrap());
-            }
-            for name in ["orders", "links"] {
-                drop(
-                    gates
-                        .place(1, 2, asks("ada".to_owned(), "x", Some(name)), SOON)
-                        .await
-                        .unwrap(),
-                );
+            // Each page had a turn already.
+            for page in [flooded, Some("orders"), Some("links")] {
+                drop(gates.place(1, 2, asks("ada".to_owned(), page), SOON).await.unwrap());
             }
             let held = gates.place(1, 2, an_order(), SOON).await;
             let release = async {
                 all_stand(&gates, 45).await;
                 drop(held);
             };
-            let mut mails: Vec<_> = (100..140).map(|nth| ("flood", made_up(nth))).collect();
+            let mut mails: Vec<_> = (0..40).map(|nth| ("flood", asks(nth.to_string(), flooded))).collect();
             for (nth, name) in ["orders", "links", "orders", "links", "orders"].into_iter().enumerate() {
-                mails.push((name, asks(format!("honest{nth}"), "x wrote", Some(name))));
+                mails.push((name, asks(format!("honest{nth}"), Some(name))));
             }
             let (went, ()) = tokio::join!(order(&gates, 2, mails), release);
             let floods: Vec<usize> = went.split(|one| *one != "flood").take(5).map(<[&str]>::len).collect();
-            assert!(
-                floods.iter().all(|many| *many <= 1),
-                "{subjects}, {is_private}: {went:?}"
-            );
+            assert!(floods.iter().all(|many| *many <= 1), "{is_private}: {went:?}");
         }
     }
 
@@ -1138,31 +992,25 @@ mod tests {
     async fn a_flood_sends_its_own_mails_away_and_no_other_pages() {
         for is_private in [true, false] {
             let gates = Arc::new(Gates::default());
-            let subjects = Gates::default();
-            let asks = |who: usize, subject: &str| {
-                let page = subjects.page(None, subject);
+            let asks = |who: usize, page: Page| {
                 if is_private {
                     Asks::Private(who.to_string(), page)
                 } else {
                     Asks::Ordinary(page)
                 }
             };
-            // The flooded page is known by the first of its mails that goes.
-            drop(gates.place(1, 2, asks(0, "Your table"), SOON).await.unwrap());
             let held = gates.place(1, 2, an_order(), SOON).await;
             let wait = |asks: Asks| {
                 let gates = Arc::clone(&gates);
 
                 tokio::spawn(async move { gates.place(1, 2, asks, Duration::from_secs(5)).await.is_some() })
             };
-            let first = wait(asks(0, "Invoice 17"));
+            let first = wait(asks(0, Some("invoices")));
             tokio::task::yield_now().await;
-            let flood: Vec<_> = (1..=2 * MOST_WAITING)
-                .map(|nth| wait(asks(nth, "Your table")))
-                .collect();
+            let flood: Vec<_> = (1..=2 * MOST_WAITING).map(|nth| wait(asks(nth, None))).collect();
             tokio::task::yield_now().await;
-            let last = wait(asks(9_999, "Invoice 18"));
-            let all = 4 + 2 * MOST_WAITING;
+            let last = wait(asks(9_999, Some("invoices")));
+            let all = 3 + 2 * MOST_WAITING;
             while gates.gate(1).queue().last_number < all as u64 {
                 tokio::task::yield_now().await;
             }
