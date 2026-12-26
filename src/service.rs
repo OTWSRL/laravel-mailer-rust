@@ -14,6 +14,7 @@ use otwdesign_admin::Field;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::gate::Gates;
+use crate::http;
 use crate::letter::Letter;
 use crate::notice::Notices;
 use crate::options::Options;
@@ -36,10 +37,6 @@ const LANE: usize = 3;
 
 /// How long a service has to judge what was typed. Somebody waits for the form.
 const JUDGING: Duration = Duration::from_secs(5);
-
-/// How many mails with files on the web are under way at once, in each copy of the application. Each keeps up
-/// to 25 megabytes in memory until it is sent.
-const FETCHING: usize = 4;
 
 /// How much memory the log's entries that aren't written yet may take, in thousands of bytes: somebody may hold
 /// the log's table while mails go. That is some ten thousand entries, or some hundred with large contents.
@@ -609,7 +606,7 @@ pub(crate) struct Lanes {
     pub(crate) settings: Lane,
     /// The entries of the log.
     pub(crate) entries: Lane,
-    /// Not of the database: the mails whose files are fetched from the web.
+    /// Not of the database: the memory for the files that are fetched from the web, see [`http::room`].
     pub(crate) files: Arc<Semaphore>,
     /// The memory of entries that aren't written yet, in thousands of bytes.
     waiting: Arc<Semaphore>,
@@ -629,7 +626,7 @@ impl Default for Lanes {
         Self {
             settings: Lane::new(LANE),
             entries: Lane::new(LANE),
-            files: Arc::new(Semaphore::new(FETCHING)),
+            files: http::room(),
             waiting: Arc::new(Semaphore::new(WAITING)),
         }
     }

@@ -402,7 +402,8 @@ async fn a_services_no_is_told_by_its_number_and_its_words_stay_out() -> laravel
             assert!(said.contains(&format!("HTTP {status}")), "{said}");
             assert!(!said.contains(KEY) && !said.contains("The text of"), "{said}");
             assert_eq!(laravel_queue::queue::delivery::refused(&error), is_final, "{status}");
-            http.assert_sent_count(1);
+            // It was asked too often at that moment, and may take it in the next.
+            http.assert_sent_count(if status == 429 { 5 } else { 1 });
         }
         let _http = client::fake().with("*", client::failed_connection());
         let why = send("Hello").await.unwrap_err().to_string();
@@ -690,6 +691,46 @@ async fn an_address_that_somebody_named_leads_to_nothing_inside() -> laravel::Re
             called = listener.accept() => assert!(called.is_ok(), "one's own is called"),
         }
         assert!(http::client_to(&format!("http://localhost:{}/", port ^ 1)).is_err());
+
+        Ok(())
+    })
+    .await
+}
+
+/// A name of the internet's own form may lead inside. Whoever runs the application names it with a port, and its
+/// other ports stay out of reach.
+#[laravel::test]
+async fn a_server_of_ones_own_is_asked_at_the_port_that_was_named_and_at_no_other() -> laravel::Result<()> {
+    let one = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
+    let (named, unnamed) = (port(&one), port(&other));
+    let app = with(&World::default())
+        .with_env("MAILER_HOSTS_INSIDE", format!("files.localhost:{named}"))
+        .create();
+    app.scope(async || {
+        // A system may not know that every name under `localhost` is its own.
+        if otwdesign_mailer::host::addresses("files.localhost", named)
+            .await
+            .is_none()
+        {
+            return Ok(());
+        }
+        let ask = async |port: u16| {
+            let url = format!("http://files.localhost:{port}/");
+            let client = http::client_to(&url)?;
+            let answer = client.get(&url).stream().await;
+
+            Ok::<_, Failure>(answer.is_ok())
+        };
+        tokio::select! {
+            asked = ask(named) => panic!("it ended: {asked:?}"),
+            called = one.accept() => assert!(called.is_ok()),
+        }
+        tokio::select! {
+            asked = ask(unnamed) => assert!(!asked.unwrap_or_default(), "it isn't asked"),
+            _ = other.accept() => panic!("a port that nobody named was called"),
+        }
 
         Ok(())
     })

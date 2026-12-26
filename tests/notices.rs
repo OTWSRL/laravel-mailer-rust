@@ -511,16 +511,11 @@ async fn a_word_waits_for_no_place() -> laravel::Result<()> {
         choose(Some(coop), None).await?;
         world.state().room = Some(1);
         let mut browser = Browser::of(&app, &ada).await;
-        // Two that take every place there is, the one for private mails too.
+        // Two that take every place there is, the one for codes too.
         world.loft("Coop", Mood::Hangs);
-        let held: Vec<_> = ["one", "two"]
+        let held: Vec<_> = [note("Order"), a_code()]
             .into_iter()
-            .map(|who| {
-                laravel::task::spawn(async move {
-                    let mail = note("Your code").with(otwdesign_admin::mail::Private);
-                    laravel::mail::to(format!("{who}@example.test")).send(mail).await
-                })
-            })
+            .map(|mail| laravel::task::spawn(async move { laravel::mail::to("cy@example.test").send(mail).await }))
             .collect();
         until(async || world.state().asked == 2).await;
         world.loft("Coop", Mood::Well);

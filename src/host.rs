@@ -224,9 +224,9 @@ pub(crate) enum Names {
     /// Those that a person names: they are judged as a mail server's is, with the servers that whoever
     /// runs the application named as their own ([`Inside::at`] the port that is called).
     Named(Inside),
-    /// The same for one that came with a mail. They have a few places of their own, so that nobody's
-    /// mail keeps a person's server from being looked up.
-    Strange(Inside),
+    /// Those that came with a mail, which may lead to no server inside at all. They have a few places of their
+    /// own, so that nobody's mail keeps a person's server from being looked up.
+    Strange,
 }
 
 impl Resolve for Names {
@@ -235,7 +235,7 @@ impl Resolve for Names {
         let (own, places) = match self {
             Self::Known => (None, None),
             Self::Named(inside) => (Some(inside.names(&host)), None),
-            Self::Strange(inside) => (Some(inside.names(&host)), Some(&*STRANGE)),
+            Self::Strange => (Some(false), Some(&*STRANGE)),
         };
         Box::pin(async move {
             let found = found(&host, places).await;
@@ -348,6 +348,15 @@ fn public_v6(address: Ipv6Addr) -> bool {
         || (first == 0x3fff && second < 0x1000);
 
     given_out && !set_aside
+}
+
+/// Has every look-up of `name` wait until the sender it gives is dropped.
+#[cfg(test)]
+pub(crate) fn never_found(name: &str) -> watch::Sender<Option<Vec<IpAddr>>> {
+    let (tell, told) = watch::channel(None);
+    UNDER_WAY.lock().unwrap().insert(name.to_owned(), told);
+
+    tell
 }
 
 #[cfg(test)]
@@ -543,9 +552,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_is_looked_up_once_at_a_time_and_everybody_is_told() {
-        let (tell, told) = watch::channel(None);
         let name = "slow.example.test";
-        UNDER_WAY.lock().unwrap().insert(name.to_owned(), told);
+        let tell = never_found(name);
         let asked: Vec<_> = (0..500).map(|_| tokio::spawn(found(name, None))).collect();
         tokio::task::yield_now().await;
         assert_eq!(UNDER_WAY.lock().unwrap().keys().filter(|one| *one == name).count(), 1);
@@ -556,6 +564,19 @@ mod tests {
         }
         drop(Ended(name.to_owned()));
         assert!(!UNDER_WAY.lock().unwrap().contains_key(name));
+    }
+
+    /// An address in figures leads to itself, and nobody is asked for it.
+    #[tokio::test]
+    async fn names_that_come_with_mails_have_a_few_places_that_nobody_else_needs() {
+        let resolve = async |names: Names| names.resolve("1.1.1.1".parse().unwrap()).await.is_ok();
+        assert!(resolve(Names::Strange).await);
+        let places = u32::try_from(MOST_STRANGE).unwrap();
+        let taken = Arc::clone(&STRANGE).acquire_many_owned(places).await.unwrap();
+        assert!(!resolve(Names::Strange).await);
+        assert!(resolve(Names::Named(Inside::default())).await && resolve(Names::Known).await);
+        drop(taken);
+        assert!(resolve(Names::Strange).await);
     }
 
     #[tokio::test]
@@ -593,15 +614,19 @@ mod tests {
         let resolve = async |names: Names| {
             // No other test looks this one up.
             let found = names.resolve("127.0.0.8".parse().unwrap()).await;
-            found.is_ok()
+            found.err().map(|error| error.to_string())
         };
-        let inside = || Inside::read("127.0.0.8:80").unwrap();
-        let _held = Arc::clone(&STRANGE)
+        let inside = Inside::read("127.0.0.8:80").unwrap();
+        let held = Arc::clone(&STRANGE)
             .acquire_many_owned(u32::try_from(MOST_STRANGE).unwrap())
             .await
             .unwrap();
-        assert!(!resolve(Names::Strange(inside())).await, "there is no place");
-        assert!(resolve(Names::Named(inside())).await);
+        let why = resolve(Names::Strange).await.unwrap();
+        assert!(why.contains("could not be looked up"), "there is no place: {why}");
+        assert_eq!(resolve(Names::Named(inside)).await, None);
+        drop(held);
+        let why = resolve(Names::Strange).await.unwrap();
+        assert!(why.contains("own machine or network"), "whoever named it: {why}");
     }
 
     #[tokio::test]

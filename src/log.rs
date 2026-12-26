@@ -7,7 +7,7 @@
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::Duration;
 
-use laravel::db::{self, Builder, col, values};
+use laravel::db::{self, Builder, Values, col, values};
 use laravel::mail::{Address, Email, Message, SentMessage};
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::Private;
@@ -20,7 +20,7 @@ use crate::names::MAILER;
 use crate::service::{Mailer, cleaned, in_a_line};
 use crate::sight::Sight;
 use crate::store::{self, Choices, now};
-use crate::{options, sweep, token};
+use crate::{options, sweep, token, work};
 
 pub(crate) const LOG: &str = "mailer_log";
 pub(crate) const CONTENTS: &str = "mailer_contents";
@@ -37,6 +37,9 @@ const WRITING: Duration = Duration::from_secs(2);
 
 /// How long an entry may take that nobody waits for: somebody may hold the log's table for a while.
 const WRITING_BEHIND: Duration = Duration::from_secs(60);
+
+/// How long one waits before it asks again, where the database gave up on it.
+const AGAIN: Duration = Duration::from_millis(500);
 
 /// How much of a subject is read, in characters. More than the four hundred or so a column and a
 /// code across its end need, and little enough to be read in no time, whoever wrote it.
@@ -179,7 +182,7 @@ impl Outcome {
 }
 
 /// All of a mail but its text and its HTML, to send it again and to show it.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Envelope {
     pub(crate) from: Address,
     pub(crate) reply_to: Vec<Address>,
@@ -198,6 +201,7 @@ pub(crate) struct Envelope {
 }
 
 /// What a mail said, as it is kept.
+#[derive(Clone)]
 pub(crate) struct Kept {
     pub(crate) envelope: Envelope,
     pub(crate) html: Option<String>,
@@ -337,17 +341,16 @@ pub(crate) async fn write(
     if !place.in_transaction {
         return store(entry, WRITING).await;
     }
-    let mail = entry.mail.clone();
-    let begun = laravel::task::background(async move {
+    // Refused while the application stops, or ended with it: then it says so as it goes.
+    let unsaid = Unsaid::entry(&entry.mail);
+    let _ = laravel::task::background(async move {
         if let Some(ended) = place.ended {
             let _ = ended.await;
         }
+        unsaid.over();
         store(entry, WRITING_BEHIND).await;
         Ok(())
     });
-    if let Err(error) = begun {
-        unwritten(&mail, &error);
-    }
 
     Before::CantTell
 }
@@ -365,6 +368,44 @@ pub(crate) async fn ahead_of(email: &Email, choices: &Choices, connection: Optio
     };
 
     Some(store(Entry::of(email, choices, outcome), WRITING).await)
+}
+
+/// Says that a mail's end isn't written down, when what was to write it is let go of: the application was told to stop,
+/// and ends whatever is still under way after a while.
+pub(crate) struct Unsaid {
+    mail: Option<String>,
+    what: &'static str,
+}
+
+impl Unsaid {
+    /// For a mail that is on its way.
+    pub(crate) fn of(email: &Email) -> Self {
+        Self {
+            mail: Some(email.id().to_owned()),
+            what: "the application ended while a mail was on its way, so it may have gone",
+        }
+    }
+
+    /// For the entry of a mail that ended.
+    fn entry(mail: &str) -> Self {
+        Self {
+            mail: Some(mail.to_owned()),
+            what: "the application ended before the email log had room for a mail's entry",
+        }
+    }
+
+    /// It is written down, or said in another way.
+    pub(crate) fn over(mut self) {
+        self.mail = None;
+    }
+}
+
+impl Drop for Unsaid {
+    fn drop(&mut self) {
+        if let Some(mail) = &self.mail {
+            tracing::error!(mail, "Email: {}. The email log doesn't say so", self.what);
+        }
+    }
 }
 
 /// The error is the database's own and may quote the row, so its kind is said and no more.
@@ -389,8 +430,12 @@ async fn store(entry: Entry, within: Duration) -> Before {
     };
     let room = mailer.lanes().room(entry.weight());
     let most = if room.is_some() { WRITING_BEHIND } else { within };
+    let name = mail.clone();
     let writing = async move {
-        let written = mailer.lanes().entries.ask(most, entry.store()).await;
+        let unsaid = Unsaid::entry(&mail);
+        let end = tokio::time::Instant::now() + most;
+        let written = mailer.lanes().entries.ask(most, entry.store(end)).await;
+        unsaid.over();
         drop(room);
         match written {
             Some(Ok(Written::New)) => {
@@ -410,23 +455,21 @@ async fn store(entry: Entry, within: Duration) -> Before {
 
         Before::CantTell
     };
-    let mut writing = Box::pin(writing);
-    if let Ok(before) = tokio::time::timeout(within, &mut writing).await {
-        return before;
-    }
-    // Refused while the application stops: then the line in the log is all there is.
-    let behind = laravel::task::background(async move {
-        writing.await;
-        Ok(())
-    });
-    if let Err(error) = behind {
-        tracing::error!(
-            status = error.status().as_u16(),
-            "Email: the application stops before the log had room for a mail's entry"
-        );
-    }
+    // In a task of its own from the start: what is kept of a mail is written in a transaction, which ends when it
+    // changes the task it runs in. While the application stops there is none, and it ends with this wait.
+    match tokio::time::timeout(within, work::to_its_end(writing)).await {
+        Ok(written) => written.unwrap_or(Before::CantTell),
+        Err(_) => {
+            // Whoever ends the application may do it without a word.
+            tracing::warn!(
+                mail = name,
+                "Email: a mail's entry waits for the email log, which takes none at the moment. Should the application \
+                 end before it is written, this line is all there is"
+            );
 
-    Before::CantTell
+            Before::CantTell
+        }
+    }
 }
 
 /// What became of an entry.
@@ -502,8 +545,9 @@ impl Entry {
             + self.kept.as_ref().map_or(0, Kept::weight)
     }
 
-    /// Writes the entry, or what came of this try into the one that is there.
-    async fn store(self) -> laravel::Result<Written> {
+    /// Writes the entry, or what came of this try into the one that is there. Where one writer keeps all others out and
+    /// the database gives up on them after some seconds, it is asked again until `end`.
+    async fn store(self, end: tokio::time::Instant) -> laravel::Result<Written> {
         let at = now();
         let service_id = self.outcome.service_id.as_deref().map(cleaned);
         let problem: Option<String> = self
@@ -525,30 +569,24 @@ impl Entry {
             created_at: at,
             updated_at: at,
         };
-        let written = match self.kept {
-            None => db::table(LOG).insert_get_id(row, "id").await.map(drop),
-            Some(kept) => {
-                let weight = i64::try_from(kept.weight()).unwrap_or(i64::MAX);
-                let written = db::transaction(async move |_| {
-                    let id: i64 = db::table(LOG).insert_get_id(row, "id").await?;
-                    db::table(CONTENTS)
-                        .insert(values! {
-                            log_id: id,
-                            envelope: serde_json::to_string(&kept.envelope)?,
-                            html: kept.html,
-                            text: kept.text,
-                            weight: weight,
-                        })
-                        .await?;
-
-                    Ok(id)
-                })
-                .await;
-                match written {
-                    Ok(id) => only_while_kept(id).await,
-                    Err(error) => Err(error),
-                }
+        let mut next = Some((row, self.kept));
+        let written = loop {
+            let Some((row, kept)) = next.take() else {
+                break Err(laravel::Error::msg("there is nothing to write"));
+            };
+            let has_one_writer = db::default_connection()?.driver() == db::Driver::Sqlite;
+            next = has_one_writer.then(|| (row.clone(), kept.clone()));
+            let written = insert(row, kept).await;
+            let is_over = tokio::time::Instant::now() + AGAIN > end;
+            if is_over || next.is_none() || !written.as_ref().is_err_and(is_locked) {
+                break written;
             }
+            tokio::time::sleep(AGAIN).await;
+        };
+        let written = match written {
+            Ok(Some(id)) => only_while_kept(id).await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
         };
         let error = match written {
             Ok(()) => return Ok(Written::New),
@@ -592,6 +630,38 @@ impl Entry {
 
         Ok(Written::Again { before })
     }
+}
+
+/// Writes the `row` of an entry, with what is `kept` of the mail. Gives the entry's id when something is.
+async fn insert(row: Values, kept: Option<Kept>) -> laravel::Result<Option<i64>> {
+    let Some(kept) = kept else {
+        return db::table(LOG).insert_get_id(row, "id").await.map(|_| None);
+    };
+    let weight = i64::try_from(kept.weight()).unwrap_or(i64::MAX);
+
+    db::transaction(async move |_| {
+        let id: i64 = db::table(LOG).insert_get_id(row, "id").await?;
+        db::table(CONTENTS)
+            .insert(values! {
+                log_id: id,
+                envelope: serde_json::to_string(&kept.envelope)?,
+                html: kept.html,
+                text: kept.text,
+                weight: weight,
+            })
+            .await?;
+
+        Ok(Some(id))
+    })
+    .await
+}
+
+/// Whether the database is held by somebody else's write, so that it takes this one later.
+fn is_locked(error: &laravel::Error) -> bool {
+    error
+        .downcast_ref::<db::DatabaseError>()
+        .and_then(db::DatabaseError::as_server_error)
+        .is_some_and(|error| matches!(error.kind, db::ErrorKind::Busy | db::ErrorKind::Locked))
 }
 
 /// Takes what the mail of the entry `id` said out again, if somebody switched the keeping off while

@@ -592,7 +592,7 @@ async fn a_flood_of_mails_never_takes_a_servers_every_call() -> laravel::Result<
         let code = async {
             sleep(Duration::from_millis(200)).await;
             let began = Instant::now();
-            let code = note("Your code").with(otwdesign_admin::mail::Private);
+            let code = a_code();
             mail::to("ada@example.test").send(code).await.map(|_| began.elapsed())
         };
         let (sent, code) = tokio::join!(flood, code);
@@ -600,16 +600,23 @@ async fn a_flood_of_mails_never_takes_a_servers_every_call() -> laravel::Result<
         assert!(sent.iter().all(Result::is_ok), "each has its turn");
         assert!(office.state().here.1 <= 3);
 
-        // Another of the server's customers has its calls: a code is tried again, an ordinary mail isn't.
+        // Another of the server's customers has its calls for a moment: then each is tried again.
         office.state().room = Some(0);
         let theirs = async {
             sleep(Duration::from_millis(1_200)).await;
             office.state().room = Some(3);
         };
-        let private = mail::to("ada@example.test").send(note("Your code").with(otwdesign_admin::mail::Private));
-        let (ordinary, private, ()) = tokio::join!(send("Contact"), private, theirs);
-        assert!(ordinary.unwrap_err().to_string().contains("too many calls"));
-        private?;
+        let code = mail::to("ada@example.test").send(a_code());
+        let (ordinary, code, ()) = tokio::join!(send("Contact"), code, theirs);
+        ordinary?;
+        code?;
+
+        // For good: an ordinary one has five tries, with its place, and gives up.
+        office.state().room = Some(0);
+        let began = Instant::now();
+        let error = send("Contact").await.unwrap_err().to_string();
+        assert!(error.contains("too many calls"), "{error}");
+        assert!(began.elapsed() < Duration::from_millis(5_500), "{:?}", began.elapsed());
 
         Ok(())
     })
@@ -628,7 +635,7 @@ async fn where_mails_go_one_at_a_time_a_code_goes_beside_them() -> laravel::Resu
         let code = async {
             sleep(Duration::from_millis(300)).await;
             let began = Instant::now();
-            let code = note("Your code").with(otwdesign_admin::mail::Private);
+            let code = a_code();
             mail::to("ada@example.test").send(code).await.map(|_| began.elapsed())
         };
         let (one, two, code) = tokio::join!(send("One"), send("Two"), code);
@@ -642,46 +649,30 @@ async fn where_mails_go_one_at_a_time_a_code_goes_beside_them() -> laravel::Resu
     .await
 }
 
-/// Whoever may name a file's address may name one that never answers.
+/// Whoever may name a file's address may name one inside. The servers that are named there are named for mail.
 #[laravel::test]
-async fn a_file_that_never_comes_keeps_no_other_mail_waiting() -> laravel::Result<()> {
+async fn a_file_is_fetched_from_no_server_inside_not_even_a_named_one() -> laravel::Result<()> {
     let world = World::default();
     let office = PostOffice::open().await;
-    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = silent.local_addr().unwrap().port();
-    let called = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let calls = std::sync::Arc::clone(&called);
-    tokio::spawn(async move {
-        while let Ok((call, _)) = silent.accept().await {
-            calls.lock().unwrap().push(call);
-        }
-    });
-    let inside = format!("localhost:{},localhost:{port}", office.port);
-    let app = with(&world).with_env("MAILER_HOSTS_INSIDE", inside).create();
+    let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = inside.local_addr().unwrap().port();
+    let named = format!("localhost:{},localhost:{port},127.0.0.1:{port}", office.port);
+    let app = with(&world).with_env("MAILER_HOSTS_INSIDE", named).create();
     app.scope(async || {
         choose(Some(smtp(&office, json!({}), "").await?), None).await?;
-        let flood = futures_util::future::join_all((0..12).map(|_| async move {
-            let file = Attachment::from_url(format!("https://localhost:{port}/file.txt"));
-            mail::to("ada@example.test")
-                .send(note("Your export").attach(file))
-                .await
-        }));
-        let others = async {
-            sleep(Duration::from_millis(300)).await;
-            let began = Instant::now();
-            for _ in 0..5 {
-                send("Contact").await?;
+        for host in ["localhost", "127.0.0.1"] {
+            let file = Attachment::from_url(format!("https://{host}:{port}/salaries.txt"));
+            let sent = mail::to("ada@example.test").send(note("Your export").attach(file));
+            tokio::select! {
+                sent = sent => {
+                    let why = sent.unwrap_err().to_string();
+                    assert!(why.contains("leads nowhere this site may go"), "{host}: {why}");
+                }
+                _ = inside.accept() => panic!("{host} was called"),
             }
-            // Each that is fetched holds memory and a call to somebody's server.
-            assert_eq!(called.lock().unwrap().len(), 4);
-            Ok::<_, laravel::Error>(began.elapsed())
-        };
-        let (flood, others) = tokio::join!(flood, others);
-        assert!(others? < Duration::from_secs(2));
-        for sent in flood {
-            let why = sent.unwrap_err().to_string();
-            assert!(why.contains("file") && !why.contains("may have gone"), "{why}");
         }
+        send("Hello").await?;
+        assert_eq!(office.taken().len(), 1, "the mail server that was named is reached");
 
         Ok(())
     })

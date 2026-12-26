@@ -523,7 +523,7 @@ async fn a_code_gets_through_a_flood_at_a_service_that_counts_by_the_second() ->
         let codes = futures_util::future::join_all((1..8).map(|nth| async move {
             tokio::time::sleep(Duration::from_millis(1_130 * nth)).await;
             let began = Instant::now();
-            let sent = mail::to("ada@example.test").send(note("Your code").with(Private)).await;
+            let sent = mail::to("ada@example.test").send(a_code()).await;
 
             (sent.is_ok(), began.elapsed())
         }));
@@ -532,6 +532,112 @@ async fn a_code_gets_through_a_flood_at_a_service_that_counts_by_the_second() ->
             assert!(*is_sent && *after < Duration::from_secs(4), "{codes:?}");
         }
         assert!(flood.iter().filter(|is_sent| **is_sent).count() > 5, "the others go on");
+
+        Ok(())
+    })
+    .await
+}
+
+/// A page that mails a private link to whoever is typed: a stranger sends it a thousand addresses. Neither the orders
+/// nor the codes of those who gave their password may wait for that, not even a code to an address that is flooded.
+#[laravel::test]
+async fn a_flood_of_private_links_holds_back_neither_an_order_nor_a_code() -> laravel::Result<()> {
+    for (counts, to_ada) in [(false, false), (false, true), (true, false)] {
+        let world = World::default();
+        let app = with(&world).create();
+        app.scope(async || {
+            choose(Some(loft("Coop").await?), None).await?;
+            if counts {
+                world.state().in_a_second = Some(5);
+            } else {
+                // Three at once, a second for each.
+                world.state().room = Some(3);
+                world.loft("Coop", Mood::Crowded);
+            }
+            let flood = futures_util::future::join_all((0..600).map(|nth| async move {
+                tokio::time::sleep(Duration::from_millis(17 * nth)).await;
+                let to = if to_ada {
+                    "ada@example.test".to_owned()
+                } else {
+                    format!("s{nth}@example.test")
+                };
+                mail::to(to).send(note("A link").with(Private)).await.is_ok()
+            }));
+            let honest = |is_code: bool| {
+                futures_util::future::join_all((1..5).map(move |nth| async move {
+                    tokio::time::sleep(Duration::from_millis(1_930 * nth)).await;
+                    let began = Instant::now();
+                    let message = if is_code { a_code() } else { note("Order") };
+
+                    (
+                        mail::to("ada@example.test").send(message).await.is_ok(),
+                        began.elapsed(),
+                    )
+                }))
+            };
+            let (flood, orders, codes) = tokio::join!(flood, honest(false), honest(true));
+            let slowest = |all: &[(bool, Duration)]| all.iter().map(|(_, after)| *after).max();
+            assert!(codes.iter().all(|(is_sent, _)| *is_sent), "{counts} {to_ada} {codes:?}");
+            assert!(
+                orders.iter().all(|(is_sent, _)| *is_sent),
+                "{counts} {to_ada} {orders:?}"
+            );
+            assert!(slowest(&codes) < Some(Duration::from_secs(3)), "{codes:?}");
+            assert!(slowest(&orders) < Some(Duration::from_secs(7)), "{orders:?}");
+            assert!(flood.iter().filter(|is_sent| **is_sent).count() > 5, "the links go on");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Files are kept until their mail has gone, and a stranger may send many mails with large ones. There is room for a
+/// hundred megabytes of them, and whoever finds none is told at once. A mail with a small file needs no room.
+#[laravel::test]
+async fn large_files_have_so_much_room_together_and_small_ones_need_none() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        world.loft("Coop", Mood::Crowded);
+        let of = |megabytes: usize| laravel::http::client::response().body(vec![b'x'; megabytes * 1024 * 1024]);
+        let _http = laravel::http::client::fake()
+            .with("https://files.example.com/large", of(12))
+            .with(
+                "https://files.example.com/small",
+                laravel::http::client::response().body("small"),
+            )
+            .prevent_stray_requests();
+        let with_a_file = |name: &str| {
+            let file = Attachment::from_url(format!("https://files.example.com/{name}"));
+            mail::to("ada@example.test").send(note(name).attach(file))
+        };
+        let began = Instant::now();
+        let large = futures_util::future::join_all((0..12).map(|_| async {
+            let sent = with_a_file("large").await;
+
+            (sent.map_err(|error| error.to_string()), began.elapsed())
+        }));
+        let small = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            with_a_file("small").await
+        };
+        let (large, small) = tokio::join!(large, small);
+        small?;
+        let refused: Vec<_> = large.iter().filter(|(sent, _)| sent.is_err()).collect();
+        assert_eq!(refused.len(), 4, "eight have room: {large:?}");
+        for (sent, after) in refused {
+            let why = sent.as_ref().unwrap_err();
+            assert!(
+                why.contains("large files at once") && !why.contains("may have gone"),
+                "{why}"
+            );
+            assert!(*after < Duration::from_millis(900), "{after:?}");
+        }
+        with_a_file("large").await?;
 
         Ok(())
     })
@@ -936,6 +1042,45 @@ async fn who_has_a_mail_gets_it_no_more_when_the_service_fails_for_the_others() 
         world.state().room = Some(0);
         mail::to("a@example.test").send(note("To one")).await?;
         assert_eq!(world.brought_by(), ["Barn"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A service that takes a mail and leaves everybody out has sent it to nobody.
+#[laravel::test]
+async fn a_mail_that_nobody_gets_is_not_sent() -> laravel::Result<()> {
+    let world = World::default();
+    world.state().answer = Some(|settings, letter| {
+        if settings.get("loft") == "Coop" {
+            letter.left_out("Ada@example.test", "The mailbox is full.");
+            letter.left_out("bo@example.test", "No such person.");
+            letter.left_out("somebody@else.test", "Who?");
+        }
+
+        Ok(SentMessage::new("1"))
+    });
+    let app = with(&world).create();
+    app.scope(async || {
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        let to = ["ada@example.test", "bo@example.test"];
+        choose(Some(coop), None).await?;
+        let said = mail::to(to).send(note("News")).await.map(drop).unwrap_err();
+        assert!(said.to_string().contains("The mailbox is full"), "{said}");
+        // One of three has it.
+        mail::to([to[0], to[1], "cy@example.test"]).send(note("News")).await?;
+        // And the backup gets it to both.
+        choose(Some(coop), Some(barn)).await?;
+        mail::to(to).send(note("News")).await?;
+
+        let all = entries().await?;
+        let status: Vec<&str> = all.iter().map(|entry| entry.status.as_str()).collect();
+        assert_eq!(status, ["failed", "sent", "sent"]);
+        let problems: Vec<&str> = all.iter().filter_map(|entry| entry.problem.as_deref()).collect();
+        assert!(problems[0].contains("The mailbox is full"), "{problems:?}");
+        assert!(problems[1].contains("Not to ada@example.test"), "{problems:?}");
+        assert!(problems[2].contains("Coop: Nobody got it"), "{problems:?}");
 
         Ok(())
     })

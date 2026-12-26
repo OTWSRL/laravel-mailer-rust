@@ -18,6 +18,7 @@ use laravel::model::{self, create, model};
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
 use otwdesign_admin::Field;
+use otwdesign_admin::mail::{Awaited, Private};
 use otwdesign_mailer::{Failure, Letter, Problem, RegistersMailer, Service, Settings};
 use serde_json::{Value, json};
 use spatie_permission::{HasRoles, PermissionRegistrar};
@@ -125,6 +126,11 @@ pub struct Arrived {
     pub html: String,
     pub files: Vec<(String, usize)>,
     pub private: bool,
+}
+
+/// A mail with a code in it, as it goes out after the right password.
+pub fn a_code() -> Message {
+    note("Your code").with(Private).with(Awaited)
 }
 
 /// What a service says to a mail.
@@ -235,7 +241,7 @@ impl Transport for Own {
             text: email.text().unwrap_or_default().to_owned(),
             html: email.html().unwrap_or_default().to_owned(),
             files,
-            private: otwdesign_admin::mail::Private::marks(email),
+            private: Private::marks(email),
         });
 
         Ok(SentMessage::new("own-1"))

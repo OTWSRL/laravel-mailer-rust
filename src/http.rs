@@ -21,6 +21,7 @@ use futures_util::StreamExt;
 use laravel::http::client::{Client, Error, PendingRequest, reqwest};
 use laravel::time::ToSpan;
 use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config;
 use crate::host::{self, Inside, Names};
@@ -65,7 +66,7 @@ fn to_named(inside: Inside, by: By) -> Client {
     }
     let names = match by {
         By::Person => Names::Named(inside.clone()),
-        By::Mail => Names::Strange(inside.clone()),
+        By::Mail => Names::Strange,
     };
     let client = of(names).configure_transport(reqwest::ClientBuilder::no_proxy);
     clients.push((inside, by, client.clone()));
@@ -98,7 +99,11 @@ pub fn client_to(url: &str) -> Result<Client, Failure> {
 }
 
 fn client_for(url: &str, by: By) -> Result<Client, Failure> {
-    let inside = config::inside();
+    // The servers inside were named for the site's own mail, by who runs it. A stranger may have written the mail.
+    let inside = match by {
+        By::Person => config::inside(),
+        By::Mail => Inside::default(),
+    };
     let called = reqwest::Url::parse(url)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
@@ -245,11 +250,69 @@ impl Answer {
 /// The most redirects of a file's address that are followed.
 const MOST_MOVES: usize = 3;
 
+/// So many bytes of a mail's files are kept without a share of the [`room`] there is: an invoice has fewer, and
+/// a mail's own text may have more.
+const SMALL: usize = 256 * 1024;
+
+/// How much is taken of the room at once.
+const SHARE: usize = 64 * 1024;
+
+/// The most that the files of all mails take together in each copy of the application, but for [`SMALL`] of each.
+const MOST_KEPT: usize = 100 * 1024 * 1024;
+
+/// The room for the files of all mails, in shares.
+pub(crate) fn room() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(MOST_KEPT / SHARE))
+}
+
+/// What a mail keeps of files from the web, with its share of the room until it lets them go.
+///
+/// What counts is what has come. So an address that never answers holds nothing of what others need, and one that
+/// lets its bytes drip holds those. Nobody waits for a share: they would keep what they have meanwhile, and wait for
+/// one another.
+pub(crate) struct Kept {
+    room: Arc<Semaphore>,
+    share: Option<OwnedSemaphorePermit>,
+    bytes: usize,
+}
+
+impl Kept {
+    pub(crate) const fn new(room: Arc<Semaphore>) -> Self {
+        Self {
+            room,
+            share: None,
+            bytes: 0,
+        }
+    }
+
+    /// Whether there is room for `more` bytes.
+    fn takes(&mut self, more: usize) -> bool {
+        self.bytes += more;
+        let needed = self.bytes.saturating_sub(SMALL).div_ceil(SHARE);
+        let held = self.share.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
+        let Ok(missing) = u32::try_from(needed.saturating_sub(held)) else {
+            return false;
+        };
+        if missing == 0 {
+            return true;
+        }
+        let Ok(another) = Arc::clone(&self.room).try_acquire_many_owned(missing) else {
+            return false;
+        };
+        match &mut self.share {
+            Some(share) => share.merge(another),
+            share => *share = Some(another),
+        }
+
+        true
+    }
+}
+
 /// The file at `url`, which came with a mail, or `None` when it weighs more than `most` bytes.
 ///
 /// Whoever wrote the mail may have let a stranger name the address. So each address it leads to is
-/// judged like one that a person types.
-pub(crate) async fn file(url: &str, most: usize) -> Result<Option<Vec<u8>>, Failure> {
+/// judged like one that a person types, and none inside is reached, whatever the environment names.
+pub(crate) async fn file(url: &str, most: usize, kept: &mut Kept) -> Result<Option<Vec<u8>>, Failure> {
     let unread = || Failure::not_now("A file that goes with the mail couldn't be fetched from its address.");
     let mut url = reqwest::Url::parse(url).map_err(|_| unread())?;
     for _ in 0..=MOST_MOVES {
@@ -273,6 +336,12 @@ pub(crate) async fn file(url: &str, most: usize) -> Result<Option<Vec<u8>>, Fail
             let chunk = chunk.map_err(|_| unread())?;
             if data.len() + chunk.len() > most {
                 return Ok(None);
+            }
+            if !kept.takes(chunk.len()) {
+                return Err(Failure::not_now(
+                    "This site has too many large files at once on their way with emails, so there was no room for \
+                     this one's.",
+                ));
             }
             data.extend_from_slice(&chunk);
         }
@@ -304,6 +373,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_mail_takes_room_for_what_has_come_and_gives_all_of_it_back() {
+        let room = room();
+        let free = || room.available_permits() * SHARE;
+        let mut kept = Kept::new(Arc::clone(&room));
+        assert!(kept.takes(SMALL) && free() == MOST_KEPT, "a small file needs none");
+        assert!(kept.takes(1) && free() == MOST_KEPT - SHARE);
+        assert!(kept.takes(SHARE - 1) && free() == MOST_KEPT - SHARE);
+        assert!(kept.takes(10 * SHARE) && free() == MOST_KEPT - 11 * SHARE);
+
+        let mut other = Kept::new(Arc::clone(&room));
+        assert!(!other.takes(MOST_KEPT + SMALL), "there isn't so much");
+        assert_eq!(free(), MOST_KEPT - 11 * SHARE, "and nothing is held for it");
+        drop((kept, other));
+        assert_eq!(free(), MOST_KEPT);
+    }
+
     #[laravel::test]
     async fn a_file_is_read_no_further_than_it_may_weigh() -> laravel::Result<()> {
         application()
@@ -312,7 +398,10 @@ mod tests {
                 let _http = laravel::http::client::fake()
                     .with(url, laravel::http::client::response().body("eleven byte"))
                     .prevent_stray_requests();
-                let weighs = async |most| file(url, most).await.map(|data| data.map(|data| data.len()));
+                let weighs = async |most| {
+                    let read = file(url, most, &mut Kept::new(room())).await;
+                    read.map(|data| data.map(|data| data.len()))
+                };
                 assert_eq!(weighs(11).await.unwrap(), Some(11));
                 assert_eq!(weighs(10).await.unwrap(), None);
 
@@ -354,7 +443,7 @@ mod tests {
                     let http = client::fake()
                         .with(begin, response().status(302).header("Location", next))
                         .with("*", response().body("its bytes"));
-                    let read = file(begin, 100).await;
+                    let read = file(begin, 100, &mut Kept::new(room())).await;
                     assert_eq!(read.is_ok_and(|read| read.is_some()), is_followed, "{next}");
                     http.assert_sent_count(if is_followed { 2 } else { 1 });
                 }

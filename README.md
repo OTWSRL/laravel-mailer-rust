@@ -128,10 +128,21 @@ queued mail that it took without an answer may come twice.
 
 A mail server takes a few calls at a time from one sender and turns the others away. So each connection has its places, in
 each copy of the application: three for SMTP unless its form says another number under "Emails at once", and ten for a
-service that is asked over HTTP. All of them but one are for ordinary mails. A mail with the private mark, such as a sign-in
-code or a link to a new password, may take the last one too and goes before those that wait, so a contact form that somebody
-sends a thousand times doesn't hold a code back. Of several private mails that wait the newest goes first, and one address
-never has all places: a page that sends a link to whoever types an address can be flooded too.
+service that is asked over HTTP. Who can cause a mail says how it gets one:
+
+- **A sign-in code goes first**, and one place is kept for these alone. Only somebody who gave the right password has one
+  sent, so no flood stands in its way. The mark `otwdesign_admin::mail::Awaited` says so on a mail, and a test email counts as
+  one. Never put it on a mail that a page sends for a stranger.
+- **A private mail**, such as a link to a new password, goes before the ordinary ones. When some of these wait too, they
+  take turns. So neither a contact form nor a page that sends a link to whoever types an address stops the other's mails.
+- **All others** go in the order they came.
+
+Of several codes or private mails that wait the newest goes first, and one address never has all places. A page that sends
+private links to whoever types an address can still be flooded so that the links of others come late or not at all: limit
+how often one visitor may ask, as the framework's `throttle` does.
+
+When a service says that it was asked too often, all but the codes rest for a second and are then tried again, an ordinary
+mail up to four times.
 
 A mail waits for a place for half of its time at most. Then it is the backup's turn, or the queue's. An ordinary one waits
 for up to fifteen seconds at its last connection. **What comes in bursts belongs into the queue:** `mail::to(..).queue(..)`.
@@ -151,8 +162,8 @@ Resend is told each mail's own id and sends it once, however often it is asked w
 as often as any other. The other services take no such id. A newsletter that must not come twice needs a service that keeps
 count itself.
 
-A mail server that takes the call and then says nothing at all is reported the same way, though it was never handed the
-mail: the time for it was up.
+A mail server that takes the call and then says nothing at all was never handed the mail. That counts as one that can't be
+reached, and nobody gets a mail twice by it.
 
 ## Services
 
@@ -177,8 +188,11 @@ certificates. So send a test email before you choose one, and look whether it ar
   refused, so nobody can use the form to look around there. Whoever runs the application names servers of their own in the
   environment: `MAILER_HOSTS_INSIDE=mail.corp:587,127.0.0.1:1025`. A public address that this machine has itself counts as
   its own. One that only the network round it knows as this machine's, as in most clouds, can't be told from here.
-- **A file that a mail names by its address** (`Attachment::from_url`) is held to the same: it is fetched from the public
-  internet alone, and through no proxy. Resend is given the address and fetches it itself.
+- **A file that a mail names by its address** (`Attachment::from_url`) is fetched from the public internet alone, not even
+  from a server in `MAILER_HOSTS_INSIDE`, and through no proxy. Resend is given the address and fetches it itself. Files
+  from the web stay in memory until their mail has gone. Those of all mails take 100 MB together in each copy of the
+  application, not counting the first 256 KB of each mail. A mail that finds no room is let down at once, and the backup
+  or the queue has its turn.
 - **Encryption that was asked for isn't done without.** With STARTTLS a server that doesn't offer it gets no mail, and a
   certificate that isn't valid for the server's name is refused. There is no box to switch that off: for a certificate of
   your own, name its file in `MAILER_CA_FILE`. "None" with a password is refused, unless the server is one of
@@ -251,8 +265,10 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   framework's own mails to choose a new password and to confirm an address are such mails. In a subject a number of six
   digits or more stands as `…`, however it is spaced, and so does a word like `A1B2C3`. Nobody can list what a secret looks
   like, so the rule is the other way round: a link may hold words, numbers of up to five digits and dates, and with anything
-  else in it, or with anything at all behind a step like `/login/` or `/invite/`, it counts as one that lets its reader in.
-  So harmless mails aren't kept either: one with a tracking number in a link, a video's link, or an account number.
+  else in it, or with anything behind a step like `/login/` or `/invite/` but a page everybody has, `/login/help` say, it
+  counts as one that lets its reader in. So harmless mails aren't kept either: one with a parcel's or an order's number of
+  six digits or more in a link, a video's link, a link with `utm_content=button-1a`, or one to
+  `/activate-your-offer/winter`.
 - **That wall has holes:** in the text of a mail that nobody marked, "Your code is 123456" is kept where keeping is switched
   on, and so is a link whose secret looks like a word or a short number, `/go/kqzvxjwbplmr` or `?k=48213`. People who manage
   users can read it. Look at what your packages send, and ask their authors for the mark.
@@ -271,8 +287,10 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   them after the deletion.
 - **Mail that doesn't go through a connection isn't in it:** see [the table above](#what-goes-through-a-connection).
 - **A log that can't be written fails no mail.** A mail waits two seconds for its entry, which may take a minute more by
-  itself, as long as those that wait fill no more than 16 MB. After that the application's log says that one is missing, and
-  names the mail by its id.
+  itself, as long as those that wait fill no more than 16 MB. The application's log names a mail whose entry has to wait by
+  its id, and says so again when it was never written. It names a mail, too, that was on its way when the application was
+  ended: whoever stops one waits `SERVER_SHUTDOWN_TIMEOUT` for it, twenty seconds unless the application says another
+  number, and an email can take fifty.
 - **What an email looked like** is drawn when somebody presses for it, by the admin's `Card::html`: nothing in it runs or is
   fetched, and no link in it leads anywhere.
 - **Searching a large log is work for the whole database,** and so is a page more than a thousand emails back. Each copy of
@@ -332,7 +350,7 @@ cargo run -- mailer:status
 | | |
 | --- | --- |
 | `MAILER_TAKE_OVER` | `true` at first. With `false` the application's mail goes as `MAIL_MAILER` says, and [the connections are picked by hand](#what-goes-through-a-connection) |
-| `MAILER_INSTEAD_OF` | Other mailers of the application whose mail goes through the connections too, by their names with commas between them: one that was `MAIL_MAILER` until lately, whose mails may still wait in the queue |
+| `MAILER_INSTEAD_OF` | Other mailers of the application whose mail goes through the connections too, by their names with commas between them: one that was `MAIL_MAILER` until lately, whose mails may still wait in the queue. A name that no mailer has is said in the application's log at the start |
 | `MAILER_HOSTS_INSIDE` | Your own mail servers that aren't on the public internet, each with its port, with commas between them: `mail.corp:587,127.0.0.1:1025`. Only these are reached inside the network, and only to these may a password go unencrypted |
 | `MAILER_CA_FILE` | A file of certificates (PEM) that a mail server's certificate may be signed with, beside those the system trusts |
 | `MAILER_CONTENTS_MB` | 500 at first: how much of what emails said is kept, all of it together, where the settings ask for keeping it |

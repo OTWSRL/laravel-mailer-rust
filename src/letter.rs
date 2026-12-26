@@ -8,11 +8,12 @@ use std::time::Duration;
 use laravel::mail::{Address, Attachment, Email, Message, TransportOption};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as Written;
-use otwdesign_admin::mail::Private;
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use otwdesign_admin::mail::{Awaited, Private};
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::echo;
-use crate::http;
+use crate::engine::Test;
+use crate::http::{self, Kept};
 use crate::log::lowered;
 use crate::service::{Failure, cleaned, in_a_line};
 
@@ -29,7 +30,8 @@ const MOST_FILES: usize = 25 * 1024 * 1024;
 pub struct Letter<'a> {
     email: &'a Email,
     from: Address,
-    files: OnceCell<Vec<File>>,
+    /// Its files, and their share of the room for those from the web.
+    files: OnceCell<(Vec<File>, Kept)>,
     mime: OnceCell<Vec<u8>>,
     is_out: AtomicBool,
     says_when: AtomicBool,
@@ -38,8 +40,8 @@ pub struct Letter<'a> {
     left_out: Mutex<Vec<(Option<String>, String)>>,
     /// Whom the mail isn't with yet, once it is with others.
     others: Mutex<Option<Vec<String>>>,
-    /// The place for the files on the web, for as long as they are kept.
-    fetching: OnceCell<OwnedSemaphorePermit>,
+    /// The room for files from the web.
+    room: Arc<Semaphore>,
 }
 
 /// A file that goes with a mail, read and ready to be handed over.
@@ -104,7 +106,7 @@ impl std::fmt::Debug for Letter<'_> {
 }
 
 impl<'a> Letter<'a> {
-    pub(crate) fn new(email: &'a Email, from: Address) -> Self {
+    pub(crate) fn new(email: &'a Email, from: Address, room: Arc<Semaphore>) -> Self {
         Self {
             email,
             from,
@@ -115,7 +117,7 @@ impl<'a> Letter<'a> {
             goes_once: AtomicBool::new(false),
             left_out: Mutex::default(),
             others: Mutex::default(),
-            fetching: OnceCell::new(),
+            room,
         }
     }
 
@@ -167,7 +169,7 @@ impl<'a> Letter<'a> {
 
     /// Says that the service took the mail for the others and not for `address`, and `why`, in words as for
     /// [`Failure::refused`]. The email log names it, when it is one of the [`recipients`](Self::recipients). When
-    /// nobody gets the mail, fail instead.
+    /// nobody gets the mail, fail instead: with everyone left out it counts as a [`Failure::not_now`].
     pub fn left_out(&self, address: &str, why: &str) {
         // What stands in the log is the mail's own address and never the service's text.
         let all = || self.recipients().map(Address::email);
@@ -182,6 +184,19 @@ impl<'a> Letter<'a> {
     /// Whom the service that had its turn left out, and why each.
     pub(crate) fn whom_left_out(&self) -> Vec<(Option<String>, String)> {
         std::mem::take(&mut *self.left_out.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Why nobody got the mail, by a service that took it and left out everyone it was for.
+    pub(crate) fn went_to_nobody(&self) -> Option<Failure> {
+        let left_out = self.left_out.lock().unwrap_or_else(PoisonError::into_inner);
+        let without: BTreeSet<String> = left_out
+            .iter()
+            .filter_map(|(one, _)| Some(lowered(one.as_ref()?)))
+            .collect();
+        let has_it = |one: &Address| !without.contains(&lowered(one.email()));
+        let (_, why) = left_out.first().filter(|_| !self.recipients().any(has_it))?;
+
+        Some(Failure::not_now(format!("Nobody got it. {why}")))
     }
 
     /// Whether the service that has its turn was handed the mail.
@@ -250,6 +265,11 @@ impl<'a> Letter<'a> {
         let all = [self.email.to(), self.email.cc(), self.email.bcc()];
 
         lowered(all.concat().first().map_or("", Address::email))
+    }
+
+    /// Whether somebody waits for it who has shown who they are: it has the mark, or is a test email.
+    pub(crate) fn is_awaited(&self) -> bool {
+        Awaited::marks(self.email) || !matches!(self.email.option::<Test>(), Ok(None))
     }
 
     /// Who gets a copy that the others see.
@@ -322,8 +342,8 @@ impl<'a> Letter<'a> {
     }
 
     /// The files that go with it, read. One the application named by an address on the web is
-    /// fetched from there, as [`http::client_to`](crate::http::client_to) allows: from the public
-    /// internet, and from no server inside the application's network but those its environment names.
+    /// fetched from there: from the public internet, and from no server inside the application's network, not even
+    /// one that its environment names.
     ///
     /// A service that fetches files by itself is given their addresses, [`attachments`](Self::attachments),
     /// and says so: [`Service::fetches_files`](crate::Service::fetches_files).
@@ -335,9 +355,12 @@ impl<'a> Letter<'a> {
         let read = async || {
             let mut files = Vec::with_capacity(self.email.attachments().len());
             let mut weight = 0;
+            let mut kept = Kept::new(Arc::clone(&self.room));
             for attachment in self.email.attachments() {
                 let data = match attachment.url() {
-                    Some(url) => http::file(url, MOST_FILES - weight).await?.ok_or_else(too_large)?,
+                    Some(url) => http::file(url, MOST_FILES - weight, &mut kept)
+                        .await?
+                        .ok_or_else(too_large)?,
                     None => self.read(attachment).await?,
                 };
                 weight += data.len();
@@ -347,27 +370,23 @@ impl<'a> Letter<'a> {
                 files.push(File::of(attachment, data));
             }
 
-            Ok(files)
+            Ok((files, kept))
         };
 
-        self.files.get_or_try_init(read).await.map(Vec::as_slice)
+        self.files
+            .get_or_try_init(read)
+            .await
+            .map(|(files, _)| files.as_slice())
     }
 
-    /// Fetches the files that are on the web, `within` the time and with one of `places`, which is held for
-    /// as long as the letter is there: whoever may name a file's address may name one that never answers,
-    /// and one that is large.
-    pub(crate) async fn fetch(&self, places: &Arc<Semaphore>, within: Duration) -> Result<(), Failure> {
+    /// Fetches the files that are on the web, in half of the time a connection has for the mail: the other half is
+    /// for sending it. Whoever may name a file's address may name one that never answers.
+    pub(crate) async fn fetch(&self, patience: Duration) -> Result<(), Failure> {
         if !self.attachments().iter().any(|file| file.url().is_some()) {
             return Ok(());
         }
-        let place = async || Arc::clone(places).acquire_owned().await;
-        let fetching = async {
-            let place = self.fetching.get_or_try_init(place).await;
-            place.map_err(|_| Failure::not_now("The mail's files can't be fetched while this site stops."))?;
-            self.files().await
-        };
 
-        match tokio::time::timeout(within, fetching).await {
+        match tokio::time::timeout(patience / 2, self.files()).await {
             Ok(fetched) => fetched.map(drop),
             Err(_) => Err(Failure::not_now(
                 "A file that goes with the mail didn't come from its address in time.",
@@ -579,5 +598,43 @@ mod tests {
         assert!(line_of(b"Subject: one\r\n\r\nFrom: body\r\n", SENDER).is_none());
         assert!(line_of(b"", SENDER).is_none());
         assert_eq!(line_of(b"From: a\r\nTo: b\r\n\r\n", SENDER), Some(0..9));
+    }
+
+    /// A file has half of a connection's time: when it comes at the last moment, the other half is there to send.
+    #[laravel::test]
+    async fn a_file_that_does_not_come_leaves_time_to_send() -> laravel::Result<()> {
+        struct Fetches;
+
+        impl laravel::mail::Transport for Fetches {
+            async fn send(&self, email: &Email) -> laravel::Result<laravel::mail::SentMessage> {
+                let letter = Letter::new(email, email.from().clone(), http::room());
+                let began = std::time::Instant::now();
+                let why = letter.fetch(Duration::from_secs(1)).await.unwrap_err();
+                assert!(why.why().contains("in time"), "{}", why.why());
+                assert!(began.elapsed() < Duration::from_millis(900));
+
+                Ok(laravel::mail::SentMessage::default())
+            }
+        }
+
+        let _never = crate::host::never_found("never.example.test");
+        let app = laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("MAIL_MAILER", "fetches")
+            .with_config(|config, _| {
+                config
+                    .mail
+                    .add_mailer("fetches", laravel::config::mail::MailerConfig::custom("fetches"));
+            })
+            .with_services(|app| {
+                app.mail().extend("fetches", |_, _| async { Ok(Fetches) });
+            })
+            .create();
+        app.scope(async || {
+            let file = Attachment::from_url("https://never.example.test/a.pdf");
+            let message = Message::new().subject("Hello").text("Hello").attach(file);
+            laravel::mail::to("ada@example.test").send(message).await.map(drop)
+        })
+        .await
     }
 }

@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use laravel::mail::{Address, Email, SentMessage, Transport, TransportOption};
 use laravel_queue::queue::delivery::Refused;
-use otwdesign_admin::mail::Private;
+use otwdesign_admin::mail::{Awaited, Private};
 use serde::{Deserialize, Serialize};
 
 use crate::gate::Asks;
@@ -33,8 +34,12 @@ const READING: Duration = Duration::from_secs(3);
 /// is there at once, unless every connection is in a transaction that sends a mail.
 const READING_ASIDE: Duration = Duration::from_millis(500);
 
-/// How long a private mail waits before it asks a service again that has too much to do.
+/// How long the word that the way was changed waits before it asks a service again that has too much to do.
 const PAUSE: Duration = Duration::from_millis(500);
+
+/// How often an ordinary mail asks one again, at the last connection there is for it. It has its place meanwhile,
+/// and a service may say the same for the rest of the day.
+const AGAIN: u32 = 4;
 
 /// How much longer a connection has for each of so many bytes: a line that carries 12 megabits a second.
 const FOR_A_SECOND: usize = 1_500_000;
@@ -124,7 +129,7 @@ async fn send(email: &Email) -> laravel::Result<SentMessage> {
             in_transaction: place.as_ref().is_some_and(log::Place::is_in_transaction),
             rank: if is_word {
                 Rank::Word
-            } else if test.is_some() || Private::marks(email) {
+            } else if test.is_some() || Private::marks(email) || Awaited::marks(email) {
                 Rank::First
             } else {
                 Rank::Ordinary
@@ -295,7 +300,8 @@ async fn through(
     begun: Instant,
 ) -> laravel::Result<SentMessage> {
     let EntryOf { place, ahead } = entry;
-    let letter = Letter::new(email, sender(choices, email.from(), &laravel::config().mail.from));
+    let from = sender(choices, email.from(), &laravel::config().mail.from);
+    let letter = Letter::new(email, from, Arc::clone(&mailer.lanes().files));
     let gone = begun.elapsed();
     let mut turn = Turn {
         patience: patience(letter.weight().await, named.len(), gone),
@@ -304,6 +310,7 @@ async fn through(
         last: tokio::time::Instant::now() + WHOLE.saturating_sub(gone),
     };
 
+    let unsaid = log::Unsaid::of(email);
     let mut tried = Vec::with_capacity(named.len());
     for (nth, one) in named.iter().enumerate() {
         turn.is_last = nth + 1 == named.len();
@@ -329,6 +336,7 @@ async fn through(
                     problem: (!problem.is_empty()).then_some(problem),
                     ..Outcome::of(Status::Sent)
                 };
+                unsaid.over();
                 log::write(email, choices, outcome, place, ahead).await;
                 return Ok(sent);
             }
@@ -355,6 +363,7 @@ async fn through(
         problem: Some(told(&tried)),
         ..Outcome::of(if unsure { Status::Unsure } else { Status::Failed })
     };
+    unsaid.over();
     let before = log::write(email, choices, outcome, place, ahead).await;
 
     // Where nobody can tell what an earlier try came to, there is no other one.
@@ -428,14 +437,16 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
     let now = tokio::time::Instant::now;
     let mut end = turn.last.min(now() + turn.patience);
     if !service.fetches_files {
-        letter.fetch(&mailer.lanes().files, turn.patience / 2).await?;
+        letter.fetch(turn.patience).await?;
     }
     let place = if turn.rank == Rank::Word {
         None
     } else {
         let places = service.at_once(&settings)?;
-        let asks = if turn.rank == Rank::First {
-            Asks::First(letter.whom())
+        let asks = if letter.is_awaited() {
+            Asks::Awaited(letter.whom())
+        } else if turn.rank == Rank::First {
+            Asks::Private(letter.whom())
         } else {
             Asks::Ordinary
         };
@@ -451,21 +462,32 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
         Some(place)
     };
 
+    let mut again = 0;
     loop {
         let failure = match once(&service, &settings, letter, turn, end).await {
-            Ok(sent) => return Ok(taken(sent, letter, &service, &settings)),
+            Ok(sent) => match letter.went_to_nobody() {
+                None => return Ok(taken(sent, letter, &service, &settings)),
+                Some(failure) => failure,
+            },
             Err(failure) => failure,
         };
-        if let Some(place) = place.as_ref().filter(|_| failure.is_busy()) {
-            place.rest();
-        }
-        if !(failure.is_busy() && turn.rank != Rank::Ordinary) || now() + PAUSE * 2 > end {
+        let is_tried_again = failure.is_busy()
+            && match (&place, turn.rank) {
+                (Some(place), rank) => {
+                    place.rest();
+                    (rank == Rank::First || turn.is_last && again < AGAIN) && place.may_go_again(end).await
+                }
+                (None, _) => tokio::time::timeout_at(end - PAUSE, tokio::time::sleep(PAUSE))
+                    .await
+                    .is_ok(),
+            };
+        if !is_tried_again {
             return Err(failure
                 .repeatable(letter.goes_only_once())
                 .without(letter)
                 .without_secrets(service.secrets_in(&settings)));
         }
-        tokio::time::sleep(PAUSE).await;
+        again += 1;
     }
 }
 
