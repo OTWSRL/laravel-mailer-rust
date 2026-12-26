@@ -167,6 +167,87 @@ async fn the_next_connection_is_asked_last_about_whoever_was_turned_down() -> la
     .await
 }
 
+/// Coop breaks off at one of the hidden ones, and Barn is closed.
+fn broken_off_at_one(settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+    let all: Vec<&Address> = letter.recipients().collect();
+    if settings.get("loft") == "Barn" {
+        return Err(Failure::not_now("Barn is closed."));
+    }
+    letter.handing_over();
+    if all[0].email() == "01@example.test" {
+        return Err(Failure::not_known("Coop broke off."));
+    }
+    carried().to.push(names(&all));
+
+    Ok(SentMessage::default())
+}
+
+/// Nobody knows of the one a connection broke off at, so that one isn't sent it again, whatever the next connection
+/// says. Whoever would have been next is named and gets it later.
+#[laravel::test]
+async fn hidden_recipients_whose_turn_didnt_come_get_the_mail_later() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    world.state().answer = Some(broken_off_at_one);
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    app.scope(async || {
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        for backup in [None, Some(barn)] {
+            choose(Some(coop), backup).await?;
+            mail::to(Vec::<String>::new()).bcc(list(4)).send(note("News")).await?;
+            assert_eq!(brought(), [["00@example.test"]]);
+            let entry = entries().await?.pop().expect("an entry");
+            let problem = entry.problem.unwrap_or_default();
+            assert_eq!(entry.status, "partly", "{problem}");
+            assert!(problem.contains("waits in the queue for 2 of them"), "{problem}");
+            for left in &list(4)[1..] {
+                assert!(problem.contains(left), "{problem}");
+            }
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.travel(1.minutes());
+    app.command("queue:work --stop-when-empty").await;
+    let later = [["02@example.test"], ["03@example.test"]];
+    assert_eq!(brought(), [later, later].concat());
+
+    Ok(())
+}
+
+/// Two at a time, in a second and a half, and then it was asked too often.
+fn busy_after_two(_: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+    let all: Vec<&Address> = letter.recipients().collect();
+    let (two, others) = all.split_at(all.len().min(2));
+    std::thread::sleep(Duration::from_millis(1_500));
+    carried().to.push(names(two));
+    letter.went_to_all_but(others.iter().copied());
+    if others.is_empty() {
+        return Ok(SentMessage::default());
+    }
+
+    Err(Failure::busy("The pigeons were asked too often.").numbered("HTTP", 429))
+}
+
+/// A mail is tried again for five seconds, and for as long again whenever somebody more has it.
+#[laravel::test]
+async fn a_mail_that_gets_on_is_tried_again_until_all_have_it() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    world.state().answer = Some(busy_after_two);
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        mail::to(list(8)).send(note("News")).await?;
+        assert_eq!(brought().concat(), list(8));
+        assert_eq!(entries().await?.pop().expect("an entry").status, "sent");
+
+        Ok(())
+    })
+    .await
+}
+
 /// Two for a call, and it ends the call at the third.
 fn two_at_a_time(_: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
     let all: Vec<&Address> = letter.recipients().collect();

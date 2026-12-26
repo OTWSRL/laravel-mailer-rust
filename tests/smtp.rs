@@ -687,13 +687,12 @@ async fn nobody_rests_for_an_address_at_which_a_server_ends_the_call() -> larave
 async fn a_mail_that_went_to_some_in_time_goes_to_the_others_alone() -> laravel::Result<()> {
     let world = World::default();
     let (slow, other) = (PostOffice::open().await, PostOffice::open().await);
-    let app = with_offices(&world, [&slow, &other]).create();
+    let app = with_offices(&world, [&slow, &other])
+        .with_env("QUEUE_CONNECTION", "database")
+        .create();
     app.scope(async || {
-        choose(
-            Some(smtp(&slow, json!({}), "").await?),
-            Some(smtp_called("Other", &other, json!({}), "").await?),
-        )
-        .await?;
+        let main = smtp(&slow, json!({}), "").await?;
+        choose(Some(main), Some(smtp_called("Other", &other, json!({}), "").await?)).await?;
         {
             let mut state = slow.state();
             (state.most, state.pace) = (Some(1), Duration::from_millis(1_700));
@@ -711,6 +710,21 @@ async fn a_mail_that_went_to_some_in_time_goes_to_the_others_alone() -> laravel:
         assert_eq!(entry.status, "sent");
         assert!(
             problem.contains("after 3 had it: There was no time left") && !problem.contains("Not to"),
+            "{problem}"
+        );
+
+        // Without a backup those whose copy wasn't on its way get a mail of their own.
+        choose(Some(main), None).await?;
+        slow.state().pace = Duration::from_millis(3_400);
+        let code = note("To many").with(otwdesign_admin::mail::Private);
+        mail::to(some(6)).send(code).await?;
+        let entry = entries().await?.pop().unwrap();
+        let problem = entry.problem.unwrap_or_default();
+        assert_eq!(entry.status, "partly");
+        assert!(
+            problem.contains("Not to 03@example.test: There was no time left for this address, so it may not")
+                && problem.contains("Not to 04@example.test, 05@example.test: It wasn't asked about")
+                && problem.contains("waits in the queue for 2 of them"),
             "{problem}"
         );
 

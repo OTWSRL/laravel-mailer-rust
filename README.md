@@ -106,8 +106,9 @@ the application's own in the place of the framework's `log` or `resend`. The fra
 mail to another, so it gets a copy, which has another id. What a package told the mailer about the mail (a transport
 option) is carried over when its type is known: the private mark, `Template` and `Topic` are, and yours is once the
 application names it, `app.mailer().carries::<Sandbox>()`. A mail with one that isn't known fails and says so: it may be
-what keeps the mail from the person it is addressed to. Resend knows by its id a mail that it had before, so there a
-queued mail that it took without an answer may come twice.
+what keeps the mail from the person it is addressed to. **With the application's own `resend` mailer a queued mail can come
+twice:** Resend knows by its id a mail that it had before, and the copy has another id at each try. So one that Resend took
+without an answer goes once more. A Resend connection has no such gap.
 
 ## When a connection fails
 

@@ -379,7 +379,7 @@ impl Failure {
     /// The same for somebody the service wasn't handed the mail for yet: they don't have it.
     pub(crate) fn before_it_left(self) -> Self {
         match self.end {
-            End::NotKnown => Self::not_now("There was no time left for this address."),
+            End::NotKnown => Self::not_now("It wasn't asked about this address any more."),
             _ => self,
         }
     }
