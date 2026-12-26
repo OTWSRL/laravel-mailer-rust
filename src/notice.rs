@@ -242,9 +242,13 @@ async fn addresses<U: AdminUser>() -> laravel::Result<BTreeMap<String, String>> 
         .collect())
 }
 
-/// An address in small letters, hashed: databases don't agree on which letters are the same.
+/// An address as the log [writes](as_sent) it, hashed: databases don't agree on which letters are the same.
 pub(crate) fn mark(address: &str) -> String {
-    hex(&Sha256::digest(mailbox(address).as_bytes()))
+    mark_of(&as_sent(address))
+}
+
+fn mark_of(written: &str) -> String {
+    hex(&Sha256::digest(written))
 }
 
 /// Writes down that `people` manage users now. Those who weren't known yet have heard of every change up
@@ -328,25 +332,22 @@ fn forgotten() -> Timestamp {
     now() - (KNOWN_FOR * 24).hours()
 }
 
-/// Forgets these addresses.
-pub(crate) async fn forget(addresses: impl Iterator<Item = &str>) -> laravel::Result<()> {
-    let marks: Vec<String> = addresses.map(mark).collect();
-    if marks.is_empty() {
-        return Ok(());
-    }
+/// Forgets an address, given as the log [writes](as_sent) it.
+pub(crate) async fn forget(written: &str) -> laravel::Result<()> {
+    let theirs = mark_of(written);
     // Compared here: databases don't agree on which letters are the same.
     let by: Vec<String> = db::table(CHANGES)
         .use_write_connection()
         .distinct()
         .pluck("by_address")
         .await?;
-    for by in by.iter().filter(|by| marks.contains(&mark(by))) {
+    for by in by.iter().filter(|by| mark(by) == theirs) {
         db::table(CHANGES)
             .filter(col("by_address").eq(by.as_str()))
             .update(values! { by_address: SOMEBODY })
             .await?;
     }
-    db::table(MANAGERS).filter(col("mark").is_in(marks)).delete().await?;
+    db::table(MANAGERS).filter(col("mark").eq(theirs)).delete().await?;
 
     Ok(())
 }

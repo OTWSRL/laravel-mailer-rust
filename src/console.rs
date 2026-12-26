@@ -12,6 +12,7 @@ use otwdesign_admin::{AdminUser, transaction_within};
 use serde_json::Map;
 
 use crate::config::{self, Behind};
+use crate::log::as_typed;
 use crate::names::MAILER;
 use crate::notice;
 use crate::service::Mailer;
@@ -197,8 +198,9 @@ impl Command for Forget {
             console.error("Name a whole email address, such as ada@example.com. Nothing was deleted.");
             return Ok(1);
         }
-        notice::forget(std::iter::once(address)).await?;
-        let gone = sweep::forget_one(address).await?;
+        let written = as_typed(address);
+        notice::forget(&written).await?;
+        let gone = sweep::forget_one(&written).await?;
         if gone == 0 && !is_address(address).await {
             console.error(format!(
                 "`{address}` is no email address, so nothing was deleted. Name one by itself, such as ada@example.com, \

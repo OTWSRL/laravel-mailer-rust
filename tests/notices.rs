@@ -654,6 +654,19 @@ async fn a_change_by_an_address_that_looks_like_ones_own_was_somebody_elses() ->
         assert!(to_ada.text.contains(r"- \u{200b}ada@example.test"), "{}", to_ada.text);
         assert!(!to_ada.text.contains("signed in as you"), "{}", to_ada.text);
 
+        // Whoever answers her takes the address from the log.
+        let known = async || {
+            db::table("mailer_managers")
+                .filter(col("address").eq("\u{200b}ada@example.test"))
+                .count()
+                .await
+        };
+        assert_eq!(known().await?, 1);
+        app.command_args(["mailer:forget", r"\u{200b}ada@example.test"])
+            .await
+            .assert_successful();
+        assert_eq!((known().await?, rows("mailer_managers").await?), (0, 1));
+
         Ok(())
     })
     .await

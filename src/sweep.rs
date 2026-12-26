@@ -391,17 +391,12 @@ fn through(asked: &[Asked]) -> Builder {
     db::table(FORGET).filter(col("id").is_in(ids))
 }
 
-/// Deletes the entries that name `address`, for somebody who asks for it, and writes down that those of mails
-/// on their way to it go, too. It may be typed as the log writes it, `\u{200b}ada@example.test`.
+/// Deletes the entries that name `address`, as the log [writes](as_sent) it, for somebody who asks for it, and writes
+/// down that those of mails on their way to it go, too.
 pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
-    let is_as_written = address.contains("\\u{");
     let one = Asked {
         id: 0,
-        address: if is_as_written {
-            address.to_owned()
-        } else {
-            as_sent(address)
-        },
+        address: address.to_owned(),
         created_at: now(),
     };
     // Before the log is looked through, so that no mail falls between the two.

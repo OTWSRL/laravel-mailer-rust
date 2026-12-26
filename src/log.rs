@@ -840,6 +840,17 @@ pub(crate) fn as_sent(address: &str) -> String {
     mailbox.chars().take(begins).chain(end.chars()).collect()
 }
 
+/// An address that somebody typed, as the log keeps it. They may have it from there already, `\u{200b}ada@example.test`.
+pub(crate) fn as_typed(address: &str) -> String {
+    let is_from_there = address.contains("\\u{") && address.chars().count() <= LONGEST_ADDRESS;
+
+    if is_from_there {
+        address.to_owned()
+    } else {
+        as_sent(address)
+    }
+}
+
 /// An entry, as the list and its page read it.
 #[derive(Debug, Clone, db::FromRow)]
 pub(crate) struct Logged {
