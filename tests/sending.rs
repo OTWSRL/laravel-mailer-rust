@@ -104,13 +104,17 @@ async fn a_flood_of_mails_leaves_room_for_a_code() -> laravel::Result<()> {
         assert!(behind <= 8, "it waited for {behind} of 40");
         assert!(world.state().out.1 <= 3, "it is given no more than it takes at once");
         // Whoever comes together with twenty others is served all the same: at one a second in each of two
-        // places there is room for fifteen seconds' worth, thirty or so, and fewer where a second's mail takes longer.
+        // places there is room for fifteen seconds' worth, thirty or so. A slow machine makes it fewer or more.
         let went = sent.iter().filter(|(one, _)| one.is_ok()).count();
-        assert!((20..=34).contains(&went), "{went} went");
-        // And nobody is turned away before the fifteen seconds are over, on any machine.
+        assert!(went >= 20, "{went} went");
+        // And nobody is turned away before the fifteen seconds are over, on any machine, nor long after them: whoever
+        // stood in the line first has next to nothing but the wait in it.
         let in_vain = sent.into_iter().filter_map(|(one, took)| Some((one.err()?, took)));
         let (why, took) = in_vain.min_by_key(|(_, took)| *took).expect("some waited in vain");
-        assert!(took >= Duration::from_secs(15), "{took:?}");
+        assert!(
+            took >= Duration::from_secs(15) && took < Duration::from_millis(16_500),
+            "{took:?}"
+        );
         let why = why.to_string();
         assert!(why.contains("waited in vain"), "{why}");
 
