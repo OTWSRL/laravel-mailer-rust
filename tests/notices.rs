@@ -632,10 +632,15 @@ async fn a_change_by_an_address_that_looks_like_ones_own_was_somebody_elses() ->
         choose(Some(loft("Coop").await?), None).await?;
         let mut browser = Browser::of(&app, &eve).await;
         // The admin's own forms take no such address. An application's may.
-        db::table("accounts")
+        let another = db::table("accounts")
             .filter(col("id").eq(eve.id))
             .update(values! { email: "\u{200b}ada@example.test" })
-            .await?;
+            .await;
+        if another.is_err() && std::env::var("MAILER_TEST_DATABASE_URL").is_ok_and(|url| !url.starts_with("postgres")) {
+            // For MySQL and MariaDB it is Ada's, so nobody else can have it.
+            return Ok(());
+        }
+        another?;
         browser.save(SETTINGS, PASSWORD, &[("from_name", "Eve's")]).await;
         assert_eq!(said(browser.last()), "");
         until(async || world.state().arrived.len() >= 2).await;
