@@ -1,5 +1,6 @@
 //! A mail as a service is handed it.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -7,8 +8,10 @@ use std::time::Duration;
 use laravel::mail::{Address, Attachment, Email, Message, TransportOption};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as Written;
+use otwdesign_admin::mail::Private;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
+use crate::echo;
 use crate::http;
 use crate::log::lowered;
 use crate::service::{Failure, cleaned, in_a_line};
@@ -31,7 +34,8 @@ pub struct Letter<'a> {
     is_out: AtomicBool,
     says_when: AtomicBool,
     goes_once: AtomicBool,
-    left_out: Mutex<Vec<(String, String)>>,
+    /// Whom the service left out, and why each. `None` for an address that isn't one of the mail's.
+    left_out: Mutex<Vec<(Option<String>, String)>>,
     /// Whom the mail isn't with yet, once it is with others.
     others: Mutex<Option<Vec<String>>>,
     /// The place for the files on the web, for as long as they are kept.
@@ -150,7 +154,8 @@ impl<'a> Letter<'a> {
     /// Whom the mail isn't with, when it is with some.
     pub(crate) fn others(&self) -> Option<Vec<String>> {
         let others = self.others.lock().unwrap_or_else(PoisonError::into_inner).take()?;
-        let has_it = |one: &Address| !others.contains(&in_a_line(one.email()));
+        let without: BTreeSet<String> = others.iter().map(|one| lowered(one)).collect();
+        let has_it = |one: &Address| !without.contains(&lowered(one.email()));
 
         self.recipients().any(has_it).then_some(others)
     }
@@ -161,14 +166,21 @@ impl<'a> Letter<'a> {
     }
 
     /// Says that the service took the mail for the others and not for `address`, and `why`, in words as for
-    /// [`Failure::refused`]. The email log names it. When nobody gets the mail, fail instead.
+    /// [`Failure::refused`]. The email log names it, when it is one of the [`recipients`](Self::recipients). When
+    /// nobody gets the mail, fail instead.
     pub fn left_out(&self, address: &str, why: &str) {
-        let one = (in_a_line(address), cleaned(why));
+        // What stands in the log is the mail's own address and never the service's text.
+        let all = || self.recipients().map(Address::email);
+        let known = all().find(|known| *known == address).or_else(|| {
+            let small = lowered(address);
+            all().find(|known| lowered(known) == small)
+        });
+        let one = (known.map(in_a_line), cleaned(why));
         self.left_out.lock().unwrap_or_else(PoisonError::into_inner).push(one);
     }
 
     /// Whom the service that had its turn left out, and why each.
-    pub(crate) fn whom_left_out(&self) -> Vec<(String, String)> {
+    pub(crate) fn whom_left_out(&self) -> Vec<(Option<String>, String)> {
         std::mem::take(&mut *self.left_out.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -184,6 +196,28 @@ impl<'a> Letter<'a> {
         self.goes_once.store(false, Ordering::Release);
         self.whom_left_out();
         self.others();
+    }
+
+    /// `words` of a service without what they repeat of this mail.
+    pub(crate) fn not_repeated(&self, words: &str) -> String {
+        self.echoed(words, true)
+    }
+
+    /// Whether `id`, which the service gave the mail, repeats something of it. Every mail that goes has one, so
+    /// the text is only read for it when the mail is private, and those are short.
+    pub(crate) fn is_repeated_by(&self, id: &str) -> bool {
+        self.echoed(id, Private::marks(self.email)) != id
+    }
+
+    fn echoed(&self, words: &str, reads_text: bool) -> String {
+        let texts = [self.text(), self.html()].into_iter().flatten();
+        let mail = echo::Mail {
+            subject: self.subject(),
+            texts: &texts.filter(|_| reads_text).collect::<Vec<_>>(),
+            is_private: Private::marks(self.email),
+        };
+
+        echo::without(words, &mail)
     }
 
     /// The mail's own id. It is the same each time the queue tries this mail again, so a service

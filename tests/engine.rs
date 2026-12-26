@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use common::post_office::PostOffice;
 use common::*;
 use laravel::db::{self, col, values};
-use laravel::mail::{self, Attachment, Message};
+use laravel::mail::{self, Attachment, Message, SentMessage};
 use laravel::testing::prelude::*;
 use otwdesign_admin::mail::{Private, Reach, reaches_people};
+use otwdesign_mailer::Failure;
 use serde_json::json;
 
 const COOP: [(&str, &str); 5] = [
@@ -633,6 +634,101 @@ async fn what_a_service_says_of_a_mail_that_went_holds_no_key_and_no_subject() -
         Ok(())
     })
     .await
+}
+
+/// Whatever a service gives as an address, a reason or an id, what is written down names the mail's own addresses and
+/// holds nothing of the key or of the mail: people read the log who are shown neither.
+#[laravel::test]
+async fn a_service_that_passes_on_what_it_was_told_puts_none_of_it_into_the_log() -> laravel::Result<()> {
+    keep_the_log();
+    let answers: [(&str, Answer, &str); 7] = [
+        (
+            "an answer as the address",
+            |settings, letter| {
+                let line = format!("bo@example.test ({}), {}", letter.subject(), settings.get("whistle"));
+                letter.left_out(&line, "no such loft");
+                Ok(SentMessage::new("1"))
+            },
+            "Coop: Not to an address it named in other words: no such loft",
+        ),
+        (
+            "an answer as whom it hasn't brought it",
+            |settings, letter| {
+                let line = format!("bo@example.test ({}), {}", letter.subject(), settings.get("whistle"));
+                letter.handing_over();
+                letter.went_to_all_but([line.as_str()]);
+                Err(Failure::not_now("no wind"))
+            },
+            "Coop: Not to an address it named in other words: no wind",
+        ),
+        (
+            "an address in other letters",
+            |_, letter| {
+                letter.left_out(" BO@Example.test", "no such loft");
+                Ok(SentMessage::new("1"))
+            },
+            "Coop: Not to bo@example.test: no such loft",
+        ),
+        (
+            "the subject in small letters",
+            |_, letter| {
+                letter.left_out("bo@example.test", &letter.subject().to_lowercase());
+                Ok(SentMessage::new("1"))
+            },
+            "Coop: Not to bo@example.test: …",
+        ),
+        (
+            "half of the subject",
+            |_, letter| {
+                let half = letter.subject().replace("Your", "").to_lowercase();
+                Err(Failure::refused(format!("not taken (HTTP 422): {half}")))
+            },
+            "not taken (HTTP 422): …",
+        ),
+        (
+            "what the text says",
+            |_, letter| {
+                let text = letter.text().unwrap_or_default();
+                Err(Failure::refused(format!("not taken (HTTP 422): {text}")))
+            },
+            "not taken (HTTP 422): Hello, it",
+        ),
+        (
+            "the subject as the id",
+            |_, letter| Ok(SentMessage::new(format!("1-{}", letter.subject()))),
+            "",
+        ),
+    ];
+    for code in ["KXWQ-PLRT", "482913", "482 913"] {
+        for (how, answer, said) in answers {
+            let world = World::default();
+            world.state().answer = Some(answer);
+            let app = with(&world).create();
+            app.scope(async || {
+                choose(Some(loft("Coop").await?), None).await?;
+                let mail = Message::new()
+                    .subject(format!("Your code is {code}"))
+                    .text(format!("Hello, it is {code}, for ten minutes."))
+                    .with(Private);
+                let _ = mail::to(["ada@example.test", "bo@example.test"]).send(mail).await;
+                let entry = entries().await?.pop().expect("an entry");
+                let all = format!("{:?} {:?}", entry.problem, entry.service_id).to_lowercase();
+                for part in ["whistle", "482", "913", "kxwq", "plrt"] {
+                    assert!(!all.contains(part), "{how}, {code}: {all}");
+                }
+                let problem = entry.problem.unwrap_or_default();
+                assert!(problem.contains(said), "{how}, {code}: {problem}");
+
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+        }
+    }
+    for part in ["whistle of", "kxwq", "KXWQ", "482913", "482 913"] {
+        assert!(logged(part).is_empty(), "{part}: {:?}", logged(part));
+    }
+
+    Ok(())
 }
 
 /// A service is another's code, also where it says how many mails it takes at once.

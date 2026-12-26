@@ -26,9 +26,6 @@ use crate::work::Lane;
 /// The longest text of a failure that is kept or shown, in characters.
 const LONGEST: usize = 250;
 
-/// The shortest subject that is taken out of a failure's reason, in characters: a code has four.
-const SHORTEST_SUBJECT: usize = 4;
-
 /// How many mails a service is given at once unless it says otherwise.
 const AT_ONCE: usize = 10;
 
@@ -267,10 +264,9 @@ impl Failure {
         self
     }
 
-    /// The same without the mail's own `subject`, which a service may have repeated in its reason:
-    /// that is read by people who aren't shown a subject.
-    pub(crate) fn without(mut self, subject: &str) -> Self {
-        self.why = without_subject(&self.why, subject);
+    /// The same without what the reason repeats of the mail: it is read by people who aren't shown one.
+    pub(crate) fn without(mut self, letter: &Letter<'_>) -> Self {
+        self.why = letter.not_repeated(&self.why);
 
         self
     }
@@ -367,23 +363,6 @@ pub(crate) fn in_a_line(text: &str) -> String {
 pub(crate) fn not_repeating<'a>(why: String, mut secrets: impl Iterator<Item = &'a str>) -> String {
     if secrets.any(|secret| secret::is_telling(secret) && secret::is_in(&why, secret)) {
         return "It gave a reason that repeats the password or key, so it isn't shown.".to_owned();
-    }
-
-    why
-}
-
-/// `why` without the mail's `subject`, and without each word of it that may be a code.
-pub(crate) fn without_subject(why: &str, subject: &str) -> String {
-    let subject = in_a_line(subject);
-    let mut why = why.to_owned();
-    let words = subject
-        .split(|letter: char| !letter.is_alphanumeric())
-        .filter(|word| word.contains(char::is_numeric));
-    for part in std::iter::once(subject.as_str()).chain(words) {
-        // Shorter ones stand in half the words there are, and hold nothing.
-        if part.chars().count() >= SHORTEST_SUBJECT && why.contains(part) {
-            why = why.replace(part, "…");
-        }
     }
 
     why

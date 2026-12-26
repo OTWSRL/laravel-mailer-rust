@@ -127,6 +127,9 @@ pub struct Arrived {
     pub private: bool,
 }
 
+/// What a service says to a mail.
+pub type Answer = fn(&Settings, &Letter<'_>) -> Result<SentMessage, Failure>;
+
 #[derive(Default)]
 pub struct Outside {
     pub arrived: Vec<Arrived>,
@@ -145,6 +148,8 @@ pub struct Outside {
     pub room: Option<usize>,
     /// How many are out from a loft that is crowded, and the most there were.
     pub out: (usize, usize),
+    /// What the pigeons say to a mail, instead of what they do otherwise.
+    pub answer: Option<Answer>,
     /// A sender the pigeons carry nothing for.
     pub unwanted: Option<String>,
     /// How many they carry in a second, and how many they were given since when.
@@ -360,6 +365,10 @@ impl Service for Pigeons {
                     return Err(Failure::busy("The pigeons carried enough for this second."));
                 }
             }
+        }
+        let answer = self.world.state().answer;
+        if let Some(answer) = answer {
+            return answer(settings, letter);
         }
         match mood {
             Mood::Well => {}

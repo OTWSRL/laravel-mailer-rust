@@ -17,7 +17,7 @@ use crate::log::{self, Before, Outcome, Status};
 use crate::notice;
 use crate::own;
 use crate::secret;
-use crate::service::{End, Failure, Mailer, Offered, Settings, not_repeating, without_subject};
+use crate::service::{End, Failure, Mailer, Offered, Settings, in_a_line, not_repeating};
 use crate::store::{self, Choices, Connection, State};
 use crate::work::{self, Asker};
 
@@ -462,7 +462,7 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
         if !(failure.is_busy() && turn.rank != Rank::Ordinary) || now() + PAUSE * 2 > end {
             return Err(failure
                 .repeatable(letter.goes_only_once())
-                .without(letter.subject())
+                .without(letter)
                 .without_secrets(service.secrets_in(&settings)));
         }
         tokio::time::sleep(PAUSE).await;
@@ -470,14 +470,18 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
 }
 
 fn taken(sent: SentMessage, letter: &Letter<'_>, service: &Offered, settings: &Settings) -> Taken {
-    let is_clean = |text: &str| !service.secrets_in(settings).any(|secret| secret::is_in(text, secret));
+    let is_clean = |text: &str| {
+        let text = in_a_line(text);
+        !letter.is_repeated_by(&text) && !service.secrets_in(settings).any(|secret| secret::is_in(&text, secret))
+    };
     let left_out = letter
         .whom_left_out()
         .into_iter()
         .map(|(address, why)| {
-            let why = without_subject(&why, letter.subject());
+            let why = not_repeating(letter.not_repeated(&why), service.secrets_in(settings));
+            let address = address.unwrap_or_else(|| "an address it named in other words".to_owned());
 
-            (address, not_repeating(why, service.secrets_in(settings)))
+            (address, why)
         })
         .collect();
 
