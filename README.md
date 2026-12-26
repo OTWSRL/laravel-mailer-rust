@@ -133,18 +133,21 @@ without an answer goes once more. A Resend connection has no such gap.
 - **When some have the mail and a connection fails for the others,** it goes on for the others alone: the same service is
   asked again when it only had too much to do, and then the backup is. Nobody who is known to have it gets it a second
   time, and hidden recipients don't see one another. Each address gets a mail once, however often it stands on it. An
-  address at which a mail server ends the call is asked about after all the others.
+  address at which a mail server ends the call is asked about after all the others, and when the mail is for that one
+  alone, once more.
 - **Whoever is still without it then gets it later, as an email of their own:** through the queue, with an entry of its own,
   and to nobody else. That needs a queue that a worker works through: the one that `MAIL_QUEUE_CONNECTION` and `MAIL_QUEUE`
   name, or the application's default. A mail doesn't say how it was queued itself, so one that went with `on_queue("..")` or
   `on_connection("..")` changes nothing about that: when only these are worked through, name them in the two settings. With
   `QUEUE_CONNECTION=sync`, and for an email that is sent inside a transaction on SQLite, they stay without it. Those whom
   each service refuses for good do so as well, and those who may have it already. The log's entry says "Not to everybody" and
-  in which queue the email waits, names up to a hundred of them with the reason (fewer when the addresses are long), and
-  counts the rest. The queue doesn't try the first email again: it would go to all of them once more.
-- **An email of their own that nobody takes is over with its entry,** "Failed", when it is their address that is turned
-  down: a stranger may have typed that into a form, and the queue would keep the email and its files among the failed jobs
-  for good. It is tried for a minute and a half. When no connection works, it is a failed job like any other.
+  in which queue the email waits, names those of them with the reason whom it names among the first hundred (fewer when the
+  addresses are long), and counts the rest. The queue doesn't try the first email again: it would go to all of them once more.
+- **An email of their own that nobody takes is over with its entry,** "Failed", when it is their address that every
+  connection says no to: a stranger may have typed that into a form, and the queue would keep the email and its files among
+  the failed jobs for good. It has the queue's three tries before, or one where the no is for good. In every other case it is
+  a failed job like any other: when a connection can't be reached or a server says no for a reason of its own, when somebody
+  had it tried again by hand, and where no log is kept, since nobody would hear of it.
 - **A mail with an option that the connection's service doesn't read isn't sent through it.** A package tells its own mailer
   about a mail with a transport option, and it may be what keeps the mail from the person it is addressed to. Resend reads
   `Template` and `Topic`. Of one that is a mere note the application says so, with `app.mailer().ignores::<Campaign>()`.
@@ -290,13 +293,15 @@ the service or the server took the email. Whether it reached the inbox isn't kno
 - **What emails say isn't kept** until somebody switches it on. Then the log has two things of an email:
   - **Its words, to be read.** Of an email in HTML they are what stands there as text, line by line, with the descriptions of
     its pictures. How it looked, its addresses and where its links lead aren't shown, and neither is its HTML. So these need
-    not be the words that somebody saw who got it: a style can hide some.
+    not be the words that somebody saw who got it: a style can hide some, turn them round and add others. The plain text that
+    such an email has for programs that don't draw it stands beside them where it says something else.
   - **The email itself, to be sent again,** encrypted with `APP_KEY`. It is shown to nobody, and "Send again" alone opens it,
     for the people it went to. When it can't be opened, that says so and sends nothing.
 - **Files are never kept.** An email that had files can't be sent again, nor one that another package gave its mailer
   instructions with (a transport option), and only the words of these are kept. An email that takes more than 200 kB in the
-  log, or that went to more than a hundred people, is logged without its words. Encrypted it is longer by three quarters, so
-  that is one of about 100 kB in HTML, or of 70 kB in plain text.
+  log, or that went to more than a hundred people, is logged without its words. It is kept twice there, encrypted and as its
+  words, so that is one of about 70 kB, HTML and text together, or of 100 kB where most of the HTML is no words. Quotes and
+  line ends count double.
 - **Switching it off** takes what was kept from everybody's sight at once and deletes it in the background. All of it together
   takes 500 MB at most as it is stored (`MAILER_CONTENTS_MB`): past that the clean-up deletes what the oldest emails said,
   and their entries stay.
@@ -319,8 +324,8 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   six digits or more in a link, a video's link, a link with `utm_content=button-1a`, or one to
   `/activate-your-offer/winter`. What a button of a form in a mail sends along counts as a link.
 - **A picture that an email holds itself** (`data:image/…`) is such a long run of letters, so that email isn't kept either.
-  Nor is a text with more than a hundred letters that are blocks or dots: they may be the square of dots that signs its
-  reader in.
+  Nor is a text with more than a hundred letters that are blocks or dots, or with fewer that have more than four hundred dots
+  together, as in braille: they may be the square of dots that signs its reader in.
 - **That wall has holes.** In a mail that nobody marked these are kept where keeping is switched on, and people who manage
   users can read them: "Your code is 123456"; a link whose secret looks like a word or a short number, `/go/kqzvxjwbplmr`,
   `myapp:kqzvxjwbpl` or `?k=48213`; an address of which one half stands in the next line or the next cell; and a square of dots
@@ -540,7 +545,7 @@ People are named by the user's key, and in the log and the last three by their e
 | A page of the admin, and a sign-in | No statement. The menu's four items, 326 bytes of page data, for people who manage email |
 | The script of any page | Nothing: this package has none. Its screens are drawn by the admin's |
 | A mail while no connection is chosen | One statement |
-| A mail through a connection | Two: how mail goes, and the log's entry. The backup's turn costs none more. Two more where what emails say is kept, and one more for a mail that waited in the queue for ten minutes |
+| A mail through a connection | Two: how mail goes, and the log's entry. The backup's turn costs none more. Two more where what emails say is kept, and one more for a mail that waited in the queue for ten minutes, or whose last try failed when it was for those who were left |
 | The screens | Between three and six statements, and two to five kilobytes of page data |
 | The time of a mail | 0.1 ms more while no connection is chosen. Through a connection 0.7 ms more, with a mail server on the same machine: with a real one, its answer is what takes time |
 | The program | 3.5 MB more of 43.6 MB, stripped (1.5 MB gzipped). Without the feature `smtp` 3.1 MB (1.3 MB gzipped) |

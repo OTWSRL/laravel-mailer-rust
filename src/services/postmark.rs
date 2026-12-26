@@ -1,5 +1,7 @@
 //! Postmark, by its HTTP API.
 
+use std::collections::HashSet;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use laravel::mail::SentMessage;
@@ -10,6 +12,7 @@ use super::{key_field, written};
 use crate::http::{self, text_of};
 use crate::letter::Letter;
 use crate::service::{End, Failure, Service, Settings};
+use crate::whom::mailbox;
 
 const LABEL: &str = "Postmark";
 /// The stream a new Postmark server sends single mails through.
@@ -78,13 +81,11 @@ impl Service for Postmark {
             said => said?,
         };
         // It takes a mail for those it delivers to, and names the others in a sentence.
-        let words = text_of(&answer, "Message").unwrap_or_default().to_lowercase();
-        let named: Vec<&str> = words
-            .split([' ', ',', ':'])
-            .map(|word| word.trim_end_matches('.'))
-            .collect();
+        let words = text_of(&answer, "Message").unwrap_or_default();
+        let words = words.split([' ', ',', ':']).map(|word| word.trim_end_matches('.'));
+        let named: HashSet<String> = words.filter(|word| word.contains('@')).map(mailbox).collect();
         for address in letter.recipients() {
-            if named.contains(&address.email().to_lowercase().as_str()) {
+            if named.contains(&mailbox(address.email())) {
                 // Its reader complained, or there is no such mailbox any more. The backup had better not go on.
                 let why = "Postmark delivers nothing to this address, which it has marked as inactive.";
                 letter.left_out(address, &Failure::refused(why));

@@ -68,6 +68,8 @@ pub struct Office {
     pub hangs_up_after: Option<(usize, &'static str)>,
     /// The addresses it takes nothing for as often as it says there.
     pub not_yet: HashMap<&'static str, usize>,
+    /// What it says at an address, and to everybody with an empty one, in the place of a yes.
+    pub says_at: HashMap<&'static str, &'static str>,
     /// The addresses it ends the call at, with these words or without a word.
     pub ends_at: HashMap<&'static str, &'static str>,
     /// After how many addresses there is nobody at it ends a call.
@@ -292,6 +294,16 @@ impl Talk {
                     if let Some(last) = last {
                         let _ = stream.write_all(last.as_bytes()).await;
                         return None;
+                    }
+                    let no = {
+                        let office = held(&self.office);
+                        let no = office.says_at.get(to.as_str()).or_else(|| office.says_at.get(""));
+
+                        no.copied()
+                    };
+                    if let Some(no) = no {
+                        let _ = stream.write_all(format!("{no}\r\n").as_bytes()).await;
+                        continue;
                     }
                     let (is_early, is_somebody, is_room) = {
                         let mut office = held(&self.office);

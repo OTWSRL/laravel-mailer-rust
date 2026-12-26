@@ -688,6 +688,26 @@ fn about(error: &Error) -> Option<(u8, u16, u16)> {
 /// What a server's no to one address means. For good is only that there is no such address: a server
 /// that takes nothing from this site, or not today, says so here too.
 fn at_an_address(error: &Error) -> Failure {
+    let failure = no_to_an_address(error);
+
+    if is_about_the_address(error) {
+        failure
+    } else {
+        failure.about_everybody()
+    }
+}
+
+/// Whether a server's no is about the address or its mailbox: by the number beside the answer (x.1 and x.2, but for what
+/// is about the sender), or else by the answer's own.
+fn is_about_the_address(error: &Error) -> bool {
+    match about(error) {
+        Some((_, 1, detail)) => !matches!(detail, 0 | 7 | 8),
+        Some((_, subject, _)) => subject == 2,
+        None => matches!(error.status().map(u16::from), Some(450 | 550 | 551 | 553)),
+    }
+}
+
+fn no_to_an_address(error: &Error) -> Failure {
     let failure = match (error.status().map(u16::from), about(error)) {
         // 5.1.7 and 5.1.8 are about the sender's address.
         (Some(code @ 500..), Some((5, 1, detail))) if !matches!(detail, 7 | 8) => Failure::of(
@@ -709,7 +729,7 @@ fn at_the_end(error: &Error) -> Failure {
     let failure = match error.status().map(u16::from) {
         Some(code) => Failure::busy("The mail server ended the call when it was asked who the mail is for.")
             .numbered("SMTP", code),
-        None => Failure::not_now("The mail server broke the connection off when it was asked who the mail is for."),
+        None => Failure::busy("The mail server broke the connection off when it was asked who the mail is for."),
     };
 
     with_words(failure.about_this_mail(), error)

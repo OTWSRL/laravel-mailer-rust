@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 use common::post_office::{Encryption, PostOffice};
 use common::*;
-use laravel::db::values;
+use laravel::db::{self, values};
 use laravel::mail::{self, Attachment, Message};
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use otwdesign_admin::RegistersAdmin;
 use otwdesign_admin::mail::{Line, Private};
 use serde_json::json;
@@ -733,6 +735,151 @@ async fn a_server_that_goes_away_in_the_middle_leaves_the_others_to_the_backup()
     .await
 }
 
+/// A mail for those who are left ends without a failed job only when it is their address that every connection says no to,
+/// and when the log says so. What a server says of itself it says to everybody, and whoever runs the site has to hear of
+/// that.
+#[laravel::test]
+async fn a_mail_for_those_who_are_left_is_a_failed_job_unless_it_is_their_address() -> laravel::Result<()> {
+    let world = World::default();
+    let (office, other) = (PostOffice::open().await, PostOffice::open().await);
+    let app = with_offices(&world, [&office, &other])
+        .with_env("QUEUE_CONNECTION", "database")
+        .create();
+    let not_yet = "450 4.2.0 come back in a while";
+    let works = async |seconds: &[i64]| {
+        for one in seconds {
+            app.travel(one.seconds());
+            app.command("queue:work --stop-when-empty").await;
+        }
+    };
+    let failed = async || rows("failed_jobs").await;
+    // What the server says later, and to whom, whether there is a backup and what it says, whether a log is kept.
+    for (whom, later, backup, keeps_log, jobs) in [
+        ("ada@example.test", not_yet, None, true, 0),
+        ("ada@example.test", "550 5.1.1 nobody is there", None, true, 0),
+        ("ada@example.test", "450 not now", None, true, 0),
+        ("ada@example.test", not_yet, Some(not_yet), true, 0),
+        // Nobody would hear of it.
+        ("ada@example.test", not_yet, None, false, 1),
+        ("ada@example.test", "550 5.1.1 nobody is there", None, false, 1),
+        (
+            "ada@example.test",
+            not_yet,
+            Some("451 4.3.0 queue file write error"),
+            true,
+            1,
+        ),
+        (
+            "ada@example.test",
+            "550 5.1.1 nobody is there",
+            Some("451 4.3.0 queue file write error"),
+            true,
+            1,
+        ),
+        ("", "451 4.3.0 queue file write error", None, true, 1),
+        ("", "452 4.3.1 insufficient system storage", None, true, 1),
+        ("", "450 4.7.1 client host rejected", None, true, 1),
+        ("", "554 5.7.1 client host blocked", None, true, 1),
+        ("", "450 4.1.8 the sender's domain isn't found", None, true, 1),
+        ("", "451 error in processing", None, true, 1),
+        ("", "554 no", None, true, 1),
+    ] {
+        let case = format!("{whom:?} {later} {backup:?} {keeps_log}");
+        app.scope(async || {
+            for table in ["mailer_log", "failed_jobs", "mailer_connections"] {
+                db::table(table).delete().await?;
+            }
+            settings(values! { keeps_log: keeps_log }).await?;
+            office.state().says_at = [("ada@example.test", not_yet)].into();
+            let spare = match backup {
+                Some(says) => {
+                    other.state().says_at = [("", says)].into();
+                    Some(smtp_called("Spare", &other, json!({}), "").await?)
+                }
+                None => None,
+            };
+            choose(Some(smtp(&office, json!({}), "").await?), spare).await?;
+            mail::to("shop@example.test")
+                .cc("ada@example.test")
+                .send(note("A question"))
+                .await
+                .map(drop)
+        })
+        .await?;
+        office.state().says_at = [(whom, later)].into();
+        works(&[16, 11, 61, 200]).await;
+        app.scope(async || {
+            assert_eq!((rows("jobs").await?, failed().await?), (0, jobs), "{case}");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// A queue may stand still for minutes, and somebody may have it try what failed once more.
+#[laravel::test]
+async fn a_mail_for_those_who_are_left_has_all_its_tries_whenever_they_come() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office)
+        .with_env("QUEUE_CONNECTION", "database")
+        .create();
+    let stands = async || {
+        app.scope(async || {
+            let one = entries().await?.pop().expect("an entry");
+
+            Ok::<_, laravel::Error>((one.status, one.tries, rows("failed_jobs").await?))
+        })
+        .await
+    };
+    app.scope(async || choose(Some(smtp(&office, json!({}), "").await?), None).await)
+        .await?;
+    for late in [16_i64, 61, 600] {
+        office.state().says_at = [("ada@example.test", "450 4.2.0 come back in a while")].into();
+        app.scope(async || {
+            let mail = mail::to("shop@example.test").cc("ada@example.test");
+            mail.send(note("A question")).await.map(drop)
+        })
+        .await?;
+        for (nth, seconds) in [late, 11, 61].into_iter().enumerate() {
+            assert_eq!(whom(&office).len(), usize::from(nth == 0), "{late}");
+            if nth == 2 {
+                office.state().says_at.clear();
+            }
+            app.travel(seconds.seconds());
+            app.command("queue:work --stop-when-empty").await;
+        }
+        assert_eq!(whom(&office), ["ada@example.test"], "{late}");
+        assert_eq!(stands().await?, ("sent".to_owned(), 3, 0), "{late}");
+    }
+
+    // The server was away, and somebody has the failed mail tried again by hand: it stays theirs.
+    app.scope(async || {
+        office.state().says_at = [("ada@example.test", "450 4.2.0 come back in a while")].into();
+        let mail = mail::to("shop@example.test").cc("ada@example.test");
+        mail.send(note("A question")).await.map(drop)
+    })
+    .await?;
+    office.state().says_at = [("", "451 4.3.0 queue file write error")].into();
+    for seconds in [16, 11, 61] {
+        app.travel(seconds.seconds());
+        app.command("queue:work --stop-when-empty").await;
+    }
+    assert_eq!(stands().await?, ("failed".to_owned(), 3, 1));
+    office.state().says_at = [("ada@example.test", "450 4.2.0 come back in a while")].into();
+    app.command("queue:retry all").await.assert_successful();
+    for seconds in [1, 11, 61] {
+        app.travel(seconds.seconds());
+        app.command("queue:work --stop-when-empty").await;
+    }
+    assert_eq!(stands().await?, ("failed".to_owned(), 6, 1));
+
+    Ok(())
+}
+
 /// A server that ends a call at one address says nothing of the site, so the other mails go on.
 #[laravel::test]
 async fn nobody_rests_for_an_address_at_which_a_server_ends_the_call() -> laravel::Result<()> {
@@ -762,8 +909,29 @@ async fn nobody_rests_for_an_address_at_which_a_server_ends_the_call() -> larave
                 took < Duration::from_millis(1_000),
                 "{answer}: the orders took {took:?}"
             );
-            // Nor does the one mail call the server again and again. The queue tries it later.
-            assert_eq!(std::mem::take(&mut office.state().calls), 3, "{answer}");
+            // Nor does the one mail call the server again and again. It asks once more, and leaves the rest to the queue.
+            assert_eq!(std::mem::take(&mut office.state().calls), 4, "{answer}");
+        }
+
+        // A server under load says so once, with a number or without a word. Nobody tries a mail again that came by no
+        // queue, and whoever waits for a code has no time for one.
+        office.state().pace = Duration::ZERO;
+        for answer in ["421 4.3.2 not accepting messages\r\n", ""] {
+            for private in [false, true] {
+                office.state().ends_at = [("ada@example.test", answer)].into();
+                let mail = if private {
+                    note("Hello").with(Private)
+                } else {
+                    note("Hello")
+                };
+                let again = async {
+                    sleep(Duration::from_millis(250)).await;
+                    office.state().ends_at.clear();
+                };
+                let (sent, ()) = tokio::join!(mail::to("ada@example.test").send(mail), again);
+                sent?;
+                assert_eq!(std::mem::take(&mut office.state().calls), 2, "{answer:?}, {private}");
+            }
         }
 
         Ok(())

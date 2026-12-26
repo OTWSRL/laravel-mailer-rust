@@ -717,11 +717,12 @@ async fn whom_postmark_has_shut_off_gets_nothing_from_the_backup() -> laravel::R
             "https://api.postmarkapp.com/email",
             response().json(json!({
                 "ErrorCode": 0,
-                "Message": "Message OK, but will not deliver to these inactive addresses: bo@example.test.",
+                "Message": "Message OK, but will not deliver to these inactive addresses: Bo@example.test, \u{212a}im@example.test.",
                 "MessageID": "p-1",
             })),
         );
-        mail::to(["ada@example.test", "bo@example.test"])
+        // The sign for kelvin is no k: Kim has it.
+        mail::to(["kim@example.test", "bo@example.test", "\u{212a}im@example.test"])
             .send(note("Hello"))
             .await?;
         assert_eq!(world.arrived().len(), 0);
@@ -731,7 +732,7 @@ async fn whom_postmark_has_shut_off_gets_nothing_from_the_backup() -> laravel::R
             entry
                 .problem
                 .as_deref()
-                .is_some_and(|why| why.contains("Not to bo@example.test: Postmark")),
+                .is_some_and(|why| why.contains("Not to bo@example.test, \u{212a}im@example.test: Postmark")),
             "{:?}",
             entry.problem
         );
@@ -769,8 +770,9 @@ async fn a_long_list_that_a_service_leaves_out_is_read_in_a_moment() -> laravel:
         let entry = entries().await?.pop().expect("an entry");
         assert_eq!(entry.status, "partly");
         let why = entry.problem.expect("why");
-        assert!(why.contains(" and 4899 more: No such person."), "{why}");
-        assert_eq!(why.matches("@example.test").count(), 100, "{why}");
+        // By those alone whom the entry names, too: the first hundred, of whom one has it.
+        assert!(why.contains(" and 4900 more: No such person."), "{why}");
+        assert_eq!(why.matches("@example.test").count(), 99, "{why}");
 
         // Long addresses leave room for the reason, and for how many there are.
         let long = "a".repeat(60);
@@ -787,6 +789,20 @@ async fn a_long_list_that_a_service_leaves_out_is_read_in_a_moment() -> laravel:
             .and_then(|more| more.parse().ok())
             .expect("a number");
         assert_eq!(named.matches(".test").count() + more, 149, "{why}");
+
+        // When somebody is deleted their entries are found by whom these name.
+        world.state().answer = Some(|_, letter| {
+            let last: Vec<Address> = letter.recipients().skip(140).cloned().collect();
+            for one in &last {
+                letter.left_out(one, &Failure::refused("No such person."));
+            }
+
+            Ok(SentMessage::default())
+        });
+        let all: Vec<String> = (0..142).map(|nth| format!("p{nth}@example.test")).collect();
+        mail::to(all).send(note("News")).await?;
+        let why = entries().await?.pop().and_then(|entry| entry.problem).expect("why");
+        assert_eq!(why, "Coop: Not to 2 of those who aren't named here: No such person.");
 
         Ok(())
     })
