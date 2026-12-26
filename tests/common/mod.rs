@@ -213,7 +213,7 @@ impl World {
 }
 
 /// The application's own mailer.
-struct Own(World);
+pub struct Own(pub World);
 
 impl Transport for Own {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {

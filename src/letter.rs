@@ -1,20 +1,22 @@
 //! A mail as a service is handed it.
 
-use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use laravel::mail::{Address, Attachment, Email, Message, TransportOption};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as Written;
-use otwdesign_admin::mail::{Awaited, Private};
-use tokio::sync::{OnceCell, Semaphore};
+use otwdesign_admin::mail::{Awaited, Line, Private};
+use tokio::sync::OnceCell;
 
 use crate::engine::Test;
-use crate::http::{self, Kept};
+use crate::gate::Page;
+use crate::http;
 use crate::log::lowered;
-use crate::service::{End, Failure, in_a_line};
+use crate::room::{Kept, Room};
+use crate::service::{End, Failure};
+use crate::whom::Whom;
 
 /// The most the files of one mail may weigh together, in bytes. The framework's own limit for a
 /// mail it writes itself, which a service that is handed the files one by one is held to here.
@@ -35,12 +37,10 @@ pub struct Letter<'a> {
     is_out: AtomicBool,
     says_when: AtomicBool,
     goes_once: AtomicBool,
-    /// Whom the service left out, and why each. `None` for an address that isn't one of the mail's.
-    left_out: Mutex<Vec<(Option<String>, String)>>,
-    /// Whom the mail isn't with yet, once it is with others.
-    others: Mutex<Option<Vec<String>>>,
+    /// Whom it is with, and whom it is still for.
+    pub(crate) whom: Whom<'a>,
     /// The room for files from the web.
-    room: Arc<Semaphore>,
+    room: Arc<Room>,
 }
 
 /// A file that goes with a mail, read and ready to be handed over.
@@ -105,7 +105,7 @@ impl std::fmt::Debug for Letter<'_> {
 }
 
 impl<'a> Letter<'a> {
-    pub(crate) fn new(email: &'a Email, from: Address, room: Arc<Semaphore>) -> Self {
+    pub(crate) fn new(email: &'a Email, from: Address, room: Arc<Room>) -> Self {
         Self {
             email,
             from,
@@ -114,8 +114,7 @@ impl<'a> Letter<'a> {
             is_out: AtomicBool::new(false),
             says_when: AtomicBool::new(false),
             goes_once: AtomicBool::new(false),
-            left_out: Mutex::default(),
-            others: Mutex::default(),
+            whom: Whom::of(email),
             room,
         }
     }
@@ -146,19 +145,10 @@ impl<'a> Letter<'a> {
     }
 
     /// Says that the service has the mail for everybody but `others`, when it takes it for a few at a time.
-    /// Should it fail or its time be over before it has it for them, they are left out, and nobody gets it twice.
+    /// Should it fail or its time be over before it has it for them, the mail goes on for them alone, and nobody gets
+    /// it twice.
     pub fn went_to_all_but<'b>(&self, others: impl IntoIterator<Item = &'b str>) {
-        let others = others.into_iter().map(in_a_line).collect();
-        *self.others.lock().unwrap_or_else(PoisonError::into_inner) = Some(others);
-    }
-
-    /// Whom the mail isn't with, when it is with some.
-    pub(crate) fn others(&self) -> Option<Vec<String>> {
-        let others = self.others.lock().unwrap_or_else(PoisonError::into_inner).take()?;
-        let without: BTreeSet<String> = others.iter().map(|one| lowered(one)).collect();
-        let has_it = |one: &Address| !without.contains(&lowered(one.email()));
-
-        self.recipients().any(has_it).then_some(others)
+        self.whom.is_with_all_but(others);
     }
 
     /// Whether nothing of the mail has left, for certain.
@@ -167,35 +157,12 @@ impl<'a> Letter<'a> {
     }
 
     /// Says that the service took the mail for the others and not for `address`, and `why`, as if the whole mail had
-    /// failed so. The email log names it, when it is one of the [`recipients`](Self::recipients). When
-    /// nobody gets the mail, fail instead: with everyone left out it counts as a [`Failure::not_now`].
+    /// failed so. When it [refused](Failure::refused) the address, that is the end of it. For any other reason the
+    /// backup is given the mail for this address alone. The email log names whoever is left without it, by the address
+    /// among the [`recipients`](Self::recipients). When nobody gets the mail, fail instead: with everyone left out it
+    /// counts as a [`Failure::not_now`].
     pub fn left_out(&self, address: &str, why: &Failure) {
-        // What stands in the log is the mail's own address and never the service's text.
-        let all = || self.recipients().map(Address::email);
-        let known = all().find(|known| *known == address).or_else(|| {
-            let small = lowered(address);
-            all().find(|known| lowered(known) == small)
-        });
-        let one = (known.map(in_a_line), why.why().to_owned());
-        self.left_out.lock().unwrap_or_else(PoisonError::into_inner).push(one);
-    }
-
-    /// Whom the service that had its turn left out, and why each.
-    pub(crate) fn whom_left_out(&self) -> Vec<(Option<String>, String)> {
-        std::mem::take(&mut *self.left_out.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    /// Why nobody got the mail, by a service that took it and left out everyone it was for.
-    pub(crate) fn went_to_nobody(&self) -> Option<Failure> {
-        let left_out = self.left_out.lock().unwrap_or_else(PoisonError::into_inner);
-        let without: BTreeSet<String> = left_out
-            .iter()
-            .filter_map(|(one, _)| Some(lowered(one.as_ref()?)))
-            .collect();
-        let has_it = |one: &Address| !without.contains(&lowered(one.email()));
-        let (_, why) = left_out.first().filter(|_| !self.recipients().any(has_it))?;
-
-        Some(Failure::of(End::NotNow, format!("Nobody got it. {why}")))
+        self.whom.leaves_out(address, why);
     }
 
     /// Whether the service that has its turn was handed the mail.
@@ -208,8 +175,12 @@ impl<'a> Letter<'a> {
         self.is_out.store(false, Ordering::Release);
         self.says_when.store(false, Ordering::Release);
         self.goes_once.store(false, Ordering::Release);
-        self.whom_left_out();
-        self.others();
+        self.whom.forget_what_was_said();
+    }
+
+    /// The framework's own mail.
+    pub(crate) const fn email(&self) -> &Email {
+        self.email
     }
 
     /// The mail's own id. It is the same each time the queue tries this mail again, so a service
@@ -231,10 +202,11 @@ impl<'a> Letter<'a> {
         self.email.reply_to()
     }
 
-    /// Who it is to.
+    /// Who it is to. When some have the mail already, by another connection or an earlier try, only those are named here
+    /// and in the copies who don't: send it to these.
     #[must_use]
     pub fn to(&self) -> &[Address] {
-        self.email.to()
+        self.whom.to()
     }
 
     /// The first address it is for, in small letters.
@@ -249,6 +221,11 @@ impl<'a> Letter<'a> {
         Private::marks(self.email)
     }
 
+    /// Which page of the application it is from.
+    pub(crate) fn page(&self) -> Page {
+        self.room.subjects.page(Line::named_by(self.email), self.subject())
+    }
+
     /// Whether somebody waits for it who has shown who they are: it has the mark, or is a test email.
     pub(crate) fn is_awaited(&self) -> bool {
         Awaited::marks(self.email) || !matches!(self.email.option::<Test>(), Ok(None))
@@ -257,19 +234,19 @@ impl<'a> Letter<'a> {
     /// Who gets a copy that the others see.
     #[must_use]
     pub fn cc(&self) -> &[Address] {
-        self.email.cc()
+        self.whom.cc()
     }
 
     /// Who gets a copy that nobody else may learn of. They are in no part of
     /// [`to_mime`](Self::to_mime).
     #[must_use]
     pub fn bcc(&self) -> &[Address] {
-        self.email.bcc()
+        self.whom.bcc()
     }
 
     /// Everybody it goes to.
     pub fn recipients(&self) -> impl Iterator<Item = &Address> {
-        self.to().iter().chain(self.cc()).chain(self.bcc())
+        self.whom.all()
     }
 
     /// The subject.
@@ -337,7 +314,7 @@ impl<'a> Letter<'a> {
         let read = async || {
             let mut files = Vec::with_capacity(self.email.attachments().len());
             let mut weight = 0;
-            let mut kept = Kept::new(Arc::clone(&self.room));
+            let mut kept = Kept::new(Arc::clone(&self.room), self.page());
             for attachment in self.email.attachments() {
                 let data = match attachment.url() {
                     Some(url) => http::file(url, MOST_FILES - weight, &mut kept)
@@ -393,7 +370,8 @@ impl<'a> Letter<'a> {
     }
 
     /// The whole mail as one text of the internet's own form (RFC 5322), with its files in it and
-    /// without the hidden copies' addresses: what SMTP carries, and what some services take.
+    /// without the hidden copies' addresses: what SMTP carries, and what some services take. Its head names everybody
+    /// it was written to, also those who have it already.
     ///
     /// # Errors
     ///
@@ -435,8 +413,8 @@ impl<'a> Letter<'a> {
         let mut message = Message::new()
             .from(self.email.from().clone())
             .reply_to(self.reply_to().to_vec())
-            .to(self.to().to_vec())
-            .cc(self.cc().to_vec())
+            .to(self.email.to().to_vec())
+            .cc(self.email.cc().to_vec())
             .subject(self.subject());
         if let Some(html) = self.html() {
             message = message.html(html.to_owned());
@@ -589,7 +567,7 @@ mod tests {
 
         impl laravel::mail::Transport for Fetches {
             async fn send(&self, email: &Email) -> laravel::Result<laravel::mail::SentMessage> {
-                let letter = Letter::new(email, email.from().clone(), http::room());
+                let letter = Letter::new(email, email.from().clone(), Arc::default());
                 let began = std::time::Instant::now();
                 let why = letter.fetch(Duration::from_secs(1)).await.unwrap_err();
                 assert!(why.why().contains("in time"), "{}", why.why());

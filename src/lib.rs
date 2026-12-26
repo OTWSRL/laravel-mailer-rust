@@ -34,6 +34,7 @@ mod own;
 mod presses;
 mod quiet;
 mod readers;
+mod room;
 mod screens;
 mod secret;
 mod service;
@@ -43,6 +44,7 @@ mod store;
 mod sweep;
 mod token;
 mod when;
+mod whom;
 mod work;
 
 use std::fmt;
@@ -56,6 +58,7 @@ use otwdesign_admin::{AdminUser, RegistersAdmin};
 pub use config::{MailerConfig, take_over};
 pub use letter::{File, Letter};
 pub use names::{MAILER, MANAGE_MAIL, READ_MAIL_LOG};
+pub use options::Reads;
 pub use service::{End, Failure, Mailer, Problem, RegistersMailer, Service, Settings};
 
 laravel::db::migrations!(fn migrations = "database/migrations");

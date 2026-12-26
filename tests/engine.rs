@@ -434,6 +434,64 @@ async fn an_application_can_pick_the_way_by_hand() -> laravel::Result<()> {
     .await
 }
 
+/// The connections stand under the own mailer's name. A driver that goes by its mailer's name gets it when the
+/// environment says so, and else the error says what to do.
+#[laravel::test]
+async fn a_driver_that_goes_by_its_mailers_name_can_keep_it() -> laravel::Result<()> {
+    for keeps in [false, true] {
+        let world = World::default();
+        let own = world.clone();
+        let app = with(&world)
+            .with_env("MAIL_MAILER", "shop")
+            .with_env("MAILER_KEEPS_NAME", if keeps { "true" } else { "false" })
+            .with_config(|config, _| {
+                config
+                    .mail
+                    .add_mailer("shop", laravel::config::mail::MailerConfig::custom("keyed"));
+                otwdesign_mailer::take_over(config);
+            })
+            .with_services(move |app| {
+                app.mail().extend("keyed", move |_, definition| {
+                    let own = own.clone();
+                    async move {
+                        match definition.name() {
+                            "shop" => Ok(common::Own(own)),
+                            other => Err(laravel::Error::msg(format!("no key for the mailer `{other}`"))),
+                        }
+                    }
+                });
+            })
+            .create();
+        app.scope(async || {
+            let sent = send("Before").await;
+            if keeps {
+                sent?;
+                assert_eq!(world.brought_by(), ["own"]);
+            } else {
+                let why = format!("{:#}", sent.unwrap_err());
+                assert!(
+                    why.contains("MAILER_KEEPS_NAME=true") && why.contains("no key for"),
+                    "{why}"
+                );
+            }
+            choose(Some(loft("Coop").await?), None).await?;
+            send("After").await?;
+            assert_eq!(world.brought_by(), ["Coop"]);
+            // Whoever names the own mailer means it, where it has its name.
+            mail::mailer("shop")
+                .to("ada@example.test")
+                .send(note("By name"))
+                .await?;
+            assert_eq!(world.brought_by(), [if keeps { "own" } else { "Coop" }]);
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
 /// A site that never sent a mail lets people in who can't be sent a code, or nobody could set its mail up. One
 /// whose connection was taken away is no such site: there people had their codes.
 #[laravel::test]
@@ -625,7 +683,7 @@ async fn large_files_have_so_much_room_together_and_small_ones_need_none() -> la
         small?;
         // Whoever waited for room would have had it from those that went.
         let refused: Vec<_> = large.iter().filter_map(|sent| sent.as_ref().err()).collect();
-        assert_eq!(refused.len(), 4, "eight have room: {large:?}");
+        assert_eq!(refused.len(), 8, "four of one page have room: {large:?}");
         for why in refused.iter().map(ToString::to_string) {
             assert!(
                 why.contains("large files at once") && !why.contains("may have gone"),
@@ -730,7 +788,7 @@ async fn what_a_service_says_of_a_mail_that_went_holds_no_key_and_nothing_of_the
             }
             mail::to(["bo@example.test", "ada@example.test"]).send(mail).await?;
             let entry = entries().await?.pop().expect("an entry");
-            assert_eq!(entry.status, "sent");
+            assert_eq!(entry.status, "partly");
             assert_eq!(entry.service_id, None, "it held the key");
             assert_eq!(
                 entry.problem.as_deref(),
@@ -1008,51 +1066,226 @@ async fn a_setting_that_can_not_be_true_stops_the_start() {
     }
 }
 
-/// A service that takes a mail for a few at a time says who has it. Whatever ends it then, nobody gets it twice.
+/// A service that takes a mail for a few at a time says who has it. Whatever ends it then, nobody gets it twice, and
+/// the others get it from the backup.
 #[laravel::test]
-async fn who_has_a_mail_gets_it_no_more_when_the_service_fails_for_the_others() -> laravel::Result<()> {
+async fn who_has_a_mail_gets_it_no_more_and_the_others_get_it_from_the_backup() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
-    app.scope(async || {
-        world.loft("Coop", Mood::Tires);
-        choose(Some(loft("Coop").await?), Some(loft("Barn").await?)).await?;
-        for is_private in [false, true] {
+    let four = ["a@example.test", "b@example.test", "c@example.test", "d@example.test"];
+    let queued = async |marks: &[bool]| {
+        for is_private in marks.iter().copied() {
             let mut message = note("To four");
             if is_private {
                 message = message.with(Private);
             }
-            let four = ["a@example.test", "b@example.test", "c@example.test", "d@example.test"];
             mail::to(four.map(str::to_owned).to_vec()).queue(message).await?;
         }
 
         Ok::<_, laravel::Error>(())
+    };
+    let works = async || {
+        for _ in 0..4 {
+            app.command("queue:work --stop-when-empty").await;
+            app.travel(2.minutes());
+        }
+    };
+    app.scope(async || {
+        world.loft("Coop", Mood::Tires);
+        choose(Some(loft("Coop").await?), Some(loft("Barn").await?)).await?;
+        queued(&[false, true]).await
     })
     .await?;
-    for _ in 0..4 {
-        app.command("queue:work --stop-when-empty").await;
-        app.travel(2.minutes());
-    }
+    works().await;
     app.scope(async || {
-        let arrived: Vec<Vec<String>> = world.arrived().into_iter().map(|one| one.to).collect();
+        let arrived: Vec<(String, Vec<String>)> = world.arrived().into_iter().map(|one| (one.by, one.to)).collect();
+        let by = |name: &str, whom: &[&str]| (name.to_owned(), whom.iter().map(|one| (*one).to_owned()).collect());
+        // For a private one the service itself is asked once more, and has room for two again.
         assert_eq!(
             arrived,
             [
-                ["a@example.test", "b@example.test"],
-                ["a@example.test", "b@example.test"]
+                by("Coop", &four[..2]),
+                by("Barn", &four[2..]),
+                by("Coop", &four[..2]),
+                by("Coop", &four[2..])
             ]
         );
-        for entry in entries().await? {
-            let problem = entry.problem.unwrap_or_default();
-            assert_eq!(entry.status, "sent", "{problem}");
-            assert!(
-                problem.contains("Not to c@example.test, d@example.test: ") && problem.contains("too many letters"),
-                "{problem}"
-            );
-        }
+        let all = entries().await?.into_iter().map(|entry| (entry.status, entry.problem));
+        let first = "Coop, after 2 had it: The pigeons have too many letters.".to_owned();
+        assert_eq!(
+            all.collect::<Vec<_>>(),
+            [("sent".to_owned(), Some(first)), ("sent".to_owned(), None)]
+        );
         // Where it says that nobody has it, the backup brings it to everybody.
         world.state().room = Some(0);
         mail::to("a@example.test").send(note("To one")).await?;
         assert_eq!(world.brought_by(), ["Barn"]);
+
+        // When nothing brings it to the others, the log says who they are, and the queue sends it to nobody again.
+        world.state().room = None;
+        world.loft("Barn", Mood::Later);
+        db::table("mailer_log").delete().await?;
+        queued(&[false]).await
+    })
+    .await?;
+    works().await;
+    app.scope(async || {
+        let arrived: Vec<Vec<String>> = world.arrived().into_iter().map(|one| one.to).collect();
+        assert_eq!(arrived, [&four[..2]]);
+        let entry = entries().await?.pop().expect("an entry");
+        assert_eq!((entry.status.as_str(), entry.tries), ("partly", 1));
+        assert_eq!(
+            entry.problem.as_deref(),
+            Some(
+                "Coop, after 2 had it: The pigeons have too many letters. Barn: Not to c@example.test, \
+                 d@example.test: The pigeons are asleep."
+            )
+        );
+        assert_eq!(rows("failed_jobs").await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// How many are asked for at once in the next test, and since when the service had enough.
+static CARRIED: std::sync::Mutex<(usize, Vec<Vec<String>>)> = std::sync::Mutex::new((0, Vec::new()));
+
+/// Ten at a time, and too many letters at each second call.
+fn ten_at_a_time(settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+    let all: Vec<String> = letter.recipients().map(|one| one.email().to_owned()).collect();
+    let mut carried = CARRIED.lock().unwrap();
+    if settings.get("loft") == "Coop" {
+        for (nth, ten) in all.chunks(10).enumerate() {
+            carried.0 += 1;
+            if nth == 1 {
+                return Err(Failure::busy("The pigeons have too many letters."));
+            }
+            carried.1.push(ten.to_vec());
+            letter.went_to_all_but(all[(nth + 1) * 10.min(all.len())..].iter().map(String::as_str));
+        }
+    }
+
+    Ok(SentMessage::default())
+}
+
+/// A service that has too much to do in the middle of a mail is asked again for those who don't have it yet.
+#[laravel::test]
+async fn a_service_that_tires_is_asked_again_for_the_others() -> laravel::Result<()> {
+    let world = World::default();
+    world.state().answer = Some(ten_at_a_time);
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        let all: Vec<String> = (0..60).map(|nth| format!("{nth:02}@example.test")).collect();
+        for is_private in [false, true] {
+            CARRIED.lock().unwrap().1.clear();
+            let mut message = note("To sixty");
+            if is_private {
+                message = message.with(Private);
+            }
+            mail::to(all.clone()).send(message).await?;
+            assert_eq!(CARRIED.lock().unwrap().1.concat(), all, "private: {is_private}");
+            let entry = entries().await?.pop().expect("an entry");
+            assert_eq!((entry.status.as_str(), entry.problem), ("sent", None));
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Hidden recipients never see one another, also when a mail goes on for them alone.
+#[laravel::test]
+async fn hidden_recipients_who_are_left_get_a_mail_of_their_own() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        world.loft("Coop", Mood::Tires);
+        choose(Some(loft("Coop").await?), Some(loft("Barn").await?)).await?;
+        let list = || {
+            mail::to("list@example.test")
+                .cc(["see1@example.test", "see2@example.test"])
+                .bcc(["hid1@example.test", "hid2@example.test", "hid3@example.test"])
+                .send(note("News"))
+        };
+        let heads = |arrived: Vec<common::Arrived>| -> Vec<String> {
+            let arrived = arrived.into_iter().filter(|one| one.by == "Barn");
+
+            arrived
+                .map(|one| format!("{} / {} / {}", one.to.join(" "), one.cc.join(" "), one.bcc.join(" ")))
+                .collect()
+        };
+        for (room, expected) in [
+            (
+                1,
+                vec!["see1@example.test see2@example.test /  / hid1@example.test hid2@example.test hid3@example.test"],
+            ),
+            (
+                3,
+                vec![
+                    "hid1@example.test /  / ",
+                    "hid2@example.test /  / ",
+                    "hid3@example.test /  / ",
+                ],
+            ),
+            (5, vec!["hid3@example.test /  / "]),
+        ] {
+            world.state().room = Some(room);
+            list().await?;
+            assert_eq!(heads(world.arrived()), expected, "after {room}");
+            let entry = entries().await?.pop().expect("an entry");
+            assert_eq!(entry.status, "sent", "after {room}");
+        }
+
+        // One of them nobody takes. The others get theirs.
+        world.state().room = Some(3);
+        world.loft("Barn", Mood::LeavesOut);
+        list().await?;
+        let entry = entries().await?.pop().expect("an entry");
+        assert_eq!(entry.status, "partly");
+        let problem = entry.problem.unwrap_or_default();
+        for nth in 1..=3 {
+            assert!(problem.contains(&format!("hid{nth}@example.test")), "{problem}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// An address that a service has nothing for today gets the mail from the backup. One that it refuses gets it from
+/// nobody.
+#[laravel::test]
+async fn whom_a_service_leaves_out_for_now_gets_the_mail_from_the_backup() -> laravel::Result<()> {
+    let world = World::default();
+    world.state().answer = Some(|settings, letter| {
+        let whom = letter.recipients().map(|one| one.email()).collect::<Vec<_>>().join(" ");
+        if settings.get("loft") == "Coop" {
+            letter.left_out("ada@example.test", &Failure::not_now("The mailbox is full."));
+            letter.left_out("bo@example.test", &Failure::refused("No such person."));
+        } else {
+            assert_eq!(whom, "ada@example.test", "the backup is asked for her alone");
+        }
+
+        Ok(SentMessage::new("1"))
+    });
+    let app = with(&world).create();
+    app.scope(async || {
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        let to = ["ada@example.test", "bo@example.test", "cy@example.test"];
+        choose(Some(coop), Some(barn)).await?;
+        mail::to(to).send(note("News")).await?;
+        choose(Some(coop), None).await?;
+        mail::to(to).send(note("News")).await?;
+        let problems: Vec<String> = entries().await?.into_iter().filter_map(|entry| entry.problem).collect();
+        assert_eq!(
+            problems,
+            [
+                "Coop, after 1 had it: The mailbox is full. Coop: Not to bo@example.test: No such person.",
+                "Coop: Not to bo@example.test: No such person. Coop: Not to ada@example.test: The mailbox is full.",
+            ]
+        );
 
         Ok(())
     })
@@ -1088,7 +1321,7 @@ async fn a_mail_that_nobody_gets_is_not_sent() -> laravel::Result<()> {
 
         let all = entries().await?;
         let status: Vec<&str> = all.iter().map(|entry| entry.status.as_str()).collect();
-        assert_eq!(status, ["failed", "sent", "sent"]);
+        assert_eq!(status, ["failed", "partly", "sent"]);
         let problems: Vec<&str> = all.iter().filter_map(|entry| entry.problem.as_deref()).collect();
         assert!(problems[0].contains("The mailbox is full"), "{problems:?}");
         assert!(problems[1].contains("Not to ada@example.test"), "{problems:?}");

@@ -33,6 +33,12 @@ pub struct MailerConfig {
     /// the mailer it was queued with, and would go past the connections and past "Do not send any email".
     #[env("MAILER_INSTEAD_OF", default = String::new())]
     pub instead_of: String,
+    /// Whether the application's own mailer keeps its name, for one whose driver goes by its mailer's name. Else that
+    /// name is the connections' while they stand in front of it, and the driver is asked for `connections.behind.` and
+    /// the name. With `true` a mail that names the own mailer goes past the connections and past "Do not send any
+    /// email", one that waited in the queue as well.
+    #[env("MAILER_KEEPS_NAME", default = false)]
+    pub keeps_name: bool,
     /// The time zone the email screens show times in, by its name in the time zone database, such
     /// as `Europe/Rome`.
     #[env("MAILER_TIMEZONE", default = "UTC")]
@@ -90,7 +96,8 @@ pub fn take_over(config: &mut Config) {
     }
     // A job in the queue names the mailer it was queued with, and one that was queued before names the
     // application's own.
-    let own = config.section::<Own>().0.clone();
+    let keeps_name = config.section::<MailerConfig>().keeps_name;
+    let own = config.section::<Own>().0.clone().filter(|_| !keeps_name);
     let is_there = |name: &String| config.mail.mailers.contains_key(name);
     let mut names: Vec<String> = own.iter().filter(|own| is_there(own)).cloned().collect();
     names.extend(others(&config.section::<MailerConfig>().instead_of));
@@ -245,8 +252,10 @@ pub(crate) fn unheard_of(config: &Config) -> Vec<String> {
 /// The mailer whose mails in the queue go past the connections: the application's own, or one that
 /// MAILER_INSTEAD_OF names, when it was set up after they took its place.
 pub(crate) fn passed_by(config: &Config) -> Option<String> {
+    let settings = config.section::<MailerConfig>();
     let own = config.get::<Own>().and_then(|own| own.0.clone());
-    let named = others(&config.section::<MailerConfig>().instead_of);
+    let own = own.filter(|_| !settings.keeps_name);
+    let named = others(&settings.instead_of);
     let goes_past = |name: &String| {
         let mailer = config.mail.mailers.get(name);
 

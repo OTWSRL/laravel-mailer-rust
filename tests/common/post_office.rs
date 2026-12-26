@@ -41,6 +41,8 @@ pub struct Office {
     /// Every line it was told, passwords and all.
     pub told: Vec<String>,
     pub calls: usize,
+    /// When each of them came.
+    pub called_at: Vec<std::time::Instant>,
     /// What it answers to a command, by the command's first word, in the place of a yes. An empty
     /// answer breaks the connection off, and `...` never comes.
     pub answers: HashMap<&'static str, &'static str>,
@@ -50,6 +52,8 @@ pub struct Office {
     pub encryption: Encryption,
     /// How many calls it takes at once. It turns the next one away, as mail servers do.
     pub room: Option<usize>,
+    /// How many calls it answers at all.
+    pub calls_in_all: Option<usize>,
     /// How many calls there are, and the most there were.
     pub here: (usize, usize),
     /// How long it takes over each mail.
@@ -57,11 +61,15 @@ pub struct Office {
     /// How many recipients it takes in one mail.
     pub most: Option<usize>,
     /// The addresses there is nobody at.
-    pub nobody: Vec<&'static str>,
+    pub nobody: Vec<String>,
     /// How many recipients it takes in one call, and what it says to a mail after them.
     pub in_a_call: Option<(usize, &'static str)>,
     /// The addresses it takes nothing for as often as it says there.
     pub not_yet: HashMap<&'static str, usize>,
+    /// The addresses it ends the call at, with these words or without a word.
+    pub ends_at: HashMap<&'static str, &'static str>,
+    /// After how many addresses there is nobody at it ends a call.
+    pub most_wrong: Option<usize>,
     /// The mail it takes and then breaks off without a word, counted from one.
     pub silent_at: Option<usize>,
 }
@@ -95,7 +103,11 @@ impl PostOffice {
             while let Ok((stream, _)) = listener.accept().await {
                 let (office, acceptor) = (Arc::clone(&theirs), acceptor.clone());
                 tokio::spawn(async move {
-                    held(&office).calls += 1;
+                    {
+                        let mut state = held(&office);
+                        state.calls += 1;
+                        state.called_at.push(std::time::Instant::now());
+                    }
                     let _here = Here::of(&office);
                     if held(&office).encryption == Encryption::FromTheStart {
                         if let Ok(stream) = acceptor.accept(stream).await {
@@ -188,6 +200,8 @@ struct Talk {
     to: Vec<String>,
     /// How many recipients it took in this call.
     so_far: usize,
+    /// How many there was nobody at.
+    wrong: usize,
 }
 
 impl Talk {
@@ -199,6 +213,7 @@ impl Talk {
             from: String::new(),
             to: Vec::new(),
             so_far: 0,
+            wrong: 0,
         }
     }
 
@@ -209,6 +224,7 @@ impl Talk {
         let is_full = {
             let office = held(&self.office);
             office.room.is_some_and(|room| office.here.0 > room)
+                || office.calls_in_all.is_some_and(|most| office.calls > most)
         };
         if is_full {
             let _ = stream.write_all(b"421 4.7.0 too many calls\r\n").await;
@@ -225,6 +241,10 @@ impl Talk {
             }
             let line = line.trim_end().to_owned();
             held(&self.office).told.push(line.clone());
+            if held(&self.office).most_wrong.is_some_and(|most| self.wrong >= most) {
+                let _ = stream.write_all(b"421 4.7.0 too many errors\r\n").await;
+                return None;
+            }
             let word = line.split([' ', ':']).next().unwrap_or_default().to_ascii_uppercase();
             let goes_on = match word.as_str() {
                 "EHLO" => {
@@ -262,18 +282,24 @@ impl Talk {
                 }
                 "RCPT" => {
                     let to = between(&line);
+                    let last = held(&self.office).ends_at.get(to.as_str()).copied();
+                    if let Some(last) = last {
+                        let _ = stream.write_all(last.as_bytes()).await;
+                        return None;
+                    }
                     let (is_early, is_somebody, is_room) = {
                         let mut office = held(&self.office);
                         let not_yet = office.not_yet.get_mut(to.as_str()).filter(|times| **times > 0);
                         (
                             not_yet.map(|times| *times -= 1).is_some(),
-                            !office.nobody.contains(&to.as_str()),
+                            !office.nobody.contains(&to),
                             office.most.is_none_or(|most| self.to.len() < most),
                         )
                     };
                     if is_early {
                         self.says(&mut stream, "EARLY", "451 4.7.1 come back later").await
                     } else if !is_somebody {
+                        self.wrong += 1;
                         self.says(&mut stream, "NOBODY", "550 5.1.1 nobody is there").await
                     } else if !is_room {
                         self.says(&mut stream, "MORE", "452 4.5.3 too many recipients").await

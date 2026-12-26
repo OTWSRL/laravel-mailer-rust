@@ -6,7 +6,7 @@ use common::*;
 use laravel::db::{self, col, values};
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_mailer::{MANAGE_MAIL, READ_MAIL_LOG};
+use otwdesign_mailer::{MANAGE_MAIL, READ_MAIL_LOG, RegistersMailer};
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
 
@@ -1502,7 +1502,11 @@ impl laravel::mail::TransportOption for Colour {
 async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Result<()> {
     keep_the_log();
     let world = World::default();
-    let app = with(&world).create();
+    let app = with(&world)
+        .with_services(|app| {
+            app.mailer().ignores::<Colour>();
+        })
+        .create();
     app.scope(async || {
         let ada = account("Ada", "administrator").await?;
         some_mails(&world).await?;

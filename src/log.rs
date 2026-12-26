@@ -36,7 +36,7 @@ const MOST_KEPT: usize = 200_000;
 const WRITING: Duration = Duration::from_secs(2);
 
 /// How long an entry may take that nobody waits for: somebody may hold the log's table for a while.
-const WRITING_BEHIND: Duration = Duration::from_secs(60);
+pub(crate) const WRITING_BEHIND: Duration = Duration::from_secs(60);
 
 /// How long one waits before it asks again, where the database gave up on it.
 const AGAIN: Duration = Duration::from_millis(500);
@@ -66,6 +66,8 @@ pub(crate) const BCC: &str = "‹";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
     Sent,
+    /// Some of those it goes to have it, and others don't.
+    Partly,
     /// No connection took it.
     Failed,
     /// It was handed over and no answer came.
@@ -75,12 +77,13 @@ pub(crate) enum Status {
 }
 
 impl Status {
-    pub(crate) const ALL: [Self; 4] = [Self::Sent, Self::Failed, Self::Unsure, Self::Stopped];
+    pub(crate) const ALL: [Self; 5] = [Self::Sent, Self::Partly, Self::Failed, Self::Unsure, Self::Stopped];
 
     /// Its name in the database and in an address.
     pub(crate) const fn key(self) -> &'static str {
         match self {
             Self::Sent => "sent",
+            Self::Partly => "partly",
             Self::Failed => "failed",
             Self::Unsure => "unsure",
             Self::Stopped => "stopped",
@@ -91,6 +94,7 @@ impl Status {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Sent => "Sent",
+            Self::Partly => "Not to everybody",
             Self::Failed => "Failed",
             Self::Unsure => "Not known",
             Self::Stopped => "Not sent on purpose",
@@ -436,7 +440,7 @@ async fn store(entry: Entry, within: Duration) -> Before {
     let writing = async move {
         let unsaid = Unsaid::entry(&mail);
         let end = tokio::time::Instant::now() + most;
-        let written = mailer.lanes().entries.ask(most, entry.store(end)).await;
+        let written = mailer.lanes().entries.ask(most, Box::pin(entry.store(end))).await;
         unsaid.over();
         drop(room);
         match written {
@@ -459,7 +463,7 @@ async fn store(entry: Entry, within: Duration) -> Before {
     };
     // In a task of its own from the start: what is kept of a mail is written in a transaction, which ends when it
     // changes the task it runs in. While the application stops there is none, and it ends with this wait.
-    match tokio::time::timeout(within, work::to_its_end(writing)).await {
+    match tokio::time::timeout(within, work::to_its_end(Box::pin(writing))).await {
         Ok(written) => written.unwrap_or(Before::CantTell),
         Err(_) => {
             // Whoever ends the application may do it without a word.
@@ -616,7 +620,9 @@ impl Entry {
         // What went out before stays so, whatever this try says, and what may have gone isn't said to have
         // stayed here: whoever reads that sends it again.
         let mut lesser = vec![Status::Failed.key(), Status::Stopped.key()];
-        if matches!(self.outcome.status, Status::Sent | Status::Unsure) || self.ahead == Some(Before::Here) {
+        if matches!(self.outcome.status, Status::Sent | Status::Partly | Status::Unsure)
+            || self.ahead == Some(Before::Here)
+        {
             lesser.push(Status::Unsure.key());
         }
         entry

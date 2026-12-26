@@ -596,7 +596,7 @@ async fn whom_postmark_leaves_out_is_in_the_log() -> laravel::Result<()> {
             .send(note("Hello"))
             .await?;
         let entry = entries().await?.remove(0);
-        assert_eq!(entry.status, "sent");
+        assert_eq!(entry.status, "partly");
         let problem = entry.problem.unwrap_or_default();
         assert!(problem.contains("Not to bo@example.test: Postmark"), "{problem}");
         assert!(!problem.contains("ada@") && !problem.contains(" o@"), "{problem}");

@@ -69,10 +69,22 @@ async fn anew(own: Behind, email: &Email) -> laravel::Result<SentMessage> {
         )));
     };
 
-    mail::mailer(own.name)
+    let sent = mail::mailer(own.name.clone())
         .to(email.to().to_vec())
         .cc(email.cc().to_vec())
         .bcc(email.bcc().to_vec())
         .send(message)
-        .await
+        .await;
+
+    sent.map_err(|error| {
+        if own.name == own.called || !format!("{error:#}").contains(&own.name) {
+            return error;
+        }
+
+        error.context(format!(
+            "the application's own mailer `{}` goes by the name `{}` while the connections stand in front of it. When \
+             its driver asks for the mailer's name, set MAILER_KEEPS_NAME=true",
+            own.called, own.name
+        ))
+    })
 }

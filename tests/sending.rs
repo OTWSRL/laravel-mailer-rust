@@ -5,14 +5,17 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use common::post_office::PostOffice;
 use common::*;
 use futures_util::future::join_all;
 use laravel::db::{self, values};
 use laravel::mail;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use otwdesign_admin::mail::{Private, Reach, reaches_people};
-use otwdesign_mailer::RegistersMailer;
+use otwdesign_admin::Field;
+use otwdesign_admin::mail::{Awaited, Line, Private, Reach, reaches_people};
+use otwdesign_mailer::{Failure, Letter, Reads, RegistersMailer, Service, Settings};
+use serde_json::json;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
@@ -371,6 +374,104 @@ async fn what_a_package_told_its_mailer_is_carried_over_or_the_mail_stays() -> l
             let given = given.0.lock().unwrap().clone();
             assert!(given[0].2.as_ref().unwrap().contains("order") && !given[0].0 && !given[0].1);
             assert_eq!(given[1], (false, false, None));
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// A service that reads the sandbox's mark, as its author says.
+struct SandboxPost;
+
+impl Service for SandboxPost {
+    fn id(&self) -> &str {
+        "careful"
+    }
+
+    fn label(&self) -> &str {
+        "Careful post"
+    }
+
+    fn fields(&self) -> Vec<Field> {
+        vec![]
+    }
+
+    fn reads(&self) -> Vec<Reads> {
+        vec![Reads::option::<Sandbox>()]
+    }
+
+    async fn send(&self, _: &Settings, letter: &Letter<'_>) -> Result<mail::SentMessage, Failure> {
+        match letter.option::<Sandbox>()? {
+            Some(sandbox) if sandbox.only => Ok(mail::SentMessage::new("in the sandbox")),
+            _ => Ok(mail::SentMessage::default()),
+        }
+    }
+}
+
+/// With a connection chosen the application's own mailer sends nothing any more, and what a package told it is read
+/// by the connection's service or by nobody. Then the mail doesn't go: it may not be for the person it names.
+#[laravel::test]
+async fn a_connection_sends_no_mail_with_an_option_that_nobody_reads() -> laravel::Result<()> {
+    for (carried, ignored) in [(false, false), (true, false), (false, true)] {
+        let world = World::default();
+        let office = PostOffice::open().await;
+        let app = with_office(&world, &office)
+            .with_services(move |app| {
+                app.mailer().service(SandboxPost);
+                if carried {
+                    app.mailer().carries::<Sandbox>();
+                }
+                if ignored {
+                    app.mailer().ignores::<Sandbox>();
+                }
+            })
+            .create();
+        app.scope(async || {
+            let (coop, server) = (loft("Coop").await?, smtp(&office, json!({}), "").await?);
+            let careful = connection("Careful", "careful", json!({}), json!({})).await?;
+            let sandbox = || note("Not for Ada").with(Sandbox { only: true });
+            let send = async |message| mail::to("ada@example.test").send(message).await;
+            for main in [coop, server] {
+                choose(Some(main), None).await?;
+                let sent = send(sandbox()).await;
+                let arrived = world.arrived().len() + office.taken().len();
+                assert_eq!((sent.is_ok(), arrived), (ignored, usize::from(ignored)));
+                // One that waited in the queue may be from another version of that package.
+                let sent = send(note("Not for Ada").with(SandboxOfTomorrow { only: true, until: 9 })).await;
+                let arrived = world.arrived().len() + office.taken().len();
+                assert_eq!((sent.is_ok(), arrived), (ignored, usize::from(ignored)));
+                if !ignored {
+                    let problem = entries().await?.pop().expect("an entry").problem.unwrap_or_default();
+                    assert!(problem.contains("a transport option"), "{problem}");
+                }
+
+                // What the mail says stands at the service that doesn't get it: it would go out empty.
+                let template = mail::Message::new()
+                    .subject("Hello")
+                    .with(mail::resend::Template::new("order"));
+                assert!(send(template).await.is_err());
+                // And whoever wants no news of a topic would get them.
+                let topic = note("News").with(mail::resend::Topic::new("news"));
+                assert!(send(topic).await.is_err());
+                assert_eq!(world.arrived().len() + office.taken().len(), 0);
+
+                // The marks of the admin say nothing that a service has to know.
+                let marked = note("For Ada")
+                    .with(Private)
+                    .with(Awaited)
+                    .with(Line::of("shop.orders"));
+                send(marked).await?;
+                assert_eq!(world.arrived().len() + office.taken().len(), 1);
+
+                // The backup has its turn, and reads the mark.
+                choose(Some(main), Some(careful)).await?;
+                let sent = send(sandbox()).await?;
+                assert_eq!(sent.id() == Some("in the sandbox"), !ignored);
+                assert_eq!(world.arrived().len() + office.taken().len(), usize::from(ignored));
+            }
 
             Ok::<_, laravel::Error>(())
         })

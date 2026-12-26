@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use super::{headers_of, key_field, written};
 use crate::http::{self, text_of};
 use crate::letter::Letter;
+use crate::options::Reads;
 use crate::service::{Failure, Service, Settings};
 
 const LABEL: &str = "Resend";
@@ -32,6 +33,10 @@ impl Service for Resend {
 
     fn fetches_files(&self) -> bool {
         true
+    }
+
+    fn reads(&self) -> Vec<Reads> {
+        vec![Reads::option::<Template>(), Reads::option::<Topic>()]
     }
 
     async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {

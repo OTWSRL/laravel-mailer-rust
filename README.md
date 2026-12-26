@@ -81,7 +81,7 @@ as on a fresh site, may the package that asks for codes let people in without on
 | again, from the log | yes | yes | is refused | yes, as an entry of its own |
 | as a test email | the one it was sent from, without a backup | yes | goes all the same | yes |
 | with `mail::mailer("connections")` | yes | yes | holds | yes |
-| with the mailer that `MAIL_MAILER` names, by its name | yes | yes | holds | yes |
+| with the mailer that `MAIL_MAILER` names, by its name | yes, unless [it keeps its name](#the-environment) | yes | holds | yes |
 | with another mailer by its name, `mail::mailer("ses")` | **no** | **no** | **goes all the same** | **no** |
 
 **The last line is the application's own choice, and this package doesn't see those mails.** Look for `mail::mailer(` in
@@ -94,6 +94,12 @@ still reaches it as a member.
 `connections` is there beside the others: for one mail, `mail::mailer("connections")`, or for all, `MAIL_MAILER=connections`.
 Then nothing stands behind the connections, and while none is chosen a mail fails and says so. `connections` may be a member
 of a `failover`: the next member has its turn when the connection and its backup both fail.
+
+**A driver of your own that goes by its mailer's name.** The connections stand under the name that `MAIL_MAILER` has, so
+your mailer is made under another one, `connections.behind.` and its name. A driver that asks for the name, to look up a key
+say, doesn't know that one: each mail fails and says so, or goes where the driver sends what it doesn't know. With
+`MAILER_KEEPS_NAME=true` your mailer keeps its name. Then a mail that names it, `mail::mailer("shop")` or one that was
+queued before this package was there, goes past the connections and past "Do not send any email".
 
 **While no connection is chosen** a mail goes through the mailer that `MAIL_MAILER` names, whatever it is, also one of
 the application's own in the place of the framework's `log` or `resend`. The framework doesn't let one mailer hand a
@@ -120,8 +126,16 @@ queued mail that it took without an answer may come twice.
   every connection refused this very mail, because an address doesn't exist, say. A wrong key, a quota that is used up, a
   sender's address that the service doesn't know yet or a server that can't be reached is no such reason: somebody may mend
   it meanwhile.
-- **An address that a mail server doesn't take is left out,** and the others get the mail. The log's entry names it. When
-  none of them is taken, the mail is refused.
+- **An address that a mail server doesn't take is left out,** and the others get the mail. When none of them is taken, the
+  mail is refused.
+- **When some have the mail and a connection fails for the others,** it goes on for the others alone: the same service is
+  asked again when it only had too much to do, and then the backup is. Nobody who is known to have it gets it a second
+  time, and hidden recipients don't see one another. An address at which a mail server ends the call is asked about after all the others.
+  Whoever stays without the mail is named in the log's entry, which says "Not to everybody" then. The queue doesn't try such
+  a mail again: it would go to all of them once more.
+- **A mail with an option that the connection's service doesn't read isn't sent through it.** A package tells its own mailer
+  about a mail with a transport option, and it may be what keeps the mail from the person it is addressed to. Resend reads
+  `Template` and `Topic`. Of one that is a mere note the application says so, with `app.mailer().ignores::<Campaign>()`.
 - **When the settings themselves can't be read,** the mail fails. It doesn't go the old way.
 
 ### Many at once
@@ -137,9 +151,15 @@ service that is asked over HTTP. Who can cause a mail says how it gets one:
   take turns. So neither a contact form nor a page that sends a link to whoever types an address stops the other's mails.
 - **All others** go in the order they came.
 
-Of several codes or private mails that wait the newest goes first, and one address never has all places. A page that sends
-private links to whoever types an address can still be flooded so that the links of others come late or not at all: limit
-how often one visitor may ask, as the framework's `throttle` does.
+**The pages of your application take turns as well.** However many mails somebody has one page send, the next page's mail
+waits for one or two of them and no longer. Nobody but you knows which page a mail is from, so name its line, with a mark of
+the admin's: `.with(otwdesign_admin::mail::Line::of("shop.orders"))`. A mail without one goes by its subject, without the numbers in it. That
+does for a page whose mails all have the same words there. Those of a page that puts a visitor's words into the subject look
+like a new page each, and all pages that weren't seen lately have one turn together. A page that is flooded still holds up
+its own mails: limit how often one visitor may ask, as the framework's `throttle` does.
+
+Of several codes or private mails that wait the newest goes first, and one address never has all places. When more than 200
+wait, the page that has the most loses one.
 
 When a service says that it was asked too often, all but the codes rest for a second and are then tried again, an ordinary
 mail up to four times.
@@ -191,8 +211,8 @@ certificates. So send a test email before you choose one, and look whether it ar
 - **A file that a mail names by its address** (`Attachment::from_url`) is fetched from the public internet alone, not even
   from a server in `MAILER_HOSTS_INSIDE`, and through no proxy. Resend is given the address and fetches it itself. Files
   from the web stay in memory until their mail has gone. Those of all mails take 100 MB together in each copy of the
-  application, not counting the first 256 KB of each mail. A mail that finds no room is let down at once, and the backup
-  or the queue has its turn.
+  application, not counting the first 256 KB of each mail, and the mails of one [page](#many-at-once) no more than what they
+  leave to the others: 50 MB. A mail that finds no room is let down at once, and the backup or the queue has its turn.
 - **Encryption that was asked for isn't done without.** With STARTTLS a server that doesn't offer it gets no mail, and a
   certificate that isn't valid for the server's name is refused. There is no box to switch that off: for a certificate of
   your own, name its file in `MAILER_CA_FILE`. "None" with a password is refused, unless the server is one of
@@ -356,6 +376,7 @@ cargo run -- mailer:status
 | --- | --- |
 | `MAILER_TAKE_OVER` | `true` at first. With `false` the application's mail goes as `MAIL_MAILER` says, and [the connections are picked by hand](#what-goes-through-a-connection) |
 | `MAILER_INSTEAD_OF` | Other mailers of the application whose mail goes through the connections too, by their names with commas between them: one that was `MAIL_MAILER` until lately, whose mails may still wait in the queue. A name that no mailer has is said in the application's log at the start |
+| `MAILER_KEEPS_NAME` | `false` at first. For an application whose own mail driver goes by its mailer's name: [the own mailer keeps it](#what-goes-through-a-connection) |
 | `MAILER_HOSTS_INSIDE` | Your own mail servers that aren't on the public internet, each with its port, with commas between them: `mail.corp:587,127.0.0.1:1025`. Only these are reached inside the network, and only to these may a password go unencrypted |
 | `MAILER_CA_FILE` | A file of certificates (PEM) that a mail server's certificate may be signed with, beside those the system trusts |
 | `MAILER_CONTENTS_MB` | 500 at first: how much of what emails said is kept, all of it together, where the settings ask for keeping it |
@@ -437,7 +458,11 @@ app.mailer().service(Pigeons);
   an answer is tried again as often as any other.
 - **Not everybody:** say `letter.left_out(address, &why)`, with a `Failure` as the reason, for an address that your service
   didn't take while it took the others, and `letter.went_to_all_but(others)` as it goes, when it takes the mail for a few at a
-  time.
+  time. When it fails then, the mail goes on for the others: `letter.to()`, `cc()` and `bcc()` hold those who don't have it
+  yet and nobody else. When only hidden recipients are left, your service is given the mail for each of them alone, in
+  `to()`, unless `needs_to` says that it can do with none.
+- **Say with `reads` which transport options your service reads** from `letter.option::<T>()`:
+  `vec![Reads::option::<Sandbox>()]`. A mail with any other isn't given to it.
 - **Files** come from `letter.files()`, read, with those that are named by an address fetched by the rule above, or from
   `letter.attachments()` as they were named, for a service that fetches them itself.
 - **Don't block the thread:** a call that isn't `async` belongs into `tokio::task::spawn_blocking`.

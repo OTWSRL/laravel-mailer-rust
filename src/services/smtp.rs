@@ -41,6 +41,10 @@ const BETWEEN_CALLS: Duration = Duration::from_millis(500);
 /// before it: a server that starts anew is away for some seconds.
 const IN_VAIN: u32 = 4;
 
+/// How many calls in a row may bring the mail to nobody when each settles an address or more: a server hangs up when
+/// so many addresses of a list don't exist, after twenty of them as a rule.
+const MOST_IN_VAIN: u32 = 10;
+
 pub(super) struct Smtp;
 
 impl Service for Smtp {
@@ -98,6 +102,10 @@ impl Service for Smtp {
 
     fn at_once(&self, settings: &Settings) -> usize {
         at_once(settings).unwrap_or(AT_ONCE)
+    }
+
+    fn needs_to(&self) -> bool {
+        false
     }
 
     async fn check(&self, settings: &Settings) -> laravel::Result<Result<(), Problem>> {
@@ -337,6 +345,12 @@ struct Way<'a> {
     rest: Vec<Address>,
     /// Whom it took nothing for yet, and why.
     waiting: Vec<(Address, Failure)>,
+    /// At whose address it ended a call, and for nothing that came before in it. They are asked about once more, after
+    /// all the others.
+    aside: Vec<Address>,
+    is_their_turn: bool,
+    /// Whether it turned an address down for good in this call.
+    turned_down: bool,
     /// Whom it takes nothing for.
     left_out: Vec<Failure>,
     /// How many have the mail.
@@ -349,8 +363,37 @@ impl<'a> Way<'a> {
             mail,
             rest: mail.to.clone(),
             waiting: Vec::new(),
+            aside: Vec::new(),
+            is_their_turn: false,
+            turned_down: false,
             left_out: Vec::new(),
             reached: 0,
+        }
+    }
+
+    /// How many the server is still to be asked about, but for those that stand aside.
+    fn open(&self) -> usize {
+        self.rest.len() + self.waiting.len()
+    }
+
+    /// The server ended the call at the first of the rest. After others that it turned down it had enough of those,
+    /// and the next call begins with this one.
+    fn ended_there(&mut self, why: Failure) {
+        if self.turned_down {
+            return;
+        }
+        let address = self.rest.remove(0);
+        if self.is_their_turn {
+            self.missed(address, why, false);
+        } else {
+            self.aside.push(address);
+        }
+    }
+
+    /// Those that were turned down for now have been asked about often enough.
+    fn wait_no_more(&mut self) {
+        for (address, why) in std::mem::take(&mut self.waiting) {
+            self.missed(address, why, false);
         }
     }
 
@@ -367,17 +410,16 @@ impl<'a> Way<'a> {
     /// The server has the mail for `many` more. From here on nobody may send it to all of them again.
     fn reached(&mut self, many: usize) {
         self.reached += many;
-        let others = self.rest.iter().chain(self.waiting.iter().map(|(address, _)| address));
+        let waiting = self.waiting.iter().map(|(address, _)| address);
+        let others = self.rest.iter().chain(waiting).chain(&self.aside);
         self.mail.letter.went_to_all_but(others.map(AsRef::as_ref));
     }
 
     /// Nothing more comes of those that aren't through yet.
     fn end(mut self, why: Option<&Failure>) -> Result<SentMessage, Failure> {
-        for (address, why) in std::mem::take(&mut self.waiting) {
-            self.missed(address, why, false);
-        }
+        self.wait_no_more();
         if let Some(why) = why {
-            for address in std::mem::take(&mut self.rest) {
+            for address in [std::mem::take(&mut self.rest), std::mem::take(&mut self.aside)].concat() {
                 self.missed(address, why.clone(), false);
             }
         }
@@ -399,24 +441,31 @@ async fn deliver(
     mail: &Outgoing<'_>,
 ) -> Result<SentMessage, Failure> {
     let mut way = Way::of(mail);
-    let mut in_vain = 0;
+    // How many calls in a row got nowhere, and how many brought the mail to nobody.
+    let (mut in_vain, mut for_nobody) = (0, 0);
     loop {
-        let before = way.reached;
+        let (reached, open) = (way.reached, way.open());
+        let is_one_alone = open + way.aside.len() == 1;
         let ended = a_call(server, addresses, &mut way).await;
-        if way.reached > before {
-            in_vain = 0;
-        } else {
-            match ended {
-                Err(failure) if way.reached == 0 => return Err(failure),
-                Err(failure) if failure.end() == End::Refused || in_vain == IN_VAIN => {
-                    return way.end(Some(&failure));
-                }
-                Err(_) => in_vain += 1,
-                Ok(()) => return way.end(None),
+        for_nobody = if way.reached > reached { 0 } else { for_nobody + 1 };
+        let is_further = way.open() < open && !is_one_alone && for_nobody < MOST_IN_VAIN;
+        match ended {
+            _ if for_nobody == 0 => in_vain = 0,
+            // The next call is about fewer of them, and the one that ended this one isn't the first there.
+            Err(failure) if failure.end() == End::NotNow && is_further => {}
+            Err(failure) if way.reached == 0 => return Err(failure),
+            Err(failure) if failure.end() == End::Refused || in_vain == IN_VAIN => {
+                return way.end(Some(&failure));
             }
+            Err(_) => in_vain += 1,
+            Ok(()) => way.wait_no_more(),
         }
-        if way.rest.is_empty() && way.waiting.is_empty() {
-            return way.end(None);
+        if way.open() == 0 {
+            if way.aside.is_empty() {
+                return way.end(None);
+            }
+            way.is_their_turn = true;
+            way.rest = std::mem::take(&mut way.aside);
         }
         way.rest
             .extend(std::mem::take(&mut way.waiting).into_iter().map(|(address, _)| address));
@@ -427,6 +476,7 @@ async fn deliver(
 /// Says everything a mail server is told in one call, one thing after the other. Each step says for
 /// itself what it means when it fails: up to the mail's own text nothing was handed over.
 async fn a_call(server: &Server, addresses: &[std::net::SocketAddr], way: &mut Way<'_>) -> Result<(), Failure> {
+    way.turned_down = false;
     // Who is calling, by a name that is this site's own.
     let hello = ClientId::Domain(way.mail.from.domain().to_owned());
     let from_the_start = match server.encryption {
@@ -509,13 +559,18 @@ async fn a_round(smtp: &mut AsyncSmtpConnection, options: &[MailParameter], way:
         match smtp.command(Rcpt::new(address.clone(), Vec::new())).await {
             Ok(answer) if is_yes(&answer) => taken.push(address),
             Ok(_) => ended = Err(out_of_turn()),
-            // Such as a call that ends here. Without a number the connection broke.
+            // The call ends here. Without a number the connection broke.
             Err(error) if matches!(error.status().map(u16::from), None | Some(421)) => {
-                ended = Err(before_the_mail(&error));
+                let failure = at_the_end(&error);
+                way.ended_there(failure.clone());
+                ended = Err(failure);
             }
             // It takes no more of them at a time.
             Err(error) if !taken.is_empty() && error.status().map(u16::from) == Some(452) => break,
-            Err(error) => way.missed(address, at_an_address(&error), error.is_transient()),
+            Err(error) => {
+                way.turned_down |= !error.is_transient();
+                way.missed(address, at_an_address(&error), error.is_transient());
+            }
         }
         if ended.is_err() {
             break;
@@ -614,10 +669,22 @@ fn at_an_address(error: &Error) -> Failure {
         (Some(code @ 500..), _) => {
             Failure::not_now("The mail server doesn't take this address.").numbered("SMTP", code)
         }
-        _ => return before_the_mail(error),
+        _ => return before_the_mail(error).about_this_mail(),
     };
 
     with_words(failure, error)
+}
+
+/// What it means that the server ends the call when it is asked about an address. It may be about that one alone, so
+/// no other mail has to rest for it.
+fn at_the_end(error: &Error) -> Failure {
+    let failure = match error.status().map(u16::from) {
+        Some(code) => Failure::busy("The mail server ended the call when it was asked who the mail is for.")
+            .numbered("SMTP", code),
+        None => Failure::not_now("The mail server broke the connection off when it was asked who the mail is for."),
+    };
+
+    with_words(failure.about_this_mail(), error)
 }
 
 /// What a failure means while the mail's text is still here.

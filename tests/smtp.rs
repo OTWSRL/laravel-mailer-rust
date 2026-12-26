@@ -336,7 +336,7 @@ async fn an_address_nobody_has_is_left_out_and_the_others_get_the_mail() -> lara
     let app = with_office(&world, &office).create();
     app.scope(async || {
         choose(Some(smtp(&office, json!({}), "").await?), None).await?;
-        office.state().nobody = vec!["wrong@example.test"];
+        office.state().nobody = vec!["wrong@example.test".to_owned()];
         let order = || {
             mail::to("wrong@example.test")
                 .cc("ada@example.test")
@@ -347,7 +347,7 @@ async fn an_address_nobody_has_is_left_out_and_the_others_get_the_mail() -> lara
         assert_eq!(office.taken()[0].to, ["ada@example.test", "shop@example.test"]);
         let entry = entries().await?.pop().expect("an entry");
         let problem = entry.problem.unwrap_or_default();
-        assert_eq!(entry.status, "sent");
+        assert_eq!(entry.status, "partly");
         assert!(
             problem.contains("Office: Not to wrong@example.test: The mail server doesn't take this address")
                 && !problem.contains("nobody is there"),
@@ -419,10 +419,10 @@ async fn whom_a_server_takes_nothing_for_yet_is_asked_for_again() -> laravel::Re
             "{problem}"
         );
         office.state().silent_at = None;
-        // One that ends the call at an address has had too many calls, and says nothing of that address.
+        // One that ends the call at each address may have had too many calls, and says nothing of the address.
         office.state().answers = [("RCPT", "421 4.7.0 enough")].into();
         let why = mail::to(some(3)).send(note("To many")).await.unwrap_err().to_string();
-        assert!(why.contains("has too many calls") && !why.contains("broke"), "{why}");
+        assert!(why.contains("ended the call") && !why.contains("broke"), "{why}");
 
         {
             let mut state = office.state();
@@ -446,9 +446,173 @@ async fn whom_a_server_takes_nothing_for_yet_is_asked_for_again() -> laravel::Re
     .await
 }
 
-/// A mail to many takes its time. When there is no more, those who have it don't get it from the backup.
+/// Whoever writes an address into a form or a list keeps the mail from nobody else, whatever the server does there.
 #[laravel::test]
-async fn a_mail_that_went_to_some_in_time_goes_to_nobody_twice() -> laravel::Result<()> {
+async fn an_address_at_which_a_server_ends_the_call_is_left_to_the_end() -> laravel::Result<()> {
+    let world = World::default();
+    let (office, other) = (PostOffice::open().await, PostOffice::open().await);
+    let app = with_offices(&world, [&office, &other]).create();
+    app.scope(async || {
+        let main = smtp(&office, json!({}), "").await?;
+        let backup = smtp_called("Other", &other, json!({}), "").await?;
+        choose(Some(main), Some(backup)).await?;
+        let (shop, stranger) = ("shop@example.test", "stranger@example.test");
+        for last in ["421 4.7.0 come back later\r\n", ""] {
+            office.state().ends_at = [(stranger, last)].into();
+            for to in [[shop, stranger], [stranger, shop]] {
+                office.state().calls = 0;
+                mail::to(to).send(note("A question")).await?;
+                assert_eq!(whom(&office), [shop], "{last:?} {to:?}");
+                assert_eq!(office.state().calls, 3, "{last:?} {to:?}");
+                assert_eq!(whom(&other), [stranger], "{last:?} {to:?}");
+                let entry = entries().await?.pop().unwrap();
+                let problem = entry.problem.unwrap_or_default();
+                assert_eq!(entry.status, "sent", "{problem}");
+                assert!(problem.contains("after 1 had it: The mail server"), "{problem}");
+            }
+            // With nobody else to bring it to, the backup has its turn at once.
+            office.state().calls = 0;
+            mail::to(stranger).send(note("An answer")).await?;
+            assert_eq!((office.state().calls, whom(&other)), (1, vec![stranger.to_owned()]));
+        }
+
+        // One it has asked to wait before that isn't at fault, and neither is whoever comes after.
+        {
+            let mut state = office.state();
+            state.ends_at = [(stranger, "421 4.7.0 come back later\r\n")].into();
+            state.not_yet = [("00@example.test", 99)].into();
+        }
+        mail::to(["00@example.test", stranger, shop])
+            .send(note("A question"))
+            .await?;
+        assert_eq!(whom(&office), [shop]);
+        assert_eq!(whom(&other), ["00@example.test", stranger]);
+        office.state().not_yet.clear();
+
+        choose(Some(main), None).await?;
+        // Postfix ends a call after twenty addresses that don't exist, and after one when it has much to do.
+        office.state().ends_at.clear();
+        for (most, wrong, right) in [
+            (20, 19, 30),
+            (20, 20, 30),
+            (20, 21, 30),
+            (20, 45, 30),
+            (1, 1, 3),
+            (1, 3, 1),
+        ] {
+            let gone: Vec<String> = (0..wrong).map(|nth| format!("gone{nth:02}@example.test")).collect();
+            {
+                let mut state = office.state();
+                (state.most_wrong, state.nobody) = (Some(most), gone.clone());
+            }
+            for to in [
+                [some(right), gone.clone()].concat(),
+                [gone.clone(), some(right)].concat(),
+            ] {
+                mail::to(to).send(note("To a list")).await?;
+                assert_eq!(
+                    whom(&office),
+                    some(right),
+                    "{wrong} are gone, and it hangs up after {most}"
+                );
+                let entry = entries().await?.pop().unwrap();
+                let problem = entry.problem.unwrap_or_default();
+                assert_eq!(entry.status, "partly");
+                assert_eq!(problem.matches("gone").count(), wrong, "{problem}");
+            }
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whatever becomes of a server in the middle of a mail, the backup brings it to those who are still without it.
+#[laravel::test]
+async fn a_server_that_goes_away_in_the_middle_leaves_the_others_to_the_backup() -> laravel::Result<()> {
+    let world = World::default();
+    let (office, other) = (PostOffice::open().await, PostOffice::open().await);
+    let app = with_offices(&world, [&office, &other]).create();
+    app.scope(async || {
+        let main = smtp(&office, json!({}), "").await?;
+        let backup = smtp_called("Other", &other, json!({}), "").await?;
+        choose(Some(main), Some(backup)).await?;
+        let list = |private: bool| {
+            let message = if private {
+                note("To a list").with(otwdesign_admin::mail::Private)
+            } else {
+                note("To a list")
+            };
+            // Hidden, but for the first.
+            mail::to("00@example.test").bcc(some(9)[1..].to_vec()).send(message)
+        };
+        for private in [false, true] {
+            for after in [
+                (Some((2, "451 4.3.2 enough for today")), None),
+                (Some((2, "554 5.7.1 enough for ever")), None),
+                (Some((2, "421 4.3.2 shutting down")), None),
+            ] {
+                {
+                    let mut state = office.state();
+                    (state.most, state.in_a_call, state.silent_at) = (Some(2), after.0, after.1);
+                    // Whoever comes for a second call finds nobody.
+                    state.calls_in_all = Some(1);
+                    state.calls = 0;
+                }
+                list(private).await?;
+                assert_eq!(whom(&office), some(2), "{private} {after:?}");
+                assert_eq!(whom(&other), some(9)[2..], "{private} {after:?}");
+                let entry = entries().await?.pop().unwrap();
+                assert_eq!((entry.status.as_str(), entry.connection_id), ("sent", Some(backup)));
+            }
+            // Of two of them nobody can tell whether they have it.
+            {
+                let mut state = office.state();
+                (state.in_a_call, state.silent_at, state.calls_in_all) = (None, Some(2), None);
+            }
+            list(private).await?;
+            assert_eq!(whom(&office), some(9), "{private}");
+            assert_eq!(whom(&other), some(4)[2..], "{private}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A server that ends a call at one address says nothing of the site, so the other mails go on.
+#[laravel::test]
+async fn nobody_rests_for_an_address_at_which_a_server_ends_the_call() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        for answer in ["421 4.7.0 come back later\r\n", "432 4.7.12 come back later\r\n"] {
+            office.state().ends_at = [("stranger@example.test", answer)].into();
+            let strange = mail::to("stranger@example.test").send(note("A question"));
+            let order = async {
+                sleep(Duration::from_millis(250)).await;
+                let began = Instant::now();
+                send("An order").await?;
+
+                Ok::<_, laravel::Error>(began.elapsed())
+            };
+            let (strange, order) = tokio::join!(strange, order);
+            assert!(strange.is_err());
+            let took = order?;
+            assert!(took < Duration::from_millis(700), "{answer}: the order took {took:?}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A mail to many takes its time. When there is no more, those who have it don't get it from the backup, and the
+/// others do.
+#[laravel::test]
+async fn a_mail_that_went_to_some_in_time_goes_to_the_others_alone() -> laravel::Result<()> {
     let world = World::default();
     let (slow, other) = (PostOffice::open().await, PostOffice::open().await);
     let app = with_offices(&world, [&slow, &other]).create();
@@ -466,14 +630,15 @@ async fn a_mail_that_went_to_some_in_time_goes_to_nobody_twice() -> laravel::Res
         let code = note("To many").with(otwdesign_admin::mail::Private);
         mail::to(some(6)).send(code).await?;
         sleep(Duration::from_secs(2)).await;
-        let whom = whom(&slow);
-        assert!((3..=4).contains(&whom.len()), "{whom:?}");
-        assert_eq!(other.taken().len(), 0);
+        // The backup brings it to the others. Of the one whose copy was under way nobody can tell, so they may have two.
+        let (first, second) = (whom(&slow), whom(&other));
+        assert!((3..=4).contains(&first.len()), "{first:?}");
+        assert_eq!(second, some(6)[3..], "{first:?}");
         let entry = entries().await?.pop().unwrap();
         let problem = entry.problem.unwrap_or_default();
         assert_eq!(entry.status, "sent");
         assert!(
-            problem.contains("05@example.test: ") && !problem.contains("01@example.test"),
+            problem.contains("after 3 had it: There was no time left") && !problem.contains("Not to"),
             "{problem}"
         );
 
@@ -508,6 +673,34 @@ async fn a_server_that_is_away_between_two_calls_is_called_again() -> laravel::R
             assert_eq!(whom(&office), some(12), "{greeting}");
             assert_eq!(entries().await?.pop().unwrap().problem, None);
         }
+
+        Ok(())
+    })
+    .await
+}
+
+/// A server that starts anew is away for some seconds, and one that is asked all the time doesn't come back sooner.
+#[laravel::test]
+async fn a_server_that_is_away_is_called_at_longer_and_longer_intervals() -> laravel::Result<()> {
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office).create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({}), "").await?), None).await?;
+        {
+            let mut state = office.state();
+            (state.most, state.in_a_call) = (Some(2), Some((2, "421 4.7.0 enough for one call")));
+            state.calls_in_all = Some(1);
+        }
+        mail::to(some(4)).send(note("To many")).await?;
+        assert_eq!(whom(&office), some(2));
+        let called_at = office.state().called_at.clone();
+        let between: Vec<u64> = called_at
+            .windows(2)
+            .map(|two| (two[1] - two[0]).as_millis() as u64 / 500)
+            .collect();
+        // Half a second, one, two, four, eight, and no call after that.
+        assert_eq!(between, [1, 2, 4, 8, 16]);
 
         Ok(())
     })

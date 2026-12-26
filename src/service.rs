@@ -14,12 +14,12 @@ use otwdesign_admin::Field;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::gate::Gates;
-use crate::http;
 use crate::letter::Letter;
 use crate::notice::Notices;
-use crate::options::Options;
+use crate::options::{Options, Reads};
 use crate::quiet::{Quietly, quietly};
 use crate::readers::Readers;
+use crate::room::Room;
 use crate::secret;
 use crate::sweep::Turns;
 use crate::work::Lane;
@@ -136,6 +136,20 @@ pub trait Service: Send + Sync + 'static {
         false
     }
 
+    /// Whether a mail has to name somebody in [`Letter::to`]. After a service that took a mail for some, the others may
+    /// all be hidden recipients. A service that needs somebody there is given the mail for one after the other, each
+    /// alone. One that is told beside the mail whom it goes to, as a mail server is, says no.
+    fn needs_to(&self) -> bool {
+        true
+    }
+
+    /// The transport options that the service reads from a mail ([`Letter::option`]), such as `resend::Topic`:
+    /// `vec![Reads::option::<Topic>()]`. A mail with an option that the service of a connection doesn't read isn't sent
+    /// through it, unless the application [may lose](Mailer::ignores) that option.
+    fn reads(&self) -> Vec<Reads> {
+        Vec::new()
+    }
+
     /// Sends one mail.
     ///
     /// It has a few seconds, more for a mail with large files, and is dropped after that: the
@@ -211,6 +225,8 @@ pub enum End {
 pub struct Failure {
     end: End,
     is_busy: bool,
+    /// Whether it is so for this mail alone, as far as anybody can tell.
+    is_its_own: bool,
     is_repeatable: bool,
     why: String,
     /// Whether the reason ends with a number in brackets.
@@ -292,6 +308,7 @@ impl Failure {
         Self {
             end,
             is_busy: false,
+            is_its_own: false,
             is_repeatable: false,
             why: cleaned(why.as_ref()),
             is_numbered: false,
@@ -302,6 +319,13 @@ impl Failure {
     /// The same, for as long as the service has too much to do.
     pub(crate) const fn for_a_moment(mut self) -> Self {
         self.is_busy = true;
+
+        self
+    }
+
+    /// The same, for what the service said when it was asked about one of the mail's addresses.
+    pub(crate) const fn about_this_mail(mut self) -> Self {
+        self.is_its_own = true;
 
         self
     }
@@ -339,6 +363,11 @@ impl Failure {
     /// Whether the service only had too much to do at that moment.
     pub(crate) const fn is_busy(&self) -> bool {
         self.is_busy
+    }
+
+    /// Whether other mails had better wait before the service is asked again.
+    pub(crate) const fn is_everybodys(&self) -> bool {
+        self.is_busy && !self.is_its_own
     }
 
     /// Why, in the words of whoever wrote the service.
@@ -508,6 +537,8 @@ pub(crate) struct Offered {
     pub(crate) fields: Vec<Field>,
     pub(crate) free: Vec<String>,
     pub(crate) fetches_files: bool,
+    pub(crate) needs_to: bool,
+    pub(crate) reads: Vec<Reads>,
     /// Whether this package brought it.
     pub(crate) is_ours: bool,
     works: Box<dyn Works>,
@@ -522,6 +553,8 @@ impl Offered {
             fields: service.fields(),
             free: service.free().iter().map(|key| (*key).to_owned()).collect(),
             fetches_files: service.fetches_files(),
+            needs_to: service.needs_to(),
+            reads: service.reads(),
             is_ours,
             works: Box::new(service),
             judges: Arc::new(Semaphore::new(JUDGES)),
@@ -638,8 +671,8 @@ pub(crate) struct Lanes {
     pub(crate) settings: Lane,
     /// The entries of the log.
     pub(crate) entries: Lane,
-    /// Not of the database: the memory for the files that are fetched from the web, see [`http::room`].
-    pub(crate) files: Arc<Semaphore>,
+    /// Not of the database: the memory for the files that are fetched from the web.
+    pub(crate) files: Arc<Room>,
     /// The memory of entries that aren't written yet, in thousands of bytes.
     waiting: Arc<Semaphore>,
 }
@@ -658,7 +691,7 @@ impl Default for Lanes {
         Self {
             settings: Lane::new(LANE),
             entries: Lane::new(LANE),
-            files: http::room(),
+            files: Arc::default(),
             waiting: Arc::new(Semaphore::new(WAITING)),
         }
     }
@@ -691,13 +724,28 @@ impl Mailer {
     ///
     /// The framework gives an option of a mail only to whoever knows its type. A mail with one that nobody
     /// named here isn't sent through that mailer: the option may be what keeps it from the person it is
-    /// addressed to. The private mark, `resend::Template` and `resend::Topic` are known.
+    /// addressed to. The private mark, `resend::Template` and `resend::Topic` are known. It says nothing of the mails
+    /// that go through a connection: see [`ignores`](Self::ignores).
     ///
     /// ```ignore
     /// app.mailer().carries::<Sandbox>();
     /// ```
     pub fn carries<T: laravel::mail::TransportOption>(&mut self) -> &mut Self {
-        self.options.add::<T>();
+        self.options.carry::<T>();
+        self
+    }
+
+    /// Says that a mail may go through a connection whose service doesn't read the transport option `T`: it is a
+    /// note, and nothing that decides who gets the mail or what it says.
+    ///
+    /// A mail with an option that is neither read by the service nor named here isn't sent through that connection. A
+    /// service says what it reads with [`Service::reads`]. The marks of the admin are known.
+    ///
+    /// ```ignore
+    /// app.mailer().ignores::<Campaign>();
+    /// ```
+    pub fn ignores<T: laravel::mail::TransportOption>(&mut self) -> &mut Self {
+        self.options.ignore::<T>();
         self
     }
 
