@@ -2,18 +2,38 @@
 //! what they were typed for.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 
 use base64::Engine;
 use base64::alphabet;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use hmac::{Hmac, KeyInit, Mac};
 use laravel::crypt;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 
 use crate::token;
 
 /// The values of a connection's fields, by the fields' keys.
 pub(crate) type Values = BTreeMap<String, String>;
+
+/// What only whoever has the `key` can make of a `text`.
+pub(crate) fn keyed(key: &[u8], text: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("a key of any length");
+    mac.update(text);
+
+    mac.finalize().into_bytes().to_vec()
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
 
 /// What is encrypted: the secrets, and the service and the settings they were typed with. So a secret
 /// that was typed for one server opens for no other, whoever wrote the other into the row.

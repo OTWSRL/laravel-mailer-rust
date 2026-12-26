@@ -38,6 +38,7 @@ use tokio::sync::Notify;
 
 use crate::log::as_sent;
 use crate::names::MAILER;
+use crate::secret::hex;
 use crate::service::{Mailer, in_a_line};
 use crate::store::{self, State, now};
 use crate::sweep::HOLDS;
@@ -242,12 +243,7 @@ async fn addresses<U: AdminUser>() -> laravel::Result<BTreeMap<String, String>> 
 
 /// An address in small letters, hashed: databases don't agree on which letters are the same.
 pub(crate) fn mark(address: &str) -> String {
-    let hash = Sha256::digest(as_sent(address).as_bytes());
-
-    hash.iter().fold(String::with_capacity(64), |mut mark, byte| {
-        let _ = write!(mark, "{byte:02x}");
-        mark
-    })
+    hex(&Sha256::digest(as_sent(address).as_bytes()))
 }
 
 /// Writes down that `people` manage users now. Those who weren't known yet have heard of every change up

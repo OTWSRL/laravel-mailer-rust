@@ -945,6 +945,7 @@ mod tests {
             // Without the scheme, or in signs of its own, an address goes on behind a sign that may end one.
             "example.com/in?name=O'Hara&token=k3j9x2q7".to_owned(),
             "/in?name=O'Hara&token=k3j9x2q7".to_owned(),
+            "/in?name=O'Hara&x=k3j9x2q7".to_owned(),
             "myapp:in?name=O'Hara&token=k3j9x2q7".to_owned(),
             "example.com/in?a=1;token=welcome".to_owned(),
             "(https://example.com/in?n=(Ada)&token=k3j9x2q7)".to_owned(),

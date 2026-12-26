@@ -4,7 +4,6 @@ use std::fmt::Write as _;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use hmac::{Hmac, KeyInit, Mac};
 use laravel::mail::{Address, SentMessage};
 use otwdesign_admin::Field;
 use serde_json::{Value, json};
@@ -13,6 +12,7 @@ use sha2::{Digest, Sha256};
 use super::key_field;
 use crate::http::{self, text_of};
 use crate::letter::Letter;
+use crate::secret::{hex, keyed};
 use crate::service::{Failure, Problem, Service, Settings};
 
 const LABEL: &str = "Amazon SES";
@@ -255,22 +255,6 @@ fn signing_key(secret: &str, day: &str, region: &str, service: &str) -> Vec<u8> 
     }
 
     key
-}
-
-fn keyed(key: &[u8], text: &[u8]) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("a key of any length");
-    mac.update(text);
-
-    mac.finalize().into_bytes().to_vec()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
 }
 
 #[cfg(test)]

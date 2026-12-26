@@ -495,7 +495,7 @@ Eight tables:
 | `mailer_presses` | Who sent a test email, sent one again or deleted from the log, for the limits, until the first clean-up after two hours |
 | `mailer_managers` | The addresses of those who manage users, and for a month of those who did |
 | `mailer_changes` | Who changed where mail goes, and the connections before it, with their encrypted keys, until a day after everybody was told: five days at most |
-| `mailer_forget` | The addresses of deleted users until their entries are gone: about ten minutes, for the emails that were on their way. After that a hash of the address, for a year, so that an email that waited in the queue all the while leaves no entry |
+| `mailer_forget` | The addresses of deleted users until their entries are gone: about ten minutes, for the emails that were on their way. After that a hash of the address with `APP_KEY`, for a year, so that an email that waited in the queue all the while leaves no entry |
 
 People are named by the user's key, and in the log and the last three by their email address.
 

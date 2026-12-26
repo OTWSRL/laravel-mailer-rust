@@ -17,6 +17,7 @@ use laravel::time::{Timestamp, ToSpan};
 use otwdesign_admin::{AdminUser, transaction_within};
 
 use crate::log::{self, CONTENTS, LOG, as_sent};
+use crate::secret::{hex, keyed};
 use crate::service::Mailer;
 use crate::store::{self, now};
 use crate::{config, notice, presses};
@@ -277,7 +278,7 @@ pub(crate) async fn came_too_late(mail: &str, addresses: impl Iterator<Item = &s
     if !written(mail).is_some_and(is_long_ago) {
         return Ok(false);
     }
-    let marks: BTreeSet<String> = addresses.map(notice::mark).collect();
+    let marks: BTreeSet<String> = addresses.flat_map(marks).collect();
     let deleted_at: Vec<Timestamp> = db::table(FORGET)
         .use_write_connection()
         .filter(col("mark").is_in(marks))
@@ -292,6 +293,24 @@ pub(crate) async fn came_too_late(mail: &str, addresses: impl Iterator<Item = &s
         };
         one.was_before(mail)
     }))
+}
+
+/// What is left of the address of somebody who was deleted: nobody without the application's key can try addresses
+/// against it. The first is of today's key, and the others of those that were in use before.
+fn marks(address: &str) -> Vec<String> {
+    let app = &laravel::config().app;
+    let address = as_sent(address);
+    let before = app.previous_keys.iter().map(String::as_str);
+
+    std::iter::once(app.key.as_deref().unwrap_or_default())
+        .chain(before)
+        .map(|key| hex(&keyed(key.as_bytes(), format!("{FORGET} {address}").as_bytes())))
+        .collect()
+}
+
+/// The mark that is written down.
+fn mark(address: &str) -> String {
+    marks(address).swap_remove(0)
 }
 
 /// Those `which` holds for, twenty at a time.
@@ -376,7 +395,7 @@ pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
         .insert_get_id(
             values! {
                 address: one.address.as_str(),
-                mark: notice::mark(&one.address),
+                mark: mark(&one.address),
                 created_at: one.created_at,
             },
             "id",
@@ -461,7 +480,7 @@ pub(crate) async fn goes_with<U: AdminUser>(event: Event<Deleted<U>>) -> laravel
         return Ok(());
     }
     db::table(FORGET)
-        .insert(values! { mark: notice::mark(&address), address: address, created_at: now() })
+        .insert(values! { mark: mark(&address), address: address, created_at: now() })
         .await?;
     db::after_commit(async || {
         in_the_background();
@@ -497,6 +516,32 @@ mod tests {
         ] {
             assert_eq!(one.was_before(&mail), was_before, "{mail}");
         }
+    }
+
+    /// Whoever has a copy of the database could try the addresses they know.
+    #[tokio::test]
+    async fn the_mark_of_a_deleted_address_says_nothing_without_the_applications_key() {
+        let marks_with = async |key: Option<&str>, before: &[&str]| {
+            let (key, before) = (key.map(ToOwned::to_owned), before.iter().map(ToString::to_string));
+            let before: Vec<String> = before.collect();
+            let app = laravel::Application::configure()
+                .replace_env(laravel::config::Env::default())
+                .with_config(move |config, _| {
+                    config.app.key.clone_from(&key);
+                    config.app.previous_keys.clone_from(&before);
+                })
+                .create();
+
+            app.scope(async || marks("Ada@Example.test")).await
+        };
+        let old = marks_with(Some("old"), &[]).await;
+        assert_eq!(old.len(), 1);
+        assert_ne!(old[0], notice::mark("ada@example.test"));
+        assert_ne!(old, marks_with(None, &[]).await);
+
+        let new = marks_with(Some("new"), &["older", "old"]).await;
+        assert_eq!((new.len(), &new[2]), (3, &old[0]), "known after the key was changed");
+        assert_ne!(new[0], old[0]);
     }
 
     #[test]
