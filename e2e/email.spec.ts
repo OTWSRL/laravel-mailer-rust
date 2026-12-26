@@ -193,10 +193,12 @@ test('the log keeps who and whether, and what mails say once that is switched on
     await page.getByRole('link', { name: subject }).click();
     // A stranger's page is drawn for whoever asks for it.
     await expect(page.locator('iframe')).toHaveCount(0);
-    await page.getByRole('button', { name: 'Show it as it looks' }).click();
+    await page.getByRole('button', { name: 'Show it as a page' }).click();
     const frame = page.frameLocator('iframe');
     await expect(frame.getByRole('heading', { name: 'Autumn' })).toBeVisible();
     await expect(page).not.toHaveTitle(/taken/);
+    await page.getByRole('button', { name: 'Show its HTML' }).click();
+    await expect(page.getByRole('group', { name: 'The email as HTML' })).toContainText('<p style="color:#a03000">Twelve new <b>books</b>');
 
     page.on('dialog', (dialog) => void dialog.accept());
     await page.getByRole('button', { name: 'Send again' }).click();
