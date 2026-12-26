@@ -44,6 +44,10 @@ const ADDRESSES: u64 = 20;
 /// the queue's three tries and an entry that waits for the database it is five at most.
 const ON_ITS_WAY: i64 = 10;
 
+/// How long a mail may wait in the queue and be known then as one to somebody who was deleted meanwhile, in days: one
+/// that is sent with a delay of months, or tried again by hand.
+const MAY_WAIT: i64 = 366;
+
 /// How far the clocks of two copies of the application may be apart, in seconds.
 const CLOCKS: i64 = 5;
 
@@ -253,11 +257,41 @@ impl Asked {
     /// whoever has the address now, the same person again or another. The framework gives a mail an id that begins
     /// with the time in milliseconds, and keeps it while the queue tries it again.
     fn was_before(&self, mail: &str) -> bool {
-        let digits: String = mail.chars().filter(|one| *one != '-').take(12).collect();
-        let written = i64::from_str_radix(&digits, 16).ok();
-
-        written.is_none_or(|written| written <= (self.created_at + CLOCKS.seconds()).as_millisecond())
+        written(mail).is_none_or(|written| written <= (self.created_at + CLOCKS.seconds()).as_millisecond())
     }
+}
+
+/// When the mail with this id was written, in milliseconds. `None` when it doesn't say.
+fn written(mail: &str) -> Option<i64> {
+    let digits: String = mail.chars().filter(|one| *one != '-').take(12).collect();
+
+    i64::from_str_radix(&digits, 16).ok()
+}
+
+/// Whether the mail with this id was written to somebody who was deleted since, going by the addresses of all it goes to.
+/// Its entry would stay for all of the log's days: [`forget_all`] looked for the last time ten minutes after the deletion.
+///
+/// Only a mail that is as old asks the database.
+pub(crate) async fn came_too_late(mail: &str, addresses: impl Iterator<Item = &str>) -> laravel::Result<bool> {
+    let is_long_ago = |written: i64| written < (now() - (ON_ITS_WAY - 1).minutes()).as_millisecond();
+    if !written(mail).is_some_and(is_long_ago) {
+        return Ok(false);
+    }
+    let marks: BTreeSet<String> = addresses.map(notice::mark).collect();
+    let deleted_at: Vec<Timestamp> = db::table(FORGET)
+        .use_write_connection()
+        .filter(col("mark").is_in(marks))
+        .pluck("created_at")
+        .await?;
+
+    Ok(deleted_at.into_iter().any(|created_at| {
+        let one = Asked {
+            id: 0,
+            address: String::new(),
+            created_at,
+        };
+        one.was_before(mail)
+    }))
 }
 
 /// Those `which` holds for, twenty at a time.
@@ -273,8 +307,8 @@ async fn asked(which: Condition) -> laravel::Result<Vec<Asked>> {
 }
 
 /// Deletes the entries of the people who were deleted: at once, and ten minutes later once more those of mails
-/// that were on their way. It is about those who were deleted before it began: the log's old entries wait for
-/// it, and people may be deleted one after the other.
+/// that were on their way. Of a mail that takes longer no entry is [written](came_too_late). It is about those who were
+/// deleted before it began: the log's old entries wait for it, and people may be deleted one after the other.
 async fn forget_all() -> laravel::Result<u64> {
     let over = now() - ON_ITS_WAY.minutes() - CLOCKS.seconds();
     let last: Option<i64> = db::table(FORGET).use_write_connection().max("id").await?;
@@ -285,11 +319,12 @@ async fn forget_all() -> laravel::Result<u64> {
         if new.is_empty() {
             break;
         }
-        gone += forget(&new, col("id").gt(0), |_, _| true).await?;
+        gone += forget(&new, col("id").gt(0), Asked::was_before).await?;
         through(&new).update(values! { is_through: true }).await?;
     }
     loop {
-        let old = asked(there() & col("is_through").eq(true) & col("created_at").lt(over)).await?;
+        let once = col("is_through").eq(true) & col("address").is_not_null();
+        let old = asked(there() & once & col("created_at").lt(over)).await?;
         if old.is_empty() {
             break;
         }
@@ -298,14 +333,19 @@ async fn forget_all() -> laravel::Result<u64> {
             let (Some(first), Some(last)) = (those.first(), those.last()) else {
                 continue;
             };
+            // An entry has the time at which it began to wait for the database.
             let meanwhile = col("created_at").between(
-                first.created_at - CLOCKS.seconds(),
+                first.created_at - log::WRITING_BEHIND - CLOCKS.seconds(),
                 last.created_at + ON_ITS_WAY.minutes() + CLOCKS.seconds(),
             );
             gone += forget(those, meanwhile, Asked::was_before).await?;
         }
-        through(&old).delete().await?;
+        through(&old).update(values! { address: None::<String> }).await?;
     }
+    db::table(FORGET)
+        .filter(col("created_at").lt(now() - (MAY_WAIT * 24).hours()))
+        .delete()
+        .await?;
     if gone > 0 {
         // The address of whoever was deleted need not have been theirs, so somebody else may miss these.
         tracing::info!(
@@ -334,7 +374,11 @@ pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
     // Before the log is looked through, so that no mail falls between the two.
     let note: i64 = db::table(FORGET)
         .insert_get_id(
-            values! { address: one.address.as_str(), created_at: one.created_at },
+            values! {
+                address: one.address.as_str(),
+                mark: notice::mark(&one.address),
+                created_at: one.created_at,
+            },
             "id",
         )
         .await?;
@@ -417,7 +461,7 @@ pub(crate) async fn goes_with<U: AdminUser>(event: Event<Deleted<U>>) -> laravel
         return Ok(());
     }
     db::table(FORGET)
-        .insert(values! { address: address, created_at: now() })
+        .insert(values! { mark: notice::mark(&address), address: address, created_at: now() })
         .await?;
     db::after_commit(async || {
         in_the_background();

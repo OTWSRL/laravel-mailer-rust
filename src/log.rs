@@ -451,6 +451,7 @@ async fn store(entry: Entry, within: Duration) -> Before {
                 return Before::Here;
             }
             Some(Ok(Written::Again { before })) => return before,
+            Some(Ok(Written::Not)) => return Before::CantTell,
             Some(Err(error)) => unwritten(&mail, &error),
             None => tracing::error!(
                 mail,
@@ -481,6 +482,8 @@ async fn store(entry: Entry, within: Duration) -> Before {
 /// What became of an entry.
 enum Written {
     New,
+    /// It was written to somebody who was deleted since.
+    Not,
     /// It is there since an earlier try.
     Again {
         before: Before,
@@ -554,6 +557,12 @@ impl Entry {
     /// Writes the entry, or what came of this try into the one that is there. Where one writer keeps all others out and
     /// the database gives up on them after some seconds, it is asked again until `end`.
     async fn store(self, end: tokio::time::Instant) -> laravel::Result<Written> {
+        let others = self.others.iter().flat_map(|lines| lines.lines());
+        let others = others.filter_map(|line| line.split_once(' ').map(|(_, address)| address));
+        let everybody = std::iter::once(self.to_address.as_str()).chain(others);
+        if sweep::came_too_late(&self.mail, everybody).await? {
+            return Ok(Written::Not);
+        }
         let at = now();
         let service_id = self.outcome.service_id.as_deref().map(cleaned);
         let problem: Option<String> = self

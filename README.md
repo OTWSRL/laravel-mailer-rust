@@ -301,7 +301,8 @@ the service or the server took the email. Whether it reached the inbox isn't kno
 - **When a user is deleted,** every entry of an email to their address goes with them, also one that went to others as well,
   with what it said. That holds when the application deletes them as a model, as the Users screen does; a mass deletion by
   a query tells nobody. For those, and for anybody else who asks: `cargo run -- mailer:forget ada@example.com`. An email
-  that is on its way at that moment still gets its entry, and the first clean-up after ten minutes takes it.
+  that is on its way at that moment still gets its entry, and the first clean-up after ten minutes takes it. One that goes
+  later, though it was written before the deletion, gets none: the queue stood still, say, or it was sent with a delay.
 - **It goes by the address, not by whose it is.** Where people register without confirming their address, somebody can make
   an account with another's and delete it, and the entries of that address are gone, emails to guests and copies to your
   shop among them. The application's log says how many went. So let nobody delete an account of their own whose address
@@ -492,7 +493,7 @@ Eight tables:
 | `mailer_presses` | Who sent a test email, sent one again or deleted from the log, for the limits, until the first clean-up after two hours |
 | `mailer_managers` | The addresses of those who manage users, and for a month of those who did |
 | `mailer_changes` | Who changed where mail goes, and the connections before it, with their encrypted keys, until a day after everybody was told: five days at most |
-| `mailer_forget` | The addresses of deleted users until their entries are gone: about ten minutes, for the emails that were on their way |
+| `mailer_forget` | The addresses of deleted users until their entries are gone: about ten minutes, for the emails that were on their way. After that a hash of the address, for a year, so that an email that waited in the queue all the while leaves no entry |
 
 People are named by the user's key, and in the log and the last three by their email address.
 
@@ -504,7 +505,7 @@ People are named by the user's key, and in the log and the last three by their e
 | A page of the admin, and a sign-in | No statement. The menu's four items, 326 bytes of page data, for people who manage email |
 | The script of any page | Nothing: this package has none. Its screens are drawn by the admin's |
 | A mail while no connection is chosen | One statement |
-| A mail through a connection | Two: how mail goes, and the log's entry. The backup's turn costs none more. Two more where what emails say is kept |
+| A mail through a connection | Two: how mail goes, and the log's entry. The backup's turn costs none more. Two more where what emails say is kept, and one more for a mail that waited in the queue for ten minutes |
 | The screens | Between three and six statements, and two to five kilobytes of page data |
 | The time of a mail | 0.1 ms more while no connection is chosen. Through a connection 0.7 ms more, with a mail server on the same machine: with a real one, its answer is what takes time |
 | The program | 3.5 MB more of 43.6 MB, stripped (1.5 MB gzipped). Without the feature `smtp` 3.1 MB (1.3 MB gzipped) |

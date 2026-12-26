@@ -721,6 +721,14 @@ async fn not_through() -> laravel::Result<bool> {
         .await
 }
 
+/// Whose addresses are kept: until the log was looked through twice.
+async fn remembered() -> laravel::Result<u64> {
+    db::table("mailer_forget")
+        .filter(col("address").is_not_null())
+        .count()
+        .await
+}
+
 /// A mail server may take its time, and the deletion of the mail's reader doesn't wait for it.
 #[laravel::test]
 async fn a_mail_on_its_way_to_somebody_who_is_deleted_leaves_no_entry_that_stays() -> laravel::Result<()> {
@@ -745,23 +753,74 @@ async fn a_mail_on_its_way_to_somebody_who_is_deleted_leaves_no_entry_that_stays
         // Too early: others may be on their way still.
         app.travel(9.minutes());
         app.command("mailer:clean").await.assert_successful();
-        assert_eq!(rows("mailer_forget").await?, 1);
+        assert_eq!(remembered().await?, 1);
 
         // Somebody else has the address since.
         app.travel(3.minutes());
-        mail::to(address.as_str()).send(note("Welcome")).await?;
+        entered(&address, 0).await?;
         app.command("mailer:clean").await.assert_successful();
         let left: Vec<String> = entries().await?.into_iter().filter_map(|one| one.subject).collect();
-        assert_eq!(left, ["Another's", "Welcome"]);
-        assert_eq!((rows("mailer_contents").await?, rows("mailer_forget").await?), (2, 0));
+        assert_eq!(left, ["Another's", "ada@example.test, 0 s"]);
+        assert_eq!((rows("mailer_contents").await?, remembered().await?), (1, 0));
 
         // The same with the command, for whoever asks for it.
         app.command("mailer:forget Ada@example.test").await.assert_successful();
-        assert_eq!((rows("mailer_log").await?, rows("mailer_forget").await?), (1, 1));
-        mail::to(address.as_str()).send(note("On its way")).await?;
+        assert_eq!((rows("mailer_log").await?, remembered().await?), (1, 1));
+        entered(&address, 0).await?;
         app.travel(12.minutes());
         app.command("mailer:clean").await.assert_successful();
-        assert_eq!((rows("mailer_log").await?, rows("mailer_forget").await?), (1, 0));
+        assert_eq!((rows("mailer_log").await?, remembered().await?), (1, 0));
+
+        Ok(())
+    })
+    .await
+}
+
+/// A worker that was stopped, a mail that is sent with a delay: it was written to somebody who is gone when it goes.
+#[laravel::test]
+async fn a_mail_that_waited_since_before_its_reader_was_deleted_has_no_entry() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    let queued = async |who: &str, subject: &str| mail::to(who).cc("bo@example.test").queue(note(subject)).await;
+    let gone = async |name: &str| {
+        account(name, "").await?.delete().await?;
+        until(async || !not_through().await.expect("the table is there")).await;
+
+        Ok::<_, laravel::Error>(())
+    };
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: true }).await?;
+        // Deleted twenty minutes before these are written, and after.
+        app.travel(-(20.minutes()));
+        gone("Cy").await?;
+        app.travel(20.minutes());
+        queued("ada@example.test", "To Ada").await?;
+        queued("cy@example.test", "To the new Cy").await?;
+        queued("dee@example.test", "To Dee").await?;
+        gone("Ada").await?;
+        app.travel(12.minutes());
+        app.command("mailer:clean").await.assert_successful();
+        assert_eq!((rows("mailer_forget").await?, remembered().await?), (2, 0));
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.command("queue:work --stop-when-empty").await;
+    app.scope(async || {
+        assert_eq!(world.brought_by().len(), 3, "they go, all of them");
+        let mut entries = subjects().await?;
+        entries.sort();
+        assert_eq!(entries, ["To Dee", "To the new Cy"]);
+        assert_eq!(rows("mailer_contents").await?, 2);
+
+        // The day comes when nobody is known by it any more.
+        app.travel((365 * 24).hours());
+        app.command("mailer:clean").await.assert_successful();
+        assert_eq!(rows("mailer_forget").await?, 2);
+        app.travel(48.hours());
+        app.command("mailer:clean").await.assert_successful();
+        assert_eq!(rows("mailer_forget").await?, 0);
 
         Ok(())
     })
@@ -825,7 +884,7 @@ async fn who_is_added_again_at_once_keeps_the_entries_since() -> laravel::Result
         app.travel(12.minutes());
         app.command("mailer:clean").await.assert_successful();
         assert_eq!(subjects().await?, ["Welcome", "Welcome"]);
-        assert_eq!(rows("mailer_forget").await?, 0);
+        assert_eq!(remembered().await?, 0);
         // Whose address it was the application's log doesn't say, and how many went it does.
         assert!(
             logged("went with the people who were deleted")
@@ -833,6 +892,31 @@ async fn who_is_added_again_at_once_keeps_the_entries_since() -> laravel::Result
                 .any(|line| line.contains("entries=1"))
         );
         assert!(logged("went with the people").iter().all(|line| !line.contains("ada@")));
+
+        Ok(())
+    })
+    .await
+}
+
+/// The clean-up is at it for somebody else, or the site stood still: the first look comes late.
+#[laravel::test]
+async fn who_is_added_again_keeps_the_entries_since_when_the_first_look_comes_late() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        coop().await?;
+        entered("ada@example.test", 300).await?;
+        entered("ada@example.test", 30).await?;
+        db::table("mailer_forget")
+            .insert(values! {
+                address: "ada@example.test",
+                mark: "",
+                created_at: laravel::now().timestamp() - 1.minute(),
+            })
+            .await?;
+        app.command("mailer:clean").await.assert_successful();
+        assert!(!not_through().await?);
+        assert_eq!(subjects().await?, ["ada@example.test, 30 s"]);
 
         Ok(())
     })
@@ -849,7 +933,7 @@ async fn the_second_look_takes_those_of_the_same_minutes_together() -> laravel::
         let note = async |address: &str, ago: i64| {
             let at = laravel::now().timestamp() - ago.seconds();
             db::table("mailer_forget")
-                .insert(values! { address: address, is_through: true, created_at: at })
+                .insert(values! { address: address, mark: "", is_through: true, created_at: at })
                 .await?;
 
             Ok::<_, laravel::Error>(())
@@ -901,7 +985,7 @@ async fn old_entries_end_while_one_account_after_the_other_is_deleted() -> larav
         let deleting = async {
             loop {
                 db::table("mailer_forget")
-                    .insert(values! { address: "ada@example.com", created_at: laravel::now().timestamp() })
+                    .insert(values! { mark: "", address: "ada@example.com", created_at: laravel::now().timestamp() })
                     .await?;
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }

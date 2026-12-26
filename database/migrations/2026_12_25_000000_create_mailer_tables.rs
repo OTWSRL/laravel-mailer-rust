@@ -169,11 +169,15 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .create("mailer_forget", |table| {
             table.charset("utf8mb4");
             table.id();
-            table.string("address").length(254);
+            // Null once the log was looked through twice.
+            table.string("address").length(254).nullable();
+            // The address as a hash. A mail that waited in the queue since before the deletion is known by it.
+            table.string("mark").length(64);
             // The whole log was looked through once. Only a mail that was on its way then can still
             // write an entry.
             table.boolean("is_through").default(false);
             table.timestamp("created_at");
+            table.index(["mark"]);
         })
         .await
 }
