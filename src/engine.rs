@@ -310,7 +310,7 @@ async fn through(
         last: tokio::time::Instant::now() + WHOLE.saturating_sub(gone),
     };
 
-    let unsaid = log::Unsaid::of(email);
+    let unsaid = log::Unsaid::of(email, ahead);
     let mut tried = Vec::with_capacity(named.len());
     for (nth, one) in named.iter().enumerate() {
         turn.is_last = nth + 1 == named.len();

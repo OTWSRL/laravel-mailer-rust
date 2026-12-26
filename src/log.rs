@@ -378,10 +378,12 @@ pub(crate) struct Unsaid {
 }
 
 impl Unsaid {
-    /// For a mail that is on its way.
-    pub(crate) fn of(email: &Email) -> Self {
+    /// For a mail that is on its way. An entry that is there [ahead](ahead_of) of it says so already.
+    pub(crate) fn of(email: &Email, ahead: Option<Before>) -> Self {
+        let is_said = ahead.is_some_and(|before| before != Before::CantTell);
+
         Self {
-            mail: Some(email.id().to_owned()),
+            mail: (!is_said).then(|| email.id().to_owned()),
             what: "the application ended while a mail was on its way, so it may have gone",
         }
     }
