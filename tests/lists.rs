@@ -26,15 +26,23 @@ struct Carried {
     said: Vec<(String, [usize; 3])>,
 }
 
-static CARRIED: Mutex<Carried> = Mutex::new(Carried {
+static CARRIED: Mutex<Carried> = Mutex::new(NOTHING);
+
+const NOTHING: Carried = Carried {
     way: 0,
     was_busy: false,
     to: Vec::new(),
     said: Vec::new(),
-});
+};
 
-/// The tests of this file share it, so each holds this while it runs.
-static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The tests of this file share it, so each is alone while it runs, and finds nothing of the one before.
+async fn alone() -> tokio::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let alone = ONE_AT_A_TIME.lock().await;
+    *carried() = NOTHING;
+
+    alone
+}
 
 fn carried() -> MutexGuard<'static, Carried> {
     CARRIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -94,7 +102,7 @@ fn one_is_not_taken(settings: &Settings, letter: &Letter<'_>) -> Result<SentMess
 /// What a service says of one hidden recipient says nothing of the next: each has a turn.
 #[laravel::test]
 async fn one_hidden_recipient_who_is_turned_down_holds_up_no_other() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(one_is_not_taken);
     let app = with(&world).create();
@@ -157,7 +165,7 @@ fn down_after_one(settings: &Settings, letter: &Letter<'_>) -> Result<SentMessag
 /// What went wrong at an address may go wrong there again, and then the others have the mail already.
 #[laravel::test]
 async fn the_next_connection_is_asked_last_about_whoever_was_turned_down() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(down_after_one);
     let app = with(&world).create();
@@ -190,7 +198,7 @@ fn broken_off_at_one(settings: &Settings, letter: &Letter<'_>) -> Result<SentMes
 /// says. Whoever would have been next is named and gets it later.
 #[laravel::test]
 async fn hidden_recipients_whose_turn_didnt_come_get_the_mail_later() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(broken_off_at_one);
     let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
@@ -240,7 +248,7 @@ fn busy_after_two(_: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Fail
 /// A mail is tried again for five seconds, and for as long again whenever somebody more has it.
 #[laravel::test]
 async fn a_mail_that_gets_on_is_tried_again_until_all_have_it() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(busy_after_two);
     let app = with(&world).create();
@@ -297,7 +305,7 @@ fn two_at_a_time(_: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failu
 /// Whoever stands on a mail twice, in whatever letters, has it once.
 #[laravel::test]
 async fn whoever_stands_on_a_mail_twice_has_it_once() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(two_at_a_time);
     let app = with(&world).with_env("QUEUE_CONNECTION", "sync").create();
@@ -350,7 +358,7 @@ async fn inside_a_transaction_nobody_waits_for_a_queue_that_waits_for_them() -> 
     if database().0 != "sqlite" {
         return Ok(());
     }
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(not_the_stranger);
     let app = apart(&world, "in_a_transaction", |app| {
@@ -413,7 +421,7 @@ fn not_the_stranger(_: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Fa
 /// jobs, which nothing deletes.
 #[laravel::test]
 async fn a_mail_for_an_address_that_nobody_takes_is_over_with_its_entry() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(not_the_stranger);
     let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
@@ -465,7 +473,7 @@ async fn a_mail_for_an_address_that_nobody_takes_is_over_with_its_entry() -> lar
 /// Whoever is without a mail that others have gets it later, as a mail that says the same and is for them alone.
 #[laravel::test]
 async fn whoever_is_left_gets_the_mail_later_as_one_of_their_own() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(two_at_a_time);
     let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
@@ -552,7 +560,7 @@ async fn whoever_is_left_gets_the_mail_later_as_one_of_their_own() -> laravel::R
 /// Where the application keeps its own mailer as the usual one, the later mail goes the way of the first all the same.
 #[laravel::test]
 async fn whoever_is_left_gets_it_by_the_connections_where_these_are_not_the_usual_mailer() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(two_at_a_time);
     let app = with(&world)
@@ -575,7 +583,7 @@ async fn whoever_is_left_gets_it_by_the_connections_where_these_are_not_the_usua
 /// Without a queue that somebody works through, the email log names whoever is left, and that is all.
 #[laravel::test]
 async fn where_mails_go_at_once_nobody_waits_for_a_second_try() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(two_at_a_time);
     let app = with(&world).with_env("QUEUE_CONNECTION", "sync").create();
@@ -598,7 +606,7 @@ async fn where_mails_go_at_once_nobody_waits_for_a_second_try() -> laravel::Resu
 /// A key against sending twice belongs to one request. Resend answers with a no to another one that has the same.
 #[laravel::test]
 async fn each_of_a_mails_requests_has_a_key_of_its_own() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     static KNOWN: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
     let world = World::default();
     let office = PostOffice::open().await;
@@ -692,7 +700,7 @@ async fn each_of_a_mails_requests_has_a_key_of_its_own() -> laravel::Result<()> 
 /// Postmark has shut an address off after a complaint, or because nobody is there. The backup doesn't go on with it.
 #[laravel::test]
 async fn whom_postmark_has_shut_off_gets_nothing_from_the_backup() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
@@ -736,7 +744,7 @@ async fn whom_postmark_has_shut_off_gets_nothing_from_the_backup() -> laravel::R
 /// A service may name thousands one after the other, in whatever letters.
 #[laravel::test]
 async fn a_long_list_that_a_service_leaves_out_is_read_in_a_moment() -> laravel::Result<()> {
-    let _alone = ONE_AT_A_TIME.lock().await;
+    let _alone = alone().await;
     let world = World::default();
     world.state().answer = Some(|_, letter| {
         let all: Vec<Address> = letter
