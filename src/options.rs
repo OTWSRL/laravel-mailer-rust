@@ -6,10 +6,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
+use std::marker::PhantomData;
 
 use laravel::mail::resend::{Template, Topic};
 use laravel::mail::{Email, Message, TransportOption};
-use otwdesign_admin::mail::Private;
+use otwdesign_admin::mail::{Awaited, Private};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -26,7 +27,12 @@ pub(crate) struct Options(Vec<Carries>);
 
 impl Default for Options {
     fn default() -> Self {
-        Self(vec![private, carry::<Template>, carry::<Topic>])
+        Self(vec![
+            carry::<Private>,
+            carry::<Awaited>,
+            carry::<Template>,
+            carry::<Topic>,
+        ])
     }
 }
 
@@ -37,15 +43,28 @@ impl Options {
 
     /// `message`, which is `email` written anew, with the options of `email`; or `None` when it has one that
     /// isn't known.
-    pub(crate) fn put_on(&self, mut message: Message, email: &Email) -> laravel::Result<Option<Message>> {
+    pub(crate) async fn put_on(&self, mut message: Message, email: &Email) -> laravel::Result<Option<Message>> {
         let mut known = known(email)?;
         for carries in &self.0 {
             message = carries(email, message, &mut known)?;
         }
+        let texts = [email.html(), email.text()].into_iter().flatten();
+        let is_whole = if texts.map(str::len).sum::<usize>() > LARGE {
+            let email = email.clone();
+            tokio::task::spawn_blocking(move || has_no_others(&email, &known))
+                .await
+                .map_err(|error| laravel::Error::new(500, error))?
+        } else {
+            has_no_others(email, &known)
+        };
 
-        Ok(has_no_others(email, &known).then_some(message))
+        Ok(is_whole.then_some(message))
     }
 }
+
+/// A mail with more text than this is looked through on a thread of its own: a megabyte takes up to ten
+/// milliseconds, and as long nothing else would go on beside it.
+const LARGE: usize = 256 * 1024;
 
 /// Whether the mail carries options of other packages than this.
 pub(crate) fn is_instructed(email: &Email) -> bool {
@@ -59,26 +78,27 @@ fn known(email: &Email) -> laravel::Result<Known> {
     Ok(repeats.map(|value| (Repeats::NAME, value)).into_iter().collect())
 }
 
+/// The option as it stands in the mail, and not as its type reads it: one that waited in the queue may be from
+/// another version of its package, and what goes by that name may be another package's type.
 fn carry<T: TransportOption>(email: &Email, message: Message, known: &mut Known) -> laravel::Result<Message> {
-    let Some(option) = email.option::<T>()? else {
-        return Ok(message);
-    };
-    known.insert(T::NAME, serde_json::to_value(&option)?);
-
-    Ok(message.with(option))
-}
-
-/// The private mark may be another package's type of the same name, with more in it: it is carried as it is.
-fn private(email: &Email, message: Message, known: &mut Known) -> laravel::Result<Message> {
     #[derive(Serialize, Deserialize)]
-    #[serde(transparent)]
-    struct Mark(Value);
-
-    impl TransportOption for Mark {
-        const NAME: &'static str = Private::NAME;
+    #[serde(bound = "", transparent)]
+    struct AsItIs<T> {
+        value: Value,
+        #[serde(skip)]
+        _of: PhantomData<T>,
     }
 
-    carry::<Mark>(email, message, known)
+    impl<T: TransportOption> TransportOption for AsItIs<T> {
+        const NAME: &'static str = T::NAME;
+    }
+
+    let Some(option) = email.option::<AsItIs<T>>()? else {
+        return Ok(message);
+    };
+    known.insert(T::NAME, option.value.clone());
+
+    Ok(message.with(option))
 }
 
 /// Whether the mail has no option but the `known` ones. All of them stand in what the framework writes of a mail
@@ -102,12 +122,18 @@ struct Tail {
 
 impl Write for Tail {
     fn write_str(&mut self, part: &str) -> fmt::Result {
-        self.kept.push_str(part);
-        if self.kept.len() > 2 * self.most + 4096 {
-            let from = (0..=self.kept.len() - self.most)
+        let end = |text: &str| {
+            (0..=text.len().saturating_sub(self.most))
                 .rev()
-                .find(|at| self.kept.is_char_boundary(*at))
-                .unwrap_or(0);
+                .find(|at| text.is_char_boundary(*at))
+        };
+        let last = &part[end(part).unwrap_or(0)..];
+        if last.len() < part.len() {
+            self.kept.clear();
+        }
+        self.kept.push_str(last);
+        if self.kept.len() > 2 * self.most + 4096 {
+            let from = end(&self.kept).unwrap_or(0);
             self.kept.drain(..from);
         }
 

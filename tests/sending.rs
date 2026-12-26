@@ -282,10 +282,28 @@ async fn what_was_queued_before_goes_the_way_mail_goes_now() -> laravel::Result<
 /// What a package tells its own mailer about a mail: that it isn't for the person it is addressed to, say.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Sandbox {
+    #[serde(default)]
     only: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SandboxOfBefore {}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SandboxOfTomorrow {
+    only: bool,
+    until: i64,
+}
+
 impl mail::TransportOption for Sandbox {
+    const NAME: &'static str = "sandbox";
+}
+
+impl mail::TransportOption for SandboxOfBefore {
+    const NAME: &'static str = "sandbox";
+}
+
+impl mail::TransportOption for SandboxOfTomorrow {
     const NAME: &'static str = "sandbox";
 }
 
@@ -339,6 +357,14 @@ async fn what_a_package_told_its_mailer_is_carried_over_or_the_mail_stays() -> l
                 assert!(given.0.lock().unwrap().is_empty());
             }
             given.0.lock().unwrap().clear();
+            // One that waited in the queue may be from an earlier version of that package, or a later one.
+            if is_named {
+                send(note("Not for Ada").with(SandboxOfBefore {})).await?;
+                let later = SandboxOfTomorrow { only: true, until: 9 };
+                send(note("Not for Ada").with(later)).await?;
+                let given = std::mem::take(&mut *given.0.lock().unwrap());
+                assert_eq!(given, [(false, false, None), (true, false, None)]);
+            }
             let template = mail::resend::Template::new("order").variable("name", "Ada");
             send(note("For Ada").with(template)).await?;
             send(note("For Ada too")).await?;
@@ -352,6 +378,46 @@ async fn what_a_package_told_its_mailer_is_carried_over_or_the_mail_stays() -> l
     }
 
     Ok(())
+}
+
+/// The framework says which options a mail has only by writing the whole mail out. With one of ten megabytes that
+/// takes a while, and nobody else waits for it.
+#[test]
+fn a_large_mail_for_the_applications_own_mailer_holds_up_nobody() {
+    let world = World::default();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    runtime.unwrap().block_on(async {
+        let app = with(&world).create();
+        app.scope(async || {
+            let text = "a\u{7}\"é".repeat(2_000_000);
+            let began = Instant::now();
+            assert!(format!("{text:?}").len() > text.len());
+            let alone = began.elapsed();
+
+            let mail = mail::Message::new().subject("x").text(text);
+            let mut sent = std::pin::pin!(mail::to("ada@example.test").send(mail).into_future());
+            let mut longest = Duration::ZERO;
+            let ended = loop {
+                let since = Instant::now();
+                let ended = tokio::select! {
+                    biased;
+                    ended = &mut sent => Some(ended),
+                    () = sleep(Duration::from_millis(1)) => None,
+                };
+                longest = longest.max(since.elapsed());
+                if let Some(ended) = ended {
+                    break ended;
+                }
+            };
+            ended?;
+            assert_eq!(world.brought_by(), ["own"]);
+            assert!(longest < alone / 2, "{longest:?} of {alone:?}");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+    });
 }
 
 /// The connections stand in front of the mailer the application sends with, and of no other: a mail that names
@@ -510,16 +576,15 @@ async fn a_mailer_of_before_is_still_there_for_the_applications_own() -> laravel
         said.contains("`both` hands its mails to `resend`") && said.contains("take_over(config)"),
         "{said}"
     );
-    let before = logged("one that MAILER_INSTEAD_OF names").len();
     let app = with(&world)
-        .with_env("MAILER_INSTEAD_OF", "old")
+        .with_env("MAILER_INSTEAD_OF", "set-up-late")
         .with_config(|config, _| {
             otwdesign_mailer::take_over(config);
-            config.mail.add_mailer("old", Definition::custom("own"));
+            config.mail.add_mailer("set-up-late", Definition::custom("own"));
         })
         .create();
     app.boot().await?;
-    assert_eq!(logged("one that MAILER_INSTEAD_OF names").len(), before + 1);
+    assert_eq!(logged("its mailer `set-up-late` up after").len(), 1);
 
     Ok(())
 }
@@ -530,11 +595,36 @@ async fn a_mailer_that_is_not_there_is_found_when_the_application_starts() {
     for (name, value, named) in [
         ("MAIL_MAILER", "arry", "MAIL_MAILER names the mailer `arry`"),
         ("MAILER_INSTEAD_OF", "ses, own", "MAILER_INSTEAD_OF names `own`"),
+        // Written in other letters it is no mailer's name, and its mail would go past the connections.
+        (
+            "MAILER_INSTEAD_OF",
+            "Own",
+            "MAILER_INSTEAD_OF names `Own`, and the application calls its mailer `own`",
+        ),
     ] {
         let app = with(&World::default()).with_env(name, value).create();
         let said = app.boot().await.expect_err("it doesn't start").to_string();
         assert!(said.contains(named), "{said}");
     }
+
+    let app = with(&World::default())
+        .with_env("MAILER_TAKE_OVER", "false")
+        .with_env("MAILER_INSTEAD_OF", "ses")
+        .create();
+    let said = app.boot().await.expect_err("it doesn't start").to_string();
+    assert!(
+        said.contains("the connections aren't this application's mailer"),
+        "{said}"
+    );
+
+    // The mailer of a year ago may be gone for good, or its name have a slip in it.
+    keep_the_log();
+    let app = with(&World::default())
+        .with_env("MAILER_INSTEAD_OF", "resend, ownn")
+        .create();
+    app.boot().await.expect("it starts");
+    assert_eq!(logged("names `ownn`").len(), 1);
+    assert_eq!(logged("names `resend`").len(), 0);
 }
 
 // ── On a database that others use at the same time ──────────────────────────────────────────────
@@ -667,24 +757,7 @@ async fn entries_that_have_to_wait_are_written_when_there_is_room() -> laravel::
         choose(Some(loft("Coop").await?), None).await?;
         let (locked, is_locked) = oneshot::channel();
         let (free, is_free) = oneshot::channel::<()>();
-        laravel::task::background(async move {
-            match database().0.as_str() {
-                "postgres" => hold("lock table mailer_log in access exclusive mode", locked, is_free).await,
-                "sqlite" => {
-                    db::transaction(async move |_| {
-                        // There a single writer keeps all the others out.
-                        db::table("mailer_presses")
-                            .insert(values! { user_id: 1, what: "x", created_at: laravel::now().timestamp() })
-                            .await?;
-                        let _ = locked.send(());
-                        let _ = is_free.await;
-                        Ok(())
-                    })
-                    .await
-                }
-                _ => hold("lock tables mailer_log write", locked, is_free).await,
-            }
-        })?;
+        laravel::task::background(hold_the_log(locked, is_free))?;
         is_locked.await.expect("it is locked");
         let began = Instant::now();
         let sent = join_all((0..20).map(|_| async { send("Order").await.is_ok() })).await;
@@ -704,6 +777,85 @@ async fn entries_that_have_to_wait_are_written_when_there_is_room() -> laravel::
         Ok(())
     })
     .await
+}
+
+/// SQLite gives up on a write that waits for five seconds. The entry has a minute there as elsewhere. And one with
+/// what the mail said is written in a transaction, which can't go on in another task than it began in.
+#[laravel::test]
+async fn an_entry_waits_longer_than_the_database_does() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "patient", |builder| builder).await;
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        settings(values! { keeps_content: true }).await?;
+        let (locked, is_locked) = oneshot::channel();
+        let (free, is_free) = oneshot::channel::<()>();
+        laravel::task::background(hold_the_log(locked, is_free))?;
+        is_locked.await.expect("it is locked");
+        for sent in join_all((0..3).map(|_| async { send("Order").await })).await {
+            sent?;
+        }
+        sleep(Duration::from_secs(6)).await;
+        drop(free);
+        for _ in 0..100 {
+            if rows("mailer_contents").await? == 3 {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!((rows("mailer_log").await?, rows("mailer_contents").await?), (3, 3));
+        let tries: Vec<i64> = db::table("mailer_log").pluck("tries").await?;
+        assert_eq!(tries, [1, 1, 1]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// An application that is told to stop waits for a while and then ends what is under way. A mail that may have gone,
+/// and one whose entry wasn't written, are named in the application's log.
+#[test]
+fn what_ends_with_the_application_is_named_in_its_log() {
+    keep_the_log();
+    let world = World::default();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (free, is_free) = oneshot::channel::<()>();
+    let first = runtime.block_on(async {
+        let app = apart(&world, "ended", |builder| builder).await;
+        app.scope(async || {
+            choose(Some(loft("Coop").await?), None).await?;
+            let (locked, is_locked) = oneshot::channel();
+            laravel::task::background(hold_the_log(locked, is_free))?;
+            is_locked.await.expect("it is locked");
+            send("Its entry waits").await?;
+            let first = world.arrived().remove(0).id;
+            assert_eq!(world.asked(), 1);
+
+            // This one's service has it and says nothing.
+            world.loft("Coop", Mood::Dawdles);
+            laravel::task::background(async { send("On its way").await.map(drop) })?;
+            for _ in 0..500 {
+                if world.state().asked > 0 {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+
+            Ok::<_, laravel::Error>(first)
+        })
+        .await
+        .unwrap()
+    });
+    let names_first = |words: &str| logged(words).iter().any(|line| line.contains(&first));
+    assert!(
+        names_first("waits for the email log"),
+        "whoever ends it may do so without a word"
+    );
+    assert!(logged("while a mail was on its way").is_empty());
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    assert!(names_first("ended before the email log had room"));
+    assert_eq!(logged("while a mail was on its way").len(), 1);
+    drop(free);
 }
 
 /// The clean-up takes the rows of the log and of what emails say in the order a mail writes them. MySQL and
@@ -881,6 +1033,26 @@ async fn a_clean_up_that_has_to_wait_holds_the_log_for_ten_seconds() -> laravel:
         Ok(())
     })
     .await
+}
+
+/// Holds the log so that nobody can write into it, until `is_free` is told or dropped.
+async fn hold_the_log(locked: oneshot::Sender<()>, is_free: oneshot::Receiver<()>) -> laravel::Result<()> {
+    match database().0.as_str() {
+        "postgres" => hold("lock table mailer_log in access exclusive mode", locked, is_free).await,
+        "sqlite" => {
+            db::transaction(async move |_| {
+                // There a single writer keeps all the others out.
+                db::table("mailer_presses")
+                    .insert(values! { user_id: 1, what: "x", created_at: laravel::now().timestamp() })
+                    .await?;
+                let _ = locked.send(());
+                let _ = is_free.await;
+                Ok(())
+            })
+            .await
+        }
+        _ => hold("lock tables mailer_log write", locked, is_free).await,
+    }
 }
 
 /// Holds a table with the statement `lock` until `is_free` is told or dropped.

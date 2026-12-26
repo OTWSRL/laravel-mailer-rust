@@ -119,11 +119,18 @@ impl<U: AdminUser> ServiceProvider for MailerServiceProvider<U> {
                  aren't used. Call `otwdesign_mailer::take_over(config)` in `with_config`, or set \
                  MAILER_TAKE_OVER=false if that is meant"
             );
-        } else if config::is_passed_by(app.config()) {
+        } else if let Some(name) = config::passed_by(app.config()) {
             tracing::warn!(
-                "Email: this application sets its own mailer, or one that MAILER_INSTEAD_OF names, up after this package \
-                 took its place. An email in the queue that names it goes past the connections, and past \"Do not send any \
-                 email\". Call `otwdesign_mailer::take_over(config)` in `with_config`, after the mailer"
+                "Email: this application sets its mailer `{name}` up after this package took its place. An email in the \
+                 queue that names it goes past the connections, and past \"Do not send any email\". Call \
+                 `otwdesign_mailer::take_over(config)` in `with_config`, after the mailer"
+            );
+        }
+        for name in config::unheard_of(app.config()) {
+            tracing::warn!(
+                "Email: MAILER_INSTEAD_OF names `{name}`, and the application has no mailer of that name. That is right \
+                 for one that is gone, whose mails may still wait in the queue. If it is a slip, the mails of the one that \
+                 was meant go past the connections, and past \"Do not send any email\""
             );
         }
 

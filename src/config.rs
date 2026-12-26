@@ -233,18 +233,30 @@ fn goes_round(config: &Config, own: &str, instead: &[String]) -> Option<(String,
     None
 }
 
-/// Whether mails that wait in the queue go past the connections: the application's own mailer, or one that
-/// MAILER_INSTEAD_OF names, was set up after they took its place.
-pub(crate) fn is_passed_by(config: &Config) -> bool {
+/// The names in MAILER_INSTEAD_OF that no mailer had: one that is gone for good, or a slip.
+pub(crate) fn unheard_of(config: &Config) -> Vec<String> {
+    let before = config.get::<Before>().cloned().unwrap_or_default();
+    let mut names = others(&config.section::<MailerConfig>().instead_of);
+    names.retain(|name| !before.0.contains_key(name) && config.mail.mailers.get(name).is_some_and(is_the_connections));
+
+    names
+}
+
+/// The mailer whose mails in the queue go past the connections: the application's own, or one that
+/// MAILER_INSTEAD_OF names, when it was set up after they took its place.
+pub(crate) fn passed_by(config: &Config) -> Option<String> {
     let own = config.get::<Own>().and_then(|own| own.0.clone());
     let named = others(&config.section::<MailerConfig>().instead_of);
+    let goes_past = |name: &String| {
+        let mailer = config.mail.mailers.get(name);
 
-    config.mail.default == MAILER
-        && own
-            .into_iter()
-            .chain(named)
-            .filter_map(|name| config.mail.mailers.get(&name))
-            .any(|mailer| !is_the_connections(mailer))
+        mailer.is_some_and(|mailer| !is_the_connections(mailer))
+    };
+
+    own.into_iter()
+        .chain(named)
+        .find(goes_past)
+        .filter(|_| config.mail.default == MAILER)
 }
 
 /// The mail servers whoever runs the application named as their own. The list was read when the
@@ -276,6 +288,16 @@ pub(crate) fn problem(config: &Config) -> Option<String> {
         return Some(format!(
             "MAILER_INSTEAD_OF names `{name}`, which is the mailer the application sends with: the connections stand \
              in front of that one already"
+        ));
+    }
+    // The mailers' names are told apart by the size of their letters, and nobody means that.
+    if let Some((name, mailer)) = instead.iter().find_map(|name| {
+        let is_meant = |mailer: &&String| *mailer != name && mailer.eq_ignore_ascii_case(name);
+
+        Some((name, config.mail.mailers.keys().find(is_meant)?))
+    }) {
+        return Some(format!(
+            "MAILER_INSTEAD_OF names `{name}`, and the application calls its mailer `{mailer}`"
         ));
     }
     if !instead.is_empty() && config.mail.default != MAILER {

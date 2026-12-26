@@ -60,7 +60,7 @@ async fn anew(own: Behind, email: &Email) -> laravel::Result<SentMessage> {
         message = message.tag(tag, value);
     }
     let mailer = laravel::resolve::<Mailer>().await?;
-    let Some(message) = mailer.options().put_on(message, email)? else {
+    let Some(message) = mailer.options().put_on(message, email).await? else {
         return Err(laravel::Error::msg(format!(
             "the mail carries what a package told its mailer about it (a transport option), and none that this one can \
              hand on to the application's own mailer `{}`, so it wasn't sent. Name the option with \
