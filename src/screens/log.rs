@@ -15,7 +15,7 @@ use otwdesign_admin::{
 
 use super::{LOG, access, now, number};
 use crate::engine::Unsent;
-use crate::log::{self, Content, Kept, Logged, Status};
+use crate::log::{self, Content, Logged, Not, Shown, Status};
 use crate::names::{MAILER, MANAGE_MAIL, READ_MAIL_LOG};
 use crate::presses::{self, What};
 use crate::readers::Readers;
@@ -174,8 +174,8 @@ impl<U: AdminUser> Resource for Log<U> {
             return Ok(None);
         };
         let names = store::names(entry.connection_id.into_iter()).await?;
-        let kept = if sight.is_whole() {
-            log::kept(&choices, &entry).await?
+        let shown = if sight.is_whole() {
+            log::shown(&choices, &entry).await?
         } else {
             None
         };
@@ -183,7 +183,7 @@ impl<U: AdminUser> Resource for Log<U> {
             return Ok(None);
         }
 
-        Ok(Some(page(&entry, &names, kept.as_ref(), manages, sight)))
+        Ok(Some(page(&entry, &names, shown.as_ref(), manages, sight)))
     }
 
     /// All of it at once is what somebody who came in with another's session would want gone.
@@ -397,8 +397,8 @@ fn less(card: Card, sight: Sight) -> Card {
     }
 }
 
-/// One entry's page. `kept` is what there is to show and to send again, for whoever is shown that.
-fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, manages: bool, sight: Sight) -> Card {
+/// One entry's page. `shown` is what there is of what the mail said, for whoever is shown that.
+fn page(entry: &Logged, names: &BTreeMap<i64, String>, shown: Option<&Shown>, manages: bool, sight: Sight) -> Card {
     let mut card = Card::new();
     if sight.is_whole() {
         card = card.row("Subject", subject(entry, sight), None);
@@ -422,8 +422,8 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
         0 => String::new(),
         more => format!("{more} more, who aren't named here"),
     };
-    let from = kept.map(|kept| kept.envelope.from.to_string()).unwrap_or_default();
-    let files = kept.map(|kept| kept.envelope.files.join(", ")).unwrap_or_default();
+    let from = shown.map(|shown| shown.from.clone()).unwrap_or_default();
+    let files = shown.map(|shown| shown.files.join(", ")).unwrap_or_default();
     let changed = (entry.updated_at != entry.created_at).then(|| when::shown(entry.updated_at));
     for (label, text) in [
         ("What went wrong", entry.problem.clone().unwrap_or_default()),
@@ -459,22 +459,11 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
     }
 
     card = card.heading("What it says");
-    card = match kept {
+    card = match shown {
         None if !sight.is_whole() => less(card, sight),
         None => card.text(Content::of(&entry.content).why()),
-        Some(Kept { html, text, .. }) => {
-            if let Some(text) = text {
-                card = card.lines("The email as plain text", text);
-            }
-            // Behind the words, which need nobody to draw a stranger's page.
-            if let Some(html) = html {
-                card = card.html("The email", html);
-            }
-            if html.is_none() && text.is_none() {
-                card = card.text("It has no text.");
-            }
-            card
-        }
+        Some(shown) if shown.words.trim().is_empty() => card.text("It has no text."),
+        Some(shown) => card.lines("The words of the email", &shown.words),
     };
     let show = (sight == Sight::Asked).then(|| Button::new(SHOW, "Show what it says").primary());
     if !manages {
@@ -484,11 +473,11 @@ fn page(entry: &Logged, names: &BTreeMap<i64, String>, kept: Option<&Kept>, mana
     let delete = Button::new(DELETE, "Delete")
         .removes()
         .confirm(format!("Delete this email from the log? {GONE_FOR_GOOD}"));
-    let not = kept.and_then(log::not_whole);
-    if let Some(not) = &not {
-        card = card.text(not.said());
+    let lacks = shown.and_then(|shown| shown.lacks);
+    if let Some(lacks) = lacks {
+        card = card.text(Not::Whole(lacks).said());
     }
-    let again = (kept.is_some() && not.is_none()).then(|| {
+    let again = (shown.is_some() && lacks.is_none()).then(|| {
         Button::new(AGAIN, "Send again")
             .primary()
             .confirm("Send this email again, to everybody it went to?")

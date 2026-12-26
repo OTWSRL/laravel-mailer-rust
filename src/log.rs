@@ -2,11 +2,13 @@
 //!
 //! One row stands for one mail, however often the queue tried it. What the mail said is kept only
 //! when somebody switched that on, in a table of its own, and never for a mail that is private or
-//! that carries what lets its reader in.
+//! that carries what lets its reader in: its words, which the log shows, and the letter itself, which it shows to
+//! nobody. That one is encrypted, and is there to be sent again.
 
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::Duration;
 
+use laravel::crypt;
 use laravel::db::{self, Builder, Values, col, values};
 use laravel::mail::{Address, Email, Message, SentMessage};
 use laravel::time::ToSpan;
@@ -22,7 +24,7 @@ use crate::service::{Mailer, cleaned, in_a_line};
 use crate::sight::Sight;
 use crate::store::{self, Choices, now};
 use crate::whom::mailbox;
-use crate::{options, sweep, token, work};
+use crate::{options, sweep, token, words, work};
 
 pub(crate) const LOG: &str = "mailer_log";
 pub(crate) const CONTENTS: &str = "mailer_contents";
@@ -30,7 +32,7 @@ pub(crate) const CONTENTS: &str = "mailer_contents";
 /// The most recipients an entry names. A mail with more says how many more there were.
 const MOST_NAMED: usize = 100;
 
-/// The most a kept content weighs, in bytes, with its headers and addresses.
+/// The most that is kept of one mail, in bytes, as it is stored.
 const MOST_KEPT: usize = 200_000;
 
 /// How long a mail waits for its entry to be written. Whoever waits for a sign-in code waits for this
@@ -190,76 +192,54 @@ impl Outcome {
     }
 }
 
-/// All of a mail but its text and its HTML, to send it again and to show it.
+/// A mail as it is sent again.
+#[derive(Serialize, Deserialize)]
+struct Letter {
+    from: Address,
+    reply_to: Vec<Address>,
+    to: Vec<Address>,
+    cc: Vec<Address>,
+    bcc: Vec<Address>,
+    subject: String,
+    headers: Vec<(String, String)>,
+    tags: Vec<(String, String)>,
+    html: Option<String>,
+    text: Option<String>,
+}
+
+/// What the log shows of what a mail said.
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Envelope {
-    pub(crate) from: Address,
-    pub(crate) reply_to: Vec<Address>,
-    pub(crate) to: Vec<Address>,
-    pub(crate) cc: Vec<Address>,
-    pub(crate) bcc: Vec<Address>,
-    pub(crate) subject: String,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) tags: Vec<(String, String)>,
+pub(crate) struct Shown {
+    pub(crate) from: String,
     /// The names of its files, which are not kept.
     pub(crate) files: Vec<String>,
-    /// Whether another package gave a mailer something to do with it (a transport option), which isn't
-    /// kept either.
-    #[serde(default)]
-    pub(crate) is_instructed: bool,
-    /// Whether it held pictures itself, which aren't kept either.
-    #[serde(default)]
-    pub(crate) had_pictures: bool,
+    /// Its text, or the [words](words::of) of its HTML when it has one.
+    pub(crate) words: String,
+    /// Why there is no letter to send again.
+    pub(crate) lacks: Option<Lacks>,
 }
 
-/// What a mail said, as it is kept.
+/// What a mail had with it that isn't kept: without that it is another mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Lacks {
+    Files,
+    /// What another package told a mailer to do with it.
+    Instructions,
+}
+
+/// What is kept of a mail, as it is stored.
 #[derive(Clone)]
-pub(crate) struct Kept {
-    pub(crate) envelope: Envelope,
-    pub(crate) html: Option<String>,
-    pub(crate) text: Option<String>,
-}
-
-/// Counts what is written into it.
-#[derive(Default)]
-struct Bytes(usize);
-
-impl std::io::Write for Bytes {
-    fn write(&mut self, written: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(written.len());
-        Ok(written.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+struct Kept {
+    /// [`Shown`], as JSON.
+    shown: String,
+    /// The [`Letter`], encrypted with the application's key.
+    letter: Option<String>,
 }
 
 impl Kept {
-    /// Everything in it that somebody wrote but the addresses.
-    fn parts(&self) -> impl Iterator<Item = &str> {
-        let envelope = &self.envelope;
-
-        [
-            self.html.as_deref(),
-            self.text.as_deref(),
-            Some(envelope.subject.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(envelope.headers.iter().map(|(_, value)| value.as_str()))
-        .chain(envelope.tags.iter().map(|(_, value)| value.as_str()))
-        .chain(envelope.files.iter().map(String::as_str))
-    }
-
-    /// How much there is of it, in bytes, as it is stored: a name can be as long as a text.
+    /// How much there is of it, in bytes.
     fn weight(&self) -> usize {
-        let mut envelope = Bytes::default();
-        // An envelope of strings has nothing that JSON can't say.
-        let _ = serde_json::to_writer(&mut envelope, &self.envelope);
-        let length = |part: &Option<String>| part.as_ref().map_or(0, String::len);
-
-        envelope.0 + length(&self.html) + length(&self.text)
+        self.shown.len() + self.letter.as_ref().map_or(0, String::len)
     }
 }
 
@@ -675,9 +655,8 @@ async fn insert(row: Values, kept: Option<Kept>) -> laravel::Result<Option<i64>>
         db::table(CONTENTS)
             .insert(values! {
                 log_id: id,
-                envelope: serde_json::to_string(&kept.envelope)?,
-                html: kept.html,
-                text: kept.text,
+                shown: kept.shown,
+                letter: kept.letter,
                 weight: weight,
             })
             .await?;
@@ -727,10 +706,59 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
     if is_many {
         return (Content::Many, None);
     }
-    // PostgreSQL's text can't hold the character 0, and no mail shows one.
-    let whole = |part: Option<&str>| part.map(|part| part.replace('\0', ""));
-    let mut kept = Kept {
-        envelope: Envelope {
+    let headers = || email.headers().iter().chain(email.tags());
+    let written = || {
+        [email.html(), email.text(), Some(email.subject())]
+            .into_iter()
+            .flatten()
+            .chain(headers().map(|(_, value)| value.as_str()))
+            .chain(email.attachments().iter().map(|file| file.file_name()))
+    };
+    let names = [email.to(), email.cc(), email.bcc(), email.reply_to()]
+        .into_iter()
+        .flatten()
+        .filter_map(Address::name);
+    // A name can be as long as a text. What is over by itself is over once it is encrypted, so nothing of it is read.
+    if written().chain(names).map(str::len).sum::<usize>() > MOST_KEPT {
+        return (Content::Large, None);
+    }
+    let words = email.html().map(words::of).filter(|words| !words.is_empty());
+    let words = words.unwrap_or_else(|| email.text().unwrap_or_default().to_owned());
+    // An answer that goes to `reply+k3j9...@` is written in its reader's name.
+    let senders = || {
+        std::iter::once(email.from())
+            .chain(email.reply_to())
+            .flat_map(|address| [Some(address.email()), address.name()])
+            .flatten()
+    };
+    let lets_in = |part: &str| token::is_in(part, own);
+    if lets_in(&words) || token::is_drawn(&words) || written().chain(senders()).any(lets_in) {
+        return (Content::Link, None);
+    }
+
+    match kept(email, words) {
+        Ok(kept) if kept.weight() > MOST_KEPT => (Content::Large, None),
+        Ok(kept) => (Content::Kept, Some(kept)),
+        Err(error) => {
+            tracing::error!(%error, "Email: what a mail said isn't kept, because it couldn't be encrypted");
+
+            (Content::Off, None)
+        }
+    }
+}
+
+/// The `words` of a mail, and the letter when it is whole.
+fn kept(email: &Email, words: String) -> laravel::Result<Kept> {
+    let lacks = if !email.attachments().is_empty() {
+        Some(Lacks::Files)
+    } else if options::is_instructed(email) {
+        Some(Lacks::Instructions)
+    } else {
+        None
+    };
+    let letter = match lacks {
+        Some(_) => None,
+        None => Some(crypt::encrypt(Letter {
             from: email.from().clone(),
             reply_to: email.reply_to().to_vec(),
             to: email.to().to_vec(),
@@ -739,40 +767,22 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
             subject: email.subject().to_owned(),
             headers: email.headers().to_vec(),
             tags: email.tags().to_vec(),
-            files: email
-                .attachments()
-                .iter()
-                .map(|file| file.file_name().to_owned())
-                .collect(),
-            is_instructed: false,
-            had_pictures: false,
-        },
-        html: whole(email.html()),
-        text: whole(email.text()),
+            html: email.html().map(str::to_owned),
+            text: email.text().map(str::to_owned),
+        })?),
     };
-    if kept.weight() > MOST_KEPT {
-        return (Content::Large, None);
-    }
-    for part in [&mut kept.html, &mut kept.text].into_iter().flatten() {
-        let without = token::without_pictures(part);
-        if without != *part {
-            kept.envelope.had_pictures = true;
-            *part = without.into_owned();
-        }
-    }
-    // An answer that goes to `reply+k3j9...@` is written in its reader's name.
-    let senders = || {
-        std::iter::once(&kept.envelope.from)
-            .chain(&kept.envelope.reply_to)
-            .flat_map(|address| [Some(address.email()), address.name()])
-            .flatten()
-    };
-    if kept.parts().chain(senders()).any(|part| token::is_in(part, own)) {
-        return (Content::Link, None);
-    }
-    kept.envelope.is_instructed = options::is_instructed(email);
+    let shown = serde_json::to_string(&Shown {
+        from: email.from().to_string(),
+        files: email
+            .attachments()
+            .iter()
+            .map(|file| file.file_name().to_owned())
+            .collect(),
+        words,
+        lacks,
+    })?;
 
-    (Content::Kept, Some(kept))
+    Ok(Kept { shown, letter })
 }
 
 /// An address as the log keeps it: [whose it is](mailbox), no longer than its column. One that was cut can't be taken
@@ -862,41 +872,35 @@ pub(crate) async fn find(choices: &Choices, id: i64, sight: Sight) -> laravel::R
     Ok(entry.map(|entry| sight.of_entry(entry)))
 }
 
-/// What the mail of `entry` said, when it was kept and is to be kept still: what is on its way out
-/// after the settings changed is nobody's to read any more.
-pub(crate) async fn kept(choices: &Choices, entry: &Logged) -> laravel::Result<Option<Kept>> {
-    #[derive(db::FromRow)]
-    struct Read {
-        envelope: String,
-        html: Option<String>,
-        text: Option<String>,
-    }
-
+/// The `part` of what was kept of the mail of `entry`, when it is to be kept still: what is on its way out after the
+/// settings changed is nobody's any more.
+async fn part_of(part: &'static str, choices: &Choices, entry: &Logged) -> laravel::Result<Option<String>> {
     if !choices.keeps_content || Content::of(&entry.content) != Content::Kept {
         return Ok(None);
     }
-    let read: Option<Read> = db::table(CONTENTS)
+    let read: Option<Option<String>> = db::table(CONTENTS)
         .filter(col("log_id").eq(entry.id))
-        .select(["envelope", "html", "text"])
-        .first()
+        .value(part)
         .await?;
-    let Some(read) = read else {
+
+    Ok(read.flatten())
+}
+
+/// What the log shows of what the mail of `entry` said, when that was kept.
+pub(crate) async fn shown(choices: &Choices, entry: &Logged) -> laravel::Result<Option<Shown>> {
+    let Some(shown) = part_of("shown", choices, entry).await? else {
         return Ok(None);
     };
-    let Ok(envelope) = serde_json::from_str(&read.envelope) else {
+    let shown = serde_json::from_str(&shown).ok();
+    if shown.is_none() {
         // Another version of this package wrote it, say. The rest of the entry is there to be read.
         tracing::warn!(
             entry = entry.id,
             "Email: what is kept of an email in the log can't be read, so it counts as gone"
         );
-        return Ok(None);
-    };
+    }
 
-    Ok(Some(Kept {
-        envelope,
-        html: read.html,
-        text: read.text,
-    }))
+    Ok(shown)
 }
 
 /// Why a logged mail isn't sent again.
@@ -904,12 +908,9 @@ pub(crate) async fn kept(choices: &Choices, entry: &Logged) -> laravel::Result<O
 pub(crate) enum Not {
     /// What it said isn't there.
     Kept,
-    /// It had files, and they aren't kept: without them it is another mail.
-    Whole,
-    /// It held pictures itself, and those aren't kept.
-    Pictures,
-    /// Another package told a mailer what to do with it, and that isn't kept.
-    Instructed,
+    /// It can't be opened.
+    Open,
+    Whole(Lacks),
     /// Somebody did so a moment ago.
     Yet,
 }
@@ -918,26 +919,17 @@ impl Not {
     pub(crate) const fn said(self) -> &'static str {
         match self {
             Self::Kept => "It can't be sent again, because what it said wasn't kept.",
-            Self::Whole => "It can't be sent again, because it had files with it and files aren't kept.",
-            Self::Pictures => "It can't be sent again, because it had pictures in it and those aren't kept.",
-            Self::Instructed => {
+            Self::Open => {
+                "It can't be sent again, because the letter that was kept for it can't be opened. That is so when the site \
+                 has another APP_KEY now, and its old one isn't in APP_PREVIOUS_KEYS."
+            }
+            Self::Whole(Lacks::Files) => "It can't be sent again, because it had files with it and files aren't kept.",
+            Self::Whole(Lacks::Instructions) => {
                 "It can't be sent again: another package gave instructions with it for whoever sends it, and those aren't kept."
             }
             Self::Yet => "It was sent again a moment ago. Wait half a minute before you send it once more.",
         }
     }
-}
-
-/// Why what is `kept` of a mail isn't enough to send it again.
-pub(crate) fn not_whole(kept: &Kept) -> Option<Not> {
-    if !kept.envelope.files.is_empty() {
-        return Some(Not::Whole);
-    }
-    if kept.envelope.had_pictures {
-        return Some(Not::Pictures);
-    }
-
-    kept.envelope.is_instructed.then_some(Not::Instructed)
 }
 
 /// Sends the mail of `entry` again, to the people it went to and to nobody else, as a mail of its
@@ -946,12 +938,19 @@ pub(crate) async fn again(
     choices: &Choices,
     entry: &Logged,
 ) -> laravel::Result<Result<laravel::Result<SentMessage>, Not>> {
-    let Some(kept) = kept(choices, entry).await? else {
-        return Ok(Err(Not::Kept));
+    let Some(letter) = part_of("letter", choices, entry).await? else {
+        let shown = shown(choices, entry).await?;
+        let lacks = shown.and_then(|shown| shown.lacks);
+        return Ok(Err(lacks.map_or(Not::Kept, Not::Whole)));
     };
-    if let Some(not) = not_whole(&kept) {
-        return Ok(Err(not));
-    }
+    let Ok(letter) = crypt::decrypt::<Letter>(&letter) else {
+        // The error may say something of what was in it.
+        tracing::warn!(
+            entry = entry.id,
+            "Email: the letter that was kept of an email in the log can't be opened with the application's key"
+        );
+        return Ok(Err(Not::Open));
+    };
     // One statement on one row, so that of two presses at once one is first. A copy counts with the
     // entry it began with: each copy is an entry of its own, and could be sent again at once.
     let first = match entry.repeats {
@@ -971,29 +970,28 @@ pub(crate) async fn again(
         return Ok(Err(Not::Yet));
     }
 
-    let envelope = kept.envelope;
     let mut message = Message::new()
-        .from(envelope.from)
-        .reply_to(envelope.reply_to)
-        .subject(envelope.subject)
+        .from(letter.from)
+        .reply_to(letter.reply_to)
+        .subject(letter.subject)
         .with(Repeats { entry: first });
-    if let Some(html) = kept.html {
+    if let Some(html) = letter.html {
         message = message.html(html);
     }
-    if let Some(text) = kept.text {
+    if let Some(text) = letter.text {
         message = message.text(text);
     }
-    for (name, value) in envelope.headers {
+    for (name, value) in letter.headers {
         message = message.header(&name, value);
     }
-    for (name, value) in envelope.tags {
+    for (name, value) in letter.tags {
         message = message.tag(&name, value);
     }
 
     Ok(Ok(laravel::mail::mailer(MAILER)
-        .to(envelope.to)
-        .cc(envelope.cc)
-        .bcc(envelope.bcc)
+        .to(letter.to)
+        .cc(letter.cc)
+        .bcc(letter.bcc)
         .send(message)
         .await))
 }

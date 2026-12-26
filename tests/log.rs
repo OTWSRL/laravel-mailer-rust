@@ -5,6 +5,8 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use common::*;
 use laravel::auth::{Passwords, ResetPasswordEmail, VerificationEmail};
 use laravel::db::{self, col, values};
@@ -13,7 +15,7 @@ use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use otwdesign_admin::mail::Private;
 use otwdesign_mailer::{Failure, Letter, Settings};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The loft Coop as the main connection.
 async fn coop() -> laravel::Result<i64> {
@@ -168,6 +170,21 @@ async fn an_ordinary_mail_in_the_frameworks_own_layout_is_kept() -> laravel::Res
     .await
 }
 
+/// What is kept of the mail of the entry `id`: what the log shows, the letter, and what they weigh.
+async fn kept(id: i64) -> laravel::Result<(Value, Option<String>, i64)> {
+    let (shown, letter, weight): (String, Option<String>, i64) = db::table("mailer_contents")
+        .filter(col("log_id").eq(id))
+        .select(["shown", "letter", "weight"])
+        .first()
+        .await?
+        .expect("it is kept");
+    let stored = shown.len() + letter.as_ref().map_or(0, String::len);
+    assert_eq!(usize::try_from(weight).ok(), Some(stored), "it weighs what is stored");
+
+    Ok((serde_json::from_str(&shown)?, letter, weight))
+}
+
+/// Whoever reads the database, a copy of it or the log has the words, and nothing else of the letter.
 #[laravel::test]
 async fn what_a_mail_said_is_kept_once_somebody_switched_it_on() -> laravel::Result<()> {
     let world = World::default();
@@ -175,26 +192,44 @@ async fn what_a_mail_said_is_kept_once_somebody_switched_it_on() -> laravel::Res
     app.scope(async || {
         coop().await?;
         settings(values! { keeps_content: true }).await?;
-        mail::to("ada@example.test")
-            .send(
-                note("Order 10245")
-                    .html("<p>On its\0 way</p>")
-                    .attach(Attachment::from_bytes("x", "bill.txt")),
-            )
+        let page = "<style>p { color: red }</style><p title=\"unseen\">On its\0 <b>way</b></p>";
+        mail::to(("ada@example.test", "Lovelace"))
+            .send(note("Order 10245").html(page).header("X-Shop", "autumn"))
             .await?;
-        assert_eq!(entries().await?[0].content, "kept");
-        let kept: (String, String, String) = db::table("mailer_contents")
-            .select(["envelope", "html", "text"])
-            .first()
-            .await?
-            .unwrap();
-        let envelope: Value = serde_json::from_str(&kept.0)?;
-        assert_eq!(envelope["subject"], "Order 10245");
-        assert_eq!(envelope["files"], serde_json::json!(["bill.txt"]), "their names alone");
+        mail::to("ada@example.test")
+            .send(note("Bill").attach(Attachment::from_bytes("x", "bill.txt")))
+            .await?;
+        mail::to("ada@example.test")
+            .send(note("Pictures").html("<img src=\"https://example.test/a.png\">"))
+            .await?;
+        let ids: Vec<i64> = entries().await?.iter().map(|entry| entry.id).collect();
+        assert!(entries().await?.iter().all(|entry| entry.content == "kept"));
+
+        let (shown, letter, _) = kept(ids[0]).await?;
         assert_eq!(
-            (kept.1.as_str(), kept.2.as_str()),
-            ("<p>On its way</p>", "The text of Order 10245.")
+            shown,
+            json!({ "from": "The site <site@example.test>", "files": [], "words": "On its way", "lacks": null })
         );
+        let letter = letter.expect("it can be sent again");
+        for piece in ["way", "unseen", "ada@", "Lovelace", "Order", "autumn"] {
+            assert!(
+                !letter.contains(piece) && !letter.contains(&STANDARD.encode(piece)),
+                "{piece}"
+            );
+        }
+        let opened: Value = laravel::crypt::decrypt(&letter)?;
+        assert_eq!(
+            (&opened["html"], &opened["to"][0]["name"]),
+            (&json!(page), &json!("Lovelace"))
+        );
+
+        let (shown, letter, _) = kept(ids[1]).await?;
+        assert_eq!(
+            (&shown["files"], &shown["words"]),
+            (&json!(["bill.txt"]), &json!("The text of Bill."))
+        );
+        assert_eq!(letter, None, "nobody sends it again without its file");
+        assert_eq!(kept(ids[2]).await?.0["words"], "The text of Pictures.");
 
         // Too large, and to too many.
         mail::to("ada@example.test")
@@ -202,14 +237,16 @@ async fn what_a_mail_said_is_kept_once_somebody_switched_it_on() -> laravel::Res
             .await?;
         let many: Vec<String> = (0..120).map(|nth| format!("a{nth}@example.test")).collect();
         mail::to(many).send(note("Many")).await?;
+        // It is over once it is encrypted.
+        mail::to("ada@example.test")
+            .send(note("Large enough").html("a ".repeat(40_000)))
+            .await?;
         let entries = entries().await?;
-        assert_eq!(
-            (entries[1].content.as_str(), entries[2].content.as_str()),
-            ("large", "many")
-        );
-        assert_eq!(entries[2].more, 20);
-        assert_eq!(entries[2].others.as_ref().unwrap().lines().count(), 99);
-        assert_eq!(rows("mailer_contents").await?, 1);
+        let content: Vec<&str> = entries[3..].iter().map(|entry| entry.content.as_str()).collect();
+        assert_eq!(content, ["large", "many", "large"]);
+        assert_eq!(entries[4].more, 20);
+        assert_eq!(entries[4].others.as_ref().unwrap().lines().count(), 99);
+        assert_eq!(rows("mailer_contents").await?, 3);
 
         Ok(())
     })
@@ -447,7 +484,7 @@ async fn aged(count: i64, days: i64, content: bool) -> laravel::Result<()> {
             .await?;
         if content {
             db::table("mailer_contents")
-                .insert(values! { log_id: id, envelope: "{}", text: "x" })
+                .insert(values! { log_id: id, shown: "{}", letter: "x" })
                 .await?;
         }
     }
@@ -588,7 +625,7 @@ async fn what_is_kept_has_a_bound_and_the_oldest_goes_first() -> laravel::Result
         settings(values! { keeps_content: true }).await?;
         for nth in 0..8 {
             mail::to("ada@example.test")
-                .send(note(&format!("Letter {nth}")).html("a ".repeat(95_000)))
+                .send(note(&format!("Letter {nth}")).html("a ".repeat(34_000)))
                 .await?;
         }
 
@@ -603,7 +640,11 @@ async fn what_is_kept_has_a_bound_and_the_oldest_goes_first() -> laravel::Result
             .await?;
         let all: Vec<i64> = entries().await?.iter().map(|entry| entry.id).collect();
         assert_eq!(all.len(), 8, "the entries stay");
-        assert_eq!(kept, all[3..], "five of 190 kB fit into one megabyte, the newest");
+        assert_eq!(
+            kept,
+            all[3..],
+            "five of 190 kB as they are stored fit into one megabyte, the newest"
+        );
 
         Ok(())
     })
@@ -622,7 +663,7 @@ async fn a_long_name_weighs_as_much_as_a_long_text() -> laravel::Result<()> {
         mail::to(named(900_000)).send(note("Too long")).await?;
         assert_eq!(entries().await?[0].content, "large");
         for nth in 0..8 {
-            mail::to(named(180_000)).send(note(&format!("Letter {nth}"))).await?;
+            mail::to(named(100_000)).send(note(&format!("Letter {nth}"))).await?;
         }
         app.command("mailer:clean").await.assert_successful();
         assert_eq!(rows("mailer_contents").await?, 5, "as many as fit into one megabyte");

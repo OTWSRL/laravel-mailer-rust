@@ -113,9 +113,10 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
                 )
                 .field_when(
                     Field::checkbox(KEEPS_CONTENT, "Keep what emails say too").help(
-                        "Then people who manage users can read the emails in the log, and whoever may manage emails can send \
-                         one again. A private email is never kept, nor one with a link that looks like it lets its reader \
-                         in. Files aren't kept. Switching this off deletes what was kept.",
+                        "Then people who manage users can read the words of the emails in the log, and send one again. A \
+                         private email is never kept, nor one with a link that looks like it lets its reader in. A code, or \
+                         a link in two pieces, can still be among the words of one that nobody marked as private. Files \
+                         aren't kept. Switching this off deletes what was kept.",
                     ),
                     When::is(KEEPS_LOG, "1"),
                 )

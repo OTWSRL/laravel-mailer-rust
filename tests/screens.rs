@@ -1400,20 +1400,11 @@ async fn nothing_kept_is_shown_or_sent_while_nothing_is_to_be_kept() -> laravel:
         some_mails(&world).await?;
         let path = format!("{LOG}/{}/card", entries().await?[0].id);
         let mut browser = Browser::of(&app, &ada).await;
-        assert!(
-            browser
-                .page(&path)
-                .await
-                .to_string()
-                .contains("The text of An invoice.")
-        );
+        assert!(browser.page(&path).await.to_string().contains("The invoice"));
         settings(values! { keeps_content: false }).await?;
 
         let page = browser.page(&path).await.to_string();
-        assert!(
-            !page.contains("The text of An invoice.") && !page.contains("Send again"),
-            "{page}"
-        );
+        assert!(!page.contains("The invoice") && !page.contains("Send again"), "{page}");
         let answer = browser.press(&path, "again", json!({})).await;
         answer.assert_status(422);
         assert!(answer.text().contains("wasn't kept"), "{}", answer.text());
@@ -1437,21 +1428,10 @@ async fn an_entry_has_a_page_that_says_what_is_kept_and_why_not() -> laravel::Re
             browser.page(&format!("{LOG}/{id}/card")).await["props"]["options"]["sections"][0]["card"]["parts"].clone()
         };
         let invoice = parts(entries[0].id).await;
-        let html: Vec<&Value> = invoice
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|part| part["html"].is_string())
-            .collect();
-        assert_eq!(html.len(), 1, "in a frame of its own and nowhere else");
-        assert_eq!(html[0]["html"], "<p onclick=\"steal()\">The <b>invoice</b></p>");
         assert!(invoice.to_string().contains("bo@example.test"));
-        // The words come first: they need nobody to draw a stranger's page.
-        let place = |named: &str| {
-            let parts = invoice.as_array().unwrap();
-            parts.iter().position(|part| part.to_string().contains(named)).unwrap()
-        };
-        assert!(place("The email as plain text") < place("onclick"), "{invoice}");
+        let said = json!({ "part": "lines", "label": "The words of the email", "text": "The invoice" });
+        assert!(invoice.as_array().unwrap().contains(&said), "{invoice}");
+        assert!(!invoice.to_string().contains("steal"), "{invoice}");
 
         let refused = parts(entries[1].id).await.to_string();
         assert!(
@@ -1469,14 +1449,15 @@ async fn an_entry_has_a_page_that_says_what_is_kept_and_why_not() -> laravel::Re
         let kept = entries[0].id;
         db::table("mailer_contents")
             .filter(col("log_id").eq(kept))
-            .update(values! { envelope: "{}" })
+            .update(values! { shown: "{}" })
             .await?;
         let mut browser = Browser::of(&app, &ada).await;
         let page = browser.page(&format!("{LOG}/{kept}/card")).await.to_string();
         assert!(page.contains("bo@example.test"), "{page}");
-        assert!(!page.contains("The <b>invoice</b>"), "{page}");
-        let again = browser.press(&format!("{LOG}/{kept}/card"), "again", json!({})).await;
-        again.assert_status(422);
+        assert!(
+            page.contains("isn't there to be read any more") && !page.contains("The invoice"),
+            "{page}"
+        );
 
         choose(None, None).await?;
         db::table("mailer_connections")
@@ -1508,6 +1489,8 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
         })
         .create();
     app.scope(async || {
+        // The tests of this file write into one log, and none beside this has a second person who sends.
+        account("Eve", "editor").await?;
         let ada = account("Ada", "administrator").await?;
         some_mails(&world).await?;
         laravel::mail::to("ada@example.test")
@@ -1551,12 +1534,11 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
             )
         );
         // Before it goes, and once it has: whoever sends it may leave meanwhile.
-        assert_eq!(logged("an email of the log is sent again").len(), 1);
-        let line = logged("was sent again");
-        assert!(
-            line.iter().any(|line| line.contains(&format!("actor={}", ada.id))),
-            "{line:?}"
-        );
+        for what in ["an email of the log is sent again", "was sent again"] {
+            let lines = logged(what);
+            let hers = lines.iter().filter(|line| line.contains(&format!("actor={}", ada.id)));
+            assert_eq!(hers.count(), 1, "{lines:?}");
+        }
 
         let mut refused = async |nth: usize| {
             let answer = browser.press(&path(nth), "again", json!({})).await;
@@ -1585,10 +1567,10 @@ async fn a_logged_mail_is_sent_again_to_the_people_it_went_to() -> laravel::Resu
     .await
 }
 
-/// The square of dots that a camera reads signs its reader in, and no reader of texts sees that. So a picture in a
-/// mail isn't kept, and the mail not sent again without it.
+/// Everything a browser is answered, and every line of the application's log, is without the letter: what it held is the
+/// words and what let its reader in, and what is stored is only as good as the key.
 #[laravel::test]
-async fn the_pictures_a_mail_holds_itself_are_not_kept() -> laravel::Result<()> {
+async fn the_letter_that_is_kept_is_in_no_answer_and_in_no_line_of_the_log() -> laravel::Result<()> {
     keep_the_log();
     let world = World::default();
     let app = with(&world).create();
@@ -1596,74 +1578,123 @@ async fn the_pictures_a_mail_holds_itself_are_not_kept() -> laravel::Result<()> 
         let ada = account("Ada", "administrator").await?;
         choose(Some(loft("Coop").await?), None).await?;
         settings(values! { keeps_content: true }).await?;
-        let code = "iVBORw0KGgoAAAANSUhEUgAAACEAAAAhAQMAAADs";
-        let with_a_picture = |of: &str| {
-            laravel::mail::Message::new()
-                .subject("Your sign-in")
-                .text("Scan this to sign in")
-                .html(format!(
-                    "<p>Scan this</p><img alt=\"dots\" src=\"{of}{code}==\"><p>Bye</p>"
-                ))
-        };
-        for of in [
-            "data:image/png;base64,",
-            "data:image/svg+xml;base64,",
-            "data:application/octet-stream;base64,",
-        ] {
-            laravel::mail::to("ada@example.test").send(with_a_picture(of)).await?;
-        }
-        assert!(
-            world.arrived().iter().all(|one| one.html.contains(code)),
-            "it goes as it is"
-        );
-        let html: Vec<String> = db::table("mailer_contents").pluck("html").await?;
-        let envelopes: Vec<String> = db::table("mailer_contents").pluck("envelope").await?;
-        assert_eq!(
-            html.len(),
-            1,
-            "what isn't known as a picture is a text that lets somebody in"
-        );
-        assert!(
-            html[0].contains("(picture not kept)") && html[0].contains("<p>Bye</p>"),
-            "{html:?}"
-        );
-        assert!(!html[0].contains(code) && !envelopes[0].contains(code), "{html:?}");
-
+        laravel::mail::to("ada@example.test")
+            .send(note("A parcel").html("<p title=\"parcel-unseen\">On its way</p>"))
+            .await?;
+        let id = entries().await?[0].id;
+        let letter: String = db::table("mailer_contents").value("letter").await?.expect("it is kept");
         let mut browser = Browser::of(&app, &ada).await;
-        let path = format!("{LOG}/{}/card", entries().await?[0].id);
-        let card = browser.page(&path).await.to_string();
-        assert!(
-            card.contains("had pictures in it") && !card.contains("Send again"),
-            "{card}"
-        );
-        let answer = browser.press(&path, "again", json!({})).await;
-        answer.assert_status(422);
-        assert!(answer.json().to_string().contains("had pictures in it"));
-
-        // One can be drawn without a file, too.
-        let cells = "<td bgcolor=\"#000\"></td><td></td>".repeat(220);
-        for drawn in [
-            format!("<table><tr>{cells}</tr></table>"),
-            "<svg><path d=\"M0 0h7v7H0z\"/></svg>".to_owned(),
-        ] {
-            let mail = laravel::mail::Message::new()
-                .subject("Your sign-in")
-                .text("Scan this to sign in")
-                .html(&drawn);
-            laravel::mail::to("ada@example.test").send(mail).await?;
-            assert_eq!(world.arrived().last().unwrap().html, drawn, "it goes as it is");
-            let kept: Vec<String> = db::table("mailer_contents").pluck("html").await?;
-            assert!(
-                kept.iter().all(|one| !one.contains("bgcolor") && !one.contains("M0")),
-                "{kept:?}"
+        let path = format!("{LOG}/{id}/card");
+        let piece = &letter[..40];
+        let mut answers = vec![
+            browser.page(LOG).await.to_string(),
+            browser.page(&path).await.to_string(),
+            browser.page(&format!("{LOG}?s=parcel-unseen")).await.to_string(),
+        ];
+        for search in [piece, "parcel-unseen", "On%20its%20way"] {
+            assert_eq!(
+                list(&mut browser, &format!("{LOG}?s={search}")).await.len(),
+                0,
+                "{search}"
             );
-            let path = format!("{LOG}/{}/card", entries().await?[0].id);
-            browser.press(&path, "again", json!({})).await.assert_status(422);
+        }
+        answers.push(browser.press(&path, "again", json!({})).await.json().to_string());
+        answers.push(browser.press(&path, "again", json!({})).await.json().to_string());
+        assert_eq!(world.arrived().len(), 2, "it was sent again once");
+        answers.extend(logged(""));
+        for answer in answers {
+            assert!(!answer.contains(piece), "{answer}");
+            assert!(
+                !answer.contains("parcel-unseen") || answer.contains("s=parcel-unseen"),
+                "{answer}"
+            );
         }
 
         Ok(())
     })
     .await
+}
+
+/// The key was changed, somebody wrote in the row, or it is something else that was encrypted here.
+#[laravel::test]
+async fn a_letter_that_cannot_be_opened_is_not_sent_and_says_so() -> laravel::Result<()> {
+    const OTHER: &str = "base64:b3RoZXIga2V5IG90aGVyIGtleSBvdGhlciBrZXkgISE=";
+    keep_the_log();
+    let world = World::default();
+    let app = apart(&world, "letters", |app| app).await;
+    let (ada, id) = app
+        .scope(async || {
+            let ada = account("Ada", "administrator").await?;
+            choose(Some(loft("Coop").await?), None).await?;
+            settings(values! { keeps_content: true }).await?;
+            laravel::mail::to(["ada@example.test", "bo@example.test"])
+                .send(note("A parcel"))
+                .await?;
+
+            Ok::<_, laravel::Error>((ada, entries().await?[0].id))
+        })
+        .await?;
+    let path = format!("{LOG}/{id}/card");
+    let key = app.scope(async || laravel::config().app.key.clone().unwrap()).await;
+    let other = another(&world, "letters", |app| app.with_env("APP_KEY", OTHER));
+    let mut there = Browser::of(&other, &ada).await;
+    let page = there.page(&path).await.to_string();
+    assert!(page.contains("The text of A parcel."), "{page}");
+    world.arrived();
+    let answer = there.press(&path, "again", json!({})).await;
+    answer.assert_status(422);
+    assert!(
+        answer.json().to_string().contains("can't be opened"),
+        "{}",
+        answer.json()
+    );
+
+    app.scope(async || {
+        let mut browser = Browser::of(&app, &ada).await;
+        let whole: String = db::table("mailer_contents").value("letter").await?.unwrap();
+        let turned: String = whole.chars().rev().collect();
+        for (letter, why) in [
+            (Some(turned), "can't be opened"),
+            (Some(whole[..whole.len() / 2].to_owned()), "can't be opened"),
+            (Some(String::new()), "can't be opened"),
+            (
+                Some(laravel::crypt::encrypt(json!({ "secrets": {} }))?),
+                "can't be opened",
+            ),
+            (None, "wasn't kept"),
+        ] {
+            db::table("mailer_contents").update(values! { letter: letter }).await?;
+            let page = browser.page(&path).await.to_string();
+            assert!(page.contains("The text of A parcel."), "{page}");
+            let answer = browser.press(&path, "again", json!({})).await;
+            answer.assert_status(422);
+            assert!(answer.json().to_string().contains(why), "{}", answer.json());
+        }
+        assert_eq!(world.arrived().len(), 0);
+        assert_eq!(
+            (
+                rows("mailer_log").await?,
+                logged("letter that was kept of an email").len()
+            ),
+            (1, 5)
+        );
+
+        // None of these counts as sent, so the right one goes at once.
+        db::table("mailer_contents")
+            .update(values! { letter: Some(whole) })
+            .await?;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    let later = another(&world, "letters", |app| {
+        app.with_env("APP_KEY", OTHER).with_env("APP_PREVIOUS_KEYS", &key)
+    });
+    let mut browser = Browser::of(&later, &ada).await;
+    browser.press(&path, "again", json!({})).await.assert_ok();
+    assert_eq!(world.arrived()[0].to, ["ada@example.test", "bo@example.test"]);
+
+    Ok(())
 }
 
 #[laravel::test]

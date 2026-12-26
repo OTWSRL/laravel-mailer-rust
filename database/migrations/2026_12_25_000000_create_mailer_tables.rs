@@ -99,10 +99,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .create("mailer_contents", |table| {
             table.charset("utf8mb4");
             table.big_integer("log_id").primary();
-            // Who it is from and to, its headers, as JSON.
-            table.long_text("envelope");
-            table.long_text("html").nullable();
-            table.long_text("text").nullable();
+            // What the log shows of it, as JSON.
+            table.long_text("shown");
+            // The mail itself, encrypted with the application's key, to be sent again.
+            table.long_text("letter").nullable();
             // Its size in bytes. All of them together have a bound, and an index of these alone is
             // read to know the sum.
             table.big_integer("weight").default(0);

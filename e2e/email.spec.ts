@@ -193,14 +193,9 @@ test('the log keeps who and whether, and what mails say once that is switched on
     );
     await page.goto('/admin/email-log');
     await page.getByRole('link', { name: subject }).click();
-    // A stranger's page is drawn for whoever asks for it.
+    // Its words, and nothing else of a stranger's page.
+    await expect(page.getByRole('group', { name: 'The words of the email' })).toHaveText('Autumn Twelve new books. Look');
     await expect(page.locator('iframe')).toHaveCount(0);
-    await page.getByRole('button', { name: 'Show it as a page' }).click();
-    const frame = page.frameLocator('iframe');
-    await expect(frame.getByRole('heading', { name: 'Autumn' })).toBeVisible();
-    await expect(page).not.toHaveTitle(/taken/);
-    await page.getByRole('button', { name: 'Show its HTML' }).click();
-    await expect(page.getByRole('group', { name: 'The email as HTML' })).toContainText('<p style="color:#a03000">Twelve new <b>books</b>');
 
     await page.getByRole('button', { name: 'Send again' }).click();
     await agree(page);
@@ -208,10 +203,6 @@ test('the log keeps who and whether, and what mails say once that is switched on
     const both = taken(subject);
     expect(both).toHaveLength(2);
     expect(both[1]!.to).toEqual(['office@example.test', 'copy@example.test']);
-    // The mail's picture wasn't fetched: whoever sent it isn't told that it was read. What the browser says is that it
-    // held the frame to that, and to running nothing.
-    const said = heard.splice(0);
-    expect(said.filter((one) => !/Content.Security.Policy|Refused to|sandboxed/i.test(one))).toEqual([]);
 });
 
 test('a private mail keeps neither its subject nor its text', async ({ page }) => {

@@ -42,7 +42,8 @@ cargo run -- admin:install    # the capabilities manage_mail and read_mail_log, 
 ```
 
 - **`APP_KEY` has to be set.** The passwords and keys of connections are encrypted with it. When it changes, put the old one
-  into `APP_PREVIOUS_KEYS`. Without that they have to be typed again, and until then those connections send nothing.
+  into `APP_PREVIOUS_KEYS`. Without that they have to be typed again, and until then those connections send nothing. An
+  email that is kept in the log can't be sent again then.
 - **An application that writes its whole mail section itself** (a function marked `#[config::section]` that returns a
   `Mail`) puts it in the place of what this package did, and one that sets the mail up in `with_config` may do it after this
   package. The log says so at each start. Add one line, as the last that touches the mail:
@@ -286,11 +287,19 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   list, on an entry's page, in a search. Either may hold a code or a link that lets its reader in, and nobody can tell
   which by looking. Everybody else who may read the log sees "Email 123" in the subject's place, and a search of theirs
   looks in the addresses alone.
-- **What emails say isn't kept** until somebody switches it on. Files are never kept. An email that had files can't be
-  sent again, nor one that another package gave its mailer instructions with (a transport option). An email over 200 kB,
-  or to more than a hundred people, is logged without its text. Switching it off takes what was kept from everybody's
-  sight at once and deletes it in the background. All of it together takes 500 MB at most (`MAILER_CONTENTS_MB`): past
-  that the clean-up deletes what the oldest emails said, and their entries stay.
+- **What emails say isn't kept** until somebody switches it on. Then the log has two things of an email:
+  - **Its words, to be read.** Of an email in HTML they are what stands there as text, line by line, with the descriptions of
+    its pictures. How it looked, its addresses and where its links lead aren't shown, and neither is its HTML. So these need
+    not be the words that somebody saw who got it: a style can hide some.
+  - **The email itself, to be sent again,** encrypted with `APP_KEY`. It is shown to nobody, and "Send again" alone opens it,
+    for the people it went to. When it can't be opened, that says so and sends nothing.
+- **Files are never kept.** An email that had files can't be sent again, nor one that another package gave its mailer
+  instructions with (a transport option), and only the words of these are kept. An email that takes more than 200 kB in the
+  log, or that went to more than a hundred people, is logged without its words. Encrypted it is longer by three quarters, so
+  that is one of about 100 kB in HTML, or of 70 kB in plain text.
+- **Switching it off** takes what was kept from everybody's sight at once and deletes it in the background. All of it together
+  takes 500 MB at most as it is stored (`MAILER_CONTENTS_MB`): past that the clean-up deletes what the oldest emails said,
+  and their entries stay.
 - **A private mail keeps neither its subject nor its text,** only who, when and whether it went. Whoever sends a code or
   a link that opens an account marks the mail, in an application as in a package:
 
@@ -309,12 +318,14 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   counts as one that lets its reader in. So harmless mails aren't kept either: one with a parcel's or an order's number of
   six digits or more in a link, a video's link, a link with `utm_content=button-1a`, or one to
   `/activate-your-offer/winter`. What a button of a form in a mail sends along counts as a link.
-- **Files aren't kept,** and neither are the pictures that a mail holds itself: one of them may be the square of dots that
-  signs somebody in. That is so whether it is a picture (`data:image/…`), a drawing (`<svg>`) or a pattern of small coloured
-  cells or of block letters. The entry says so, and such a mail isn't sent again.
-- **That wall has holes:** in the text of a mail that nobody marked, "Your code is 123456" is kept where keeping is switched
-  on, and so is a link whose secret looks like a word or a short number, `/go/kqzvxjwbplmr`, `myapp:kqzvxjwbpl` or `?k=48213`, and a
-  picture that is drawn in still another way. People who manage users can read it. Look at what your packages send, and ask their authors for the mark.
+- **A picture that an email holds itself** (`data:image/…`) is such a long run of letters, so that email isn't kept either.
+  Nor is a text with more than a hundred letters that are blocks or dots: they may be the square of dots that signs its
+  reader in.
+- **That wall has holes.** In a mail that nobody marked these are kept where keeping is switched on, and people who manage
+  users can read them: "Your code is 123456"; a link whose secret looks like a word or a short number, `/go/kqzvxjwbplmr`,
+  `myapp:kqzvxjwbpl` or `?k=48213`; an address of which one half stands in the next line or the next cell; and a square of dots
+  that is written with other letters, `##` say. One that is drawn with coloured cells or as a drawing is in the
+  encrypted email and not among the words. Look at what your packages send, and ask their authors for the mark.
 - **At a browser that was left open nobody reads a subject or a text.** Whoever manages users is shown them for fifteen
   minutes after they typed their password, as with the admin's own form of a user, and presses "Show" and types it again
   after that. `ADMIN_CONFIRM_PASSWORD=false` switches off both questions.
@@ -339,9 +350,6 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   its id, and says so again when it was never written. It names a mail, too, that was on its way when the application was
   ended: whoever stops one waits `SERVER_SHUTDOWN_TIMEOUT` for it, twenty seconds unless the application says another
   number, and an email can take fifty.
-- **What an email says in HTML** is there as a plain page, behind a button, and as the HTML it is, behind another: words,
-  headings, lists, tables and where the links lead, without colours, pictures and the rest of its looks. Nothing in it
-  runs or is fetched, and no link in it leads anywhere.
 - **Searching a large log is work for the whole database,** and so is a page more than a thousand emails back. Each copy of
   the application does two of these at once, and one at once for the same person. Of all other pages of the log it reads
   three at once, since each counts the emails there are. The others wait up to ten seconds for their turn, ten of one person
@@ -516,7 +524,7 @@ Eight tables:
 | `mailer_connections` | Passwords and keys encrypted with `APP_KEY`, together with what they were typed for |
 | `mailer_settings` | One row |
 | `mailer_log` | The entries, for the days in the settings |
-| `mailer_contents` | What emails said, where that is kept |
+| `mailer_contents` | What emails said, where that is kept: their words, and the email encrypted with `APP_KEY` |
 | `mailer_presses` | Who sent a test email, sent one again or deleted from the log, for the limits, until the first clean-up after two hours |
 | `mailer_managers` | The addresses of those who manage users, and for a month of those who did |
 | `mailer_changes` | Who changed where mail goes, and the connections before it, with their encrypted keys, until a day after everybody was told: five days at most |
