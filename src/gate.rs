@@ -145,8 +145,8 @@ enum Meanwhile {
     Next(Instant),
     /// The next one, once an awaited mail has asked again: what the service takes next is for that one.
     AfterACode,
-    /// This one is asking.
-    This(u64),
+    /// This one is asking, since then. While it has no answer for as long as a rest takes, the next one asks as well.
+    This(u64, Instant),
 }
 
 /// The mails of one kind.
@@ -312,6 +312,7 @@ impl Queue {
         let rest = self.rests.as_mut().filter(|rest| rest.until > now);
         let but = match &rest {
             Some(rest) if matches!(rest.asks, Meanwhile::Next(from) if from <= now) => rest.began_with,
+            Some(rest) if matches!(rest.asks, Meanwhile::This(_, since) if since + REST <= now) => None,
             Some(_) => return None,
             None => None,
         };
@@ -325,7 +326,7 @@ impl Queue {
         }?;
         self.was_private = is_private;
         if let Some(rest) = rest {
-            rest.asks = Meanwhile::This(next.number);
+            rest.asks = Meanwhile::This(next.number, now);
         }
 
         Some(next)
@@ -344,13 +345,13 @@ impl Queue {
         let until = now + REST;
         let is_asked_meanwhile = if let Some(rest) = self.rests.as_mut().filter(|rest| rest.until > now) {
             rest.until = until;
-            if rest.asks == Meanwhile::This(number) {
+            if matches!(rest.asks, Meanwhile::This(asking, _) if asking == number) {
                 rest.began_with = None;
                 rest.asks = Meanwhile::Next(now + PAUSE);
 
                 false
             } else {
-                is_awaited && !matches!(rest.asks, Meanwhile::This(_))
+                is_awaited && !matches!(rest.asks, Meanwhile::This(..))
             }
         } else {
             self.rests = Some(Rest {
@@ -381,7 +382,8 @@ impl Queue {
     }
 
     fn answered(&mut self, number: u64) {
-        self.rests.take_if(|rest| rest.asks == Meanwhile::This(number));
+        self.rests
+            .take_if(|rest| matches!(rest.asks, Meanwhile::This(asking, _) if asking == number));
         self.gone(number);
     }
 
@@ -389,7 +391,7 @@ impl Queue {
     fn gone(&mut self, number: u64) {
         let was_awaited = self.again.remove(&number);
         let is_asked = |rest: &Rest| match rest.asks {
-            Meanwhile::This(asking) => asking == number,
+            Meanwhile::This(asking, _) => asking == number,
             _ => was_awaited,
         };
         let is_asked = self.rests.as_ref().is_some_and(is_asked);
@@ -413,6 +415,7 @@ impl Queue {
 
         Some(match rest.asks {
             Meanwhile::Next(from) if from > now => from.min(rest.until),
+            Meanwhile::This(_, since) if since + REST > now => (since + REST).min(rest.until),
             _ => rest.until,
         })
     }
@@ -581,6 +584,28 @@ mod tests {
         );
         drop(under_way);
         assert!(gates.place(1, 1, an_order(), SOON).await.is_some());
+    }
+
+    /// It may have a large file, or a service that says nothing of it. Codes that are told no meanwhile have the others go
+    /// on resting.
+    #[tokio::test]
+    async fn one_that_asks_and_hears_nothing_holds_the_others_up_no_longer_than_a_rest() {
+        let gates = Gates::default();
+        let code = async || gates.place(1, 5, a_code(), SOON).await.unwrap().rest();
+        code().await;
+        let slow = gates.place(1, 5, an_order(), SOON).await.expect("it asks");
+        let next = async || gates.place(1, 5, an_order(), SOON).await;
+        for _ in 0..3 {
+            assert!(next().await.is_none(), "one asks for all");
+            tokio::time::sleep(REST / 4).await;
+            code().await;
+        }
+        tokio::time::sleep(REST / 4).await;
+        let second = next().await.expect("the next one asks as well");
+        assert!(next().await.is_none(), "one more, and not all of them");
+        second.is_answered();
+        assert!(next().await.is_some(), "it was no word about all");
+        drop(slow);
     }
 
     #[tokio::test]
