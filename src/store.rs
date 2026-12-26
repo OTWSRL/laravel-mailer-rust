@@ -36,6 +36,8 @@ pub(crate) struct Choices {
     pub(crate) keeps_content: bool,
     pub(crate) days: i64,
     pub(crate) cleared_to: i64,
+    /// Nothing that the mails up to this entry said is kept any more.
+    pub(crate) kept_after: i64,
 }
 
 /// How long an entry of the log is kept unless the settings say otherwise, in days.
@@ -56,6 +58,7 @@ impl Default for Choices {
             keeps_content: false,
             days: DAYS,
             cleared_to: 0,
+            kept_after: 0,
         }
     }
 }
@@ -232,6 +235,7 @@ struct Read {
     keeps_content: bool,
     days: i64,
     cleared_to: i64,
+    kept_after: i64,
     set_up: bool,
     owed: Option<i64>,
     id: Option<i64>,
@@ -241,7 +245,7 @@ struct Read {
     secrets: Option<String>,
 }
 
-const OURS: [&str; 12] = [
+const OURS: [&str; 13] = [
     "main_id",
     "backup_id",
     "from_address",
@@ -252,6 +256,7 @@ const OURS: [&str; 12] = [
     "keeps_content",
     "days",
     "cleared_to",
+    "kept_after",
     "set_up",
     "owed",
 ];
@@ -322,6 +327,7 @@ async fn read(also: Option<i64>) -> laravel::Result<Option<State>> {
             keeps_content: first.keeps_content,
             days: first.days,
             cleared_to: first.cleared_to,
+            kept_after: first.kept_after,
         },
         is_set_up: first.set_up,
         owed: first.owed,

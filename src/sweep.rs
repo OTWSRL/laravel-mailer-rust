@@ -142,10 +142,15 @@ pub(crate) async fn sweep() -> laravel::Result<u64> {
         .await?;
     let end = newest.unwrap_or(0).max(choices.cleared_to);
     let gone = stretches(end, col("id").le(choices.cleared_to) | col("created_at").lt(old)).await?;
+    // Whoever switched the keeping off meant what was there, too, and whoever switches it on meanwhile not what comes.
+    let up_to = if choices.keeps_content {
+        choices.kept_after
+    } else {
+        log::newest().await?.unwrap_or(0)
+    };
+    forget_contents(up_to).await?;
     if choices.keeps_content {
         lighten(config::most_kept()).await?;
-    } else {
-        forget_contents().await?;
     }
     // Last, for a mail server may keep it waiting.
     notice::tell_all().await?;
@@ -194,11 +199,11 @@ async fn next(table: &'static str, id: &'static str, done: i64) -> laravel::Resu
         .await
 }
 
-/// Deletes what every mail said. Whoever switched the keeping off meant what is there, too.
-async fn forget_contents() -> laravel::Result<()> {
+/// Deletes what the mails of the entries up to `end` said.
+async fn forget_contents(end: i64) -> laravel::Result<()> {
     let mut done = 0;
-    while let Some(from) = next(CONTENTS, "log_id", done).await? {
-        done = from + STRETCH - 1;
+    while let Some(from) = next(CONTENTS, "log_id", done).await?.filter(|from| *from <= end) {
+        done = end.min(from + STRETCH - 1);
         db::table(CONTENTS)
             .filter(col("log_id").between(from, done))
             .delete()

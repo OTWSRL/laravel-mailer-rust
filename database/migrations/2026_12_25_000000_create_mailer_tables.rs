@@ -44,6 +44,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             // The newest entry of the log that somebody deleted with all the others. Nobody is
             // shown one up to it, also while they are still being deleted.
             table.big_integer("cleared_to").default(0);
+            // The newest entry when keeping what mails say was switched on: whatever was kept before belongs to nobody
+            // any more, also when a clean-up was stopped before it came to it.
+            table.big_integer("kept_after").default(0);
             // Whether a connection was ever chosen. A site that never had one sends no mail, and some doors
             // open for that; one that had one and has none now is no new site.
             table.boolean("set_up").default(false);

@@ -7,6 +7,7 @@ use laravel::prelude::*;
 use otwdesign_admin::{AdminUser, Asks, Field, Group, Invalid, Person, SettingsScreen, Values, When};
 
 use super::{SETTINGS, quoted, standing};
+use crate::log;
 use crate::names::MANAGE_MAIL;
 use crate::notice;
 use crate::service::{Mailer, in_a_line};
@@ -156,6 +157,11 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
         if before.is_lost {
             store::put_back().await?;
         }
+        // What was kept until it was switched off stays deleted, whether or not the clean-up came to it.
+        let kept_after = match new.keeps_content && !before.choices.keeps_content {
+            true => log::newest().await?.unwrap_or(0),
+            false => new.kept_after,
+        };
         let written = store::settings_row()
             .update(values! {
                 main_id: new.main,
@@ -166,6 +172,7 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
                 stopped: new.stopped,
                 keeps_log: new.keeps_log,
                 keeps_content: new.keeps_content,
+                kept_after: kept_after,
                 days: new.days,
                 set_up: before.was_set_up() || new.main.is_some(),
                 changed_at: now(),
@@ -273,6 +280,7 @@ fn read(values: &Values, held: &Choices) -> Result<Choices, Invalid> {
         keeps_content: ticked(KEEPS_CONTENT, held.keeps_content),
         days,
         cleared_to: held.cleared_to,
+        kept_after: held.kept_after,
     })
 }
 

@@ -1410,6 +1410,25 @@ async fn nothing_kept_is_shown_or_sent_while_nothing_is_to_be_kept() -> laravel:
         assert!(answer.text().contains("wasn't kept"), "{}", answer.text());
         assert!(world.arrived().is_empty());
 
+        // The clean-up was stopped before it came to it, and somebody switches it on again.
+        let before = rows("mailer_contents").await?;
+        assert!(before > 0);
+        browser.save(SETTINGS, PASSWORD, &[("keeps_content", "1")]).await;
+        assert_eq!(said(browser.last()), "");
+        assert_eq!(rows("mailer_contents").await?, before);
+        let page = browser.page(&path).await.to_string();
+        assert!(
+            !page.contains("The invoice") && page.contains("isn't there to be read any more"),
+            "{page}"
+        );
+        browser.press(&path, "again", json!({})).await.assert_status(422);
+        laravel::mail::to("bo@example.test").send(note("The reminder")).await?;
+        app.command("mailer:clean").await.assert_successful();
+        assert_eq!(rows("mailer_contents").await?, 1);
+        let newest = entries().await?.last().expect("an entry").id;
+        let page = browser.page(&format!("{LOG}/{newest}/card")).await.to_string();
+        assert!(page.contains("The reminder") && page.contains("Send again"), "{page}");
+
         Ok(())
     })
     .await
@@ -1653,6 +1672,10 @@ async fn a_letter_that_cannot_be_opened_is_not_sent_and_says_so() -> laravel::Re
         let mut browser = Browser::of(&app, &ada).await;
         let whole: String = db::table("mailer_contents").value("letter").await?.unwrap();
         let turned: String = whole.chars().rev().collect();
+        let mut letter: Value = laravel::crypt::decrypt(&whole)?;
+        assert_eq!(letter["subject"], "A parcel");
+        letter["mail"] = "another".into();
+        let strange = laravel::crypt::encrypt(letter)?;
         for (letter, why) in [
             (Some(turned), "can't be opened"),
             (Some(whole[..whole.len() / 2].to_owned()), "can't be opened"),
@@ -1661,6 +1684,8 @@ async fn a_letter_that_cannot_be_opened_is_not_sent_and_says_so() -> laravel::Re
                 Some(laravel::crypt::encrypt(json!({ "secrets": {} }))?),
                 "can't be opened",
             ),
+            // Whoever writes in the database lays another mail's letter beside this one's words.
+            (Some(strange), "can't be opened"),
             (None, "wasn't kept"),
         ] {
             db::table("mailer_contents").update(values! { letter: letter }).await?;
@@ -1676,7 +1701,7 @@ async fn a_letter_that_cannot_be_opened_is_not_sent_and_says_so() -> laravel::Re
                 rows("mailer_log").await?,
                 logged("letter that was kept of an email").len()
             ),
-            (1, 5)
+            (1, 6)
         );
 
         // None of these counts as sent, so the right one goes at once.

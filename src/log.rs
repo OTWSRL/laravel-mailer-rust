@@ -195,6 +195,8 @@ impl Outcome {
 /// A mail as it is sent again.
 #[derive(Serialize, Deserialize)]
 struct Letter {
+    /// The number of the mail it is of, as its entry has it.
+    mail: String,
     from: Address,
     reply_to: Vec<Address>,
     to: Vec<Address>,
@@ -520,7 +522,7 @@ impl Entry {
             .then(|| cleaned(&token::without_codes(&in_a_line(&subject))));
 
         Self {
-            mail: email.id().chars().take(64).collect(),
+            mail: number(email),
             written: RestOf::first(email),
             to_address: first,
             others: (!lines.is_empty()).then_some(lines),
@@ -686,6 +688,11 @@ async fn only_while_kept(id: i64) -> laravel::Result<()> {
     Ok(())
 }
 
+/// The number of a mail, as its entry has it.
+fn number(email: &Email) -> String {
+    email.id().chars().take(64).collect()
+}
+
 /// The host this site is reached at: its own links are read by what follows it.
 fn own_host() -> String {
     let url = &laravel::config().app.url;
@@ -755,6 +762,7 @@ fn kept(email: &Email, words: String) -> laravel::Result<Kept> {
     let letter = match lacks {
         Some(_) => None,
         None => Some(crypt::encrypt(Letter {
+            mail: number(email),
             from: email.from().clone(),
             reply_to: email.reply_to().to_vec(),
             to: email.to().to_vec(),
@@ -871,7 +879,8 @@ pub(crate) async fn find(choices: &Choices, id: i64, sight: Sight) -> laravel::R
 /// The `part` of what was kept of the mail of `entry`, when it is to be kept still: what is on its way out after the
 /// settings changed is nobody's any more.
 async fn part_of(part: &'static str, choices: &Choices, entry: &Logged) -> laravel::Result<Option<String>> {
-    if !choices.keeps_content || Content::of(&entry.content) != Content::Kept {
+    let is_kept = choices.keeps_content && entry.id > choices.kept_after;
+    if !is_kept || Content::of(&entry.content) != Content::Kept {
         return Ok(None);
     }
     let read: Option<Option<String>> = db::table(CONTENTS)
@@ -939,11 +948,17 @@ pub(crate) async fn again(
         let lacks = shown.and_then(|shown| shown.lacks);
         return Ok(Err(lacks.map_or(Not::Kept, Not::Whole)));
     };
-    let Ok(letter) = crypt::decrypt::<Letter>(&letter) else {
+    let mail: Option<String> = db::table(LOG).filter(col("id").eq(entry.id)).value("mail").await?;
+    // The key opens every letter, and the row says only whose it lies with.
+    let letter = crypt::decrypt::<Letter>(&letter)
+        .ok()
+        .filter(|letter| Some(&letter.mail) == mail.as_ref());
+    let Some(letter) = letter else {
         // The error may say something of what was in it.
         tracing::warn!(
             entry = entry.id,
-            "Email: the letter that was kept of an email in the log can't be opened with the application's key"
+            "Email: the letter that was kept of an email in the log can't be opened with the application's key, or it is \
+             another email's"
         );
         return Ok(Err(Not::Open));
     };
