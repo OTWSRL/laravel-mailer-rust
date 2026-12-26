@@ -404,7 +404,9 @@ pub(crate) fn is_drawn(text: &str) -> bool {
 /// `text` without the letters that nobody sees: they part a word for a program and for no reader.
 pub(crate) fn seen(text: &str) -> Cow<'_, str> {
     let is_seen = |letter: char| is_shown(letter) || letter.is_whitespace();
-    if text.chars().all(is_seen) {
+    // Of most mails the bytes say it in a tenth of the time.
+    let is_ordinary = |byte: u8| byte.is_ascii_graphic() || byte.is_ascii_whitespace();
+    if text.bytes().all(is_ordinary) || text.chars().all(is_seen) {
         return Cow::Borrowed(text);
     }
 
