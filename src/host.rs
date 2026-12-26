@@ -566,9 +566,13 @@ mod tests {
         assert!(!UNDER_WAY.lock().unwrap().contains_key(name));
     }
 
+    /// For a test that takes all places for strange names, which are there once in a process.
+    static ALL_PLACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// An address in figures leads to itself, and nobody is asked for it.
     #[tokio::test]
     async fn names_that_come_with_mails_have_a_few_places_that_nobody_else_needs() {
+        let _mine = ALL_PLACES.lock().await;
         let resolve = async |names: Names| names.resolve("1.1.1.1".parse().unwrap()).await.is_ok();
         assert!(resolve(Names::Strange).await);
         let places = u32::try_from(MOST_STRANGE).unwrap();
@@ -617,6 +621,7 @@ mod tests {
             found.err().map(|error| error.to_string())
         };
         let inside = Inside::read("127.0.0.8:80").unwrap();
+        let _mine = ALL_PLACES.lock().await;
         let held = Arc::clone(&STRANGE)
             .acquire_many_owned(u32::try_from(MOST_STRANGE).unwrap())
             .await
