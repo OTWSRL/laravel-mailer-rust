@@ -138,6 +138,35 @@ async fn one_hidden_recipient_who_is_turned_down_holds_up_no_other() -> laravel:
     .await
 }
 
+/// Coop is down after the first address. Barn takes the mail for everybody.
+fn down_after_one(settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+    let all: Vec<&Address> = letter.recipients().collect();
+    if settings.get("loft") == "Coop" {
+        letter.left_out(all[0], &Failure::not_now("Coop broke off at this address."));
+        return Err(Failure::not_now("Coop is down."));
+    }
+    carried().to.push(names(&all));
+
+    Ok(SentMessage::default())
+}
+
+/// What went wrong at an address may go wrong there again, and then the others have the mail already.
+#[laravel::test]
+async fn the_next_connection_is_asked_last_about_whoever_was_turned_down() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    world.state().answer = Some(down_after_one);
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), Some(loft("Barn").await?)).await?;
+        mail::to(list(2)).cc("02@example.test").send(note("News")).await?;
+        assert_eq!(brought(), [["01@example.test", "02@example.test", "00@example.test"]]);
+
+        Ok(())
+    })
+    .await
+}
+
 /// Two for a call, and it ends the call at the third.
 fn two_at_a_time(_: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
     let all: Vec<&Address> = letter.recipients().collect();
