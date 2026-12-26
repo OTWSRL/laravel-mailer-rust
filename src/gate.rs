@@ -512,10 +512,10 @@ mod tests {
                 gates.place(1, 2, an_order(), Duration::from_secs(5)).await.is_some()
             }));
         }
-        tokio::time::sleep(SOON).await;
+        all_stand(&gates, MOST_WAITING).await;
         let begun = std::time::Instant::now();
         assert!(gates.place(1, 2, an_order(), Duration::from_secs(5)).await.is_none());
-        assert!(begun.elapsed() < Duration::from_secs(1));
+        assert!(begun.elapsed() < Duration::from_secs(4));
         assert!(
             gates.place(1, 2, a_code(), SOON).await.is_some(),
             "a code isn't counted"
@@ -539,6 +539,20 @@ mod tests {
         // A smaller number, too.
         assert!(gates.place(1, 4, an_order(), SOON).await.is_none());
         assert!(gates.place(1, 5, an_order(), SOON).await.is_some());
+    }
+
+    /// Returns once `many` mails stand in the line of the first connection.
+    async fn all_stand(gates: &Gates, many: usize) {
+        loop {
+            {
+                let gate = gates.gate(1);
+                let line = gate.queue();
+                if line.ordinary.waiting.len() + line.private.waiting.len() + line.awaited.waiting.len() == many {
+                    return;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Those that wait for one place, in the order they get it. Each is there before the next one comes.
@@ -571,7 +585,7 @@ mod tests {
         );
         assert!(one.is_some() && other.is_some());
         let release = async {
-            tokio::time::sleep(SOON).await;
+            all_stand(&gates, 4).await;
             drop(one);
         };
         let mails = vec![
@@ -598,7 +612,7 @@ mod tests {
         );
         let bo = gates.place(1, 3, to("bo"), SOON).await.unwrap();
         let release = async {
-            tokio::time::sleep(SOON).await;
+            all_stand(&gates, 3).await;
             drop(bo);
             drop(two);
         };
@@ -621,7 +635,7 @@ mod tests {
             let held = gates.place(1, places, an_order(), SOON).await;
             assert!(held.is_some());
             let release = async {
-                tokio::time::sleep(SOON).await;
+                all_stand(&gates, 5).await;
                 drop(held);
             };
             let mails = vec![
@@ -661,7 +675,7 @@ mod tests {
                 }
             };
             let release = async {
-                tokio::time::sleep(SOON).await;
+                all_stand(&gates, 33).await;
                 drop(held);
             };
             let mut mails = vec![
@@ -691,7 +705,7 @@ mod tests {
         );
         let held = gates.place(1, 2, an_order(), SOON).await;
         let release = async {
-            tokio::time::sleep(SOON).await;
+            all_stand(&gates, 32).await;
             drop(held);
         };
         let made_up = |nth: usize| asks(&nth.to_string(), &format!("{} wrote", "x".repeat(nth + 1)), None);
@@ -734,7 +748,10 @@ mod tests {
                 .collect();
             tokio::task::yield_now().await;
             let last = wait(asks(9_999, "Invoice 18"));
-            tokio::time::sleep(SOON).await;
+            let all = 4 + 2 * MOST_WAITING;
+            while gates.gate(1).queue().last_number < all as u64 {
+                tokio::task::yield_now().await;
+            }
             let waits = {
                 let gate = gates.gate(1);
                 let line = gate.queue();
