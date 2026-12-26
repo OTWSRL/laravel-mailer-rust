@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use laravel::mail::{Address, SentMessage};
+use laravel::mail::SentMessage;
 use otwdesign_admin::Field;
 use serde_json::{Map, Value, json};
 
@@ -83,10 +83,11 @@ impl Service for Postmark {
             .split([' ', ',', ':'])
             .map(|word| word.trim_end_matches('.'))
             .collect();
-        for address in letter.recipients().map(Address::email) {
-            if named.contains(&address.to_lowercase().as_str()) {
+        for address in letter.recipients() {
+            if named.contains(&address.email().to_lowercase().as_str()) {
+                // Its reader complained, or there is no such mailbox any more. The backup had better not go on.
                 let why = "Postmark delivers nothing to this address, which it has marked as inactive.";
-                letter.left_out(address, &Failure::not_now(why));
+                letter.left_out(address, &Failure::refused(why));
             }
         }
 

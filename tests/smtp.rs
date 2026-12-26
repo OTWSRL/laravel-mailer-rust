@@ -10,6 +10,8 @@ use common::post_office::{Encryption, PostOffice};
 use common::*;
 use laravel::db::values;
 use laravel::mail::{self, Attachment, Message};
+use otwdesign_admin::RegistersAdmin;
+use otwdesign_admin::mail::{Line, Private};
 use serde_json::json;
 use tokio::time::sleep;
 
@@ -278,7 +280,7 @@ async fn each_answer_of_a_server_means_what_it_means() -> laravel::Result<()> {
         let began = Instant::now();
         let why = send("Hello").await.unwrap_err().to_string();
         // Twelve, less what the mail took to get there.
-        assert!(why.contains("didn't answer in 1"), "{why}");
+        assert!(why.contains("wasn't done after 1"), "{why}");
         assert!((11..14).contains(&began.elapsed().as_secs()));
 
         Ok(())
@@ -527,6 +529,76 @@ async fn an_address_at_which_a_server_ends_the_call_is_left_to_the_end() -> lara
     .await
 }
 
+/// However many addresses of a list are wrong, whoever is there gets the mail, as long as there is time. What one server
+/// said of them the next is asked about last.
+#[laravel::test]
+async fn many_wrong_addresses_keep_a_mail_from_nobody() -> laravel::Result<()> {
+    let world = World::default();
+    let (office, other) = (PostOffice::open().await, PostOffice::open().await);
+    let app = with_offices(&world, [&office, &other]).create();
+    app.scope(async || {
+        let main = smtp(&office, json!({}), "").await?;
+        let backup = smtp_called("Other", &other, json!({}), "").await?;
+        choose(Some(main), None).await?;
+        for (most, wrong) in [(1, 14), (2, 25), (20, 210)] {
+            let gone: Vec<String> = (0..wrong).map(|nth| format!("gone{nth:03}@example.test")).collect();
+            for one in [&office, &other] {
+                let mut state = one.state();
+                (state.most_wrong, state.nobody) = (Some(most), gone.clone());
+            }
+            for to in [[some(2), gone.clone()].concat(), [gone.clone(), some(2)].concat()] {
+                mail::to(to).send(note("To a list")).await?;
+                assert_eq!(whom(&office), some(2), "{wrong} are gone, and it hangs up after {most}");
+                assert_eq!(entries().await?.pop().unwrap().status, "partly");
+            }
+        }
+
+        // At each of these both servers end the call. There are too many of them for one server's time.
+        choose(Some(main), Some(backup)).await?;
+        let strangers: Vec<&'static str> = (0..40).map(|nth| &*format!("s{nth:02}@example.test").leak()).collect();
+        for one in [&office, &other] {
+            let mut state = one.state();
+            (state.most_wrong, state.nobody) = (None, Vec::new());
+            state.ends_at = strangers
+                .iter()
+                .map(|one| (*one, "421 4.7.0 come back later\r\n"))
+                .collect();
+        }
+        let to = [strangers.iter().map(|one| (*one).to_owned()).collect(), some(2)].concat();
+        mail::to(to).send(note("To a list")).await?;
+        let mut had = [whom(&office), whom(&other)].concat();
+        had.sort();
+        assert_eq!(had, some(2));
+
+        Ok(())
+    })
+    .await
+}
+
+/// A server that takes the text for some and refuses it for others says nothing about their addresses.
+#[laravel::test]
+async fn a_text_that_a_server_refuses_for_some_goes_to_them_through_the_backup() -> laravel::Result<()> {
+    let world = World::default();
+    let (office, other) = (PostOffice::open().await, PostOffice::open().await);
+    let app = with_offices(&world, [&office, &other]).create();
+    app.scope(async || {
+        let main = smtp(&office, json!({}), "").await?;
+        let backup = smtp_called("Other", &other, json!({}), "").await?;
+        choose(Some(main), Some(backup)).await?;
+        {
+            let mut state = office.state();
+            (state.most, state.refuses_from) = (Some(2), Some((2, "554 5.6.0 spam")));
+        }
+        mail::to(some(9)).send(note("To a list")).await?;
+        assert_eq!((whom(&office), whom(&other)), (some(2), some(9)[2..].to_vec()));
+        let entry = entries().await?.pop().unwrap();
+        assert_eq!(entry.status, "sent", "{:?}", entry.problem);
+
+        Ok(())
+    })
+    .await
+}
+
 /// Whatever becomes of a server in the middle of a mail, the backup brings it to those who are still without it.
 #[laravel::test]
 async fn a_server_that_goes_away_in_the_middle_leaves_the_others_to_the_backup() -> laravel::Result<()> {
@@ -700,7 +772,7 @@ async fn a_server_that_is_away_is_called_at_longer_and_longer_intervals() -> lar
             .map(|two| (two[1] - two[0]).as_millis() as u64 / 500)
             .collect();
         // Half a second, one, two, four, eight, and no call after that.
-        assert_eq!(between, [1, 2, 4, 8, 16]);
+        assert_eq!(between, [0, 2, 4, 8, 16]);
 
         Ok(())
     })
@@ -762,6 +834,56 @@ async fn an_address_in_letters_the_server_takes_none_of_is_left_out() -> laravel
             .await
             .unwrap_err();
         assert!(laravel_queue::queue::delivery::refused(&error), "{error}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// The name of a line counts when the application said it at its start. Whatever words a visitor can have a page write
+/// there or into a subject, a page with a name waits for one of theirs.
+#[laravel::test]
+async fn a_line_whose_name_a_visitor_wrote_is_none() -> laravel::Result<()> {
+    /// Another package's own type of the name.
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct Own(String);
+    impl mail::TransportOption for Own {
+        const NAME: &'static str = "mail.line";
+    }
+
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office)
+        .with_services(|app| {
+            app.admin().mail_line("shop.orders");
+        })
+        .create();
+    app.scope(async || {
+        choose(Some(smtp(&office, json!({ "at_once": "3" }), "").await?), None).await?;
+        office.state().pace = Duration::from_millis(200);
+        let flood = |is_private: bool| {
+            for nth in 0..120 {
+                let message = note(&format!("{} wrote", "x".repeat(nth))).with(Own(format!("contact.{nth}")));
+                let message = if is_private { message.with(Private) } else { message };
+                laravel::task::spawn(async move { mail::to(format!("s{nth}@example.test")).send(message).await });
+            }
+        };
+        flood(true);
+        flood(false);
+        until(async || !office.taken().is_empty()).await;
+        for is_private in [true, false] {
+            for nth in 0..4 {
+                let order = note("Your order").with(Line::of("shop.orders"));
+                let order = if is_private { order.with(Private) } else { order };
+                let begun = Instant::now();
+                mail::to(format!("ada{nth}@example.test")).send(order).await?;
+                assert!(
+                    begun.elapsed() < Duration::from_secs(3),
+                    "{is_private}: {:?}",
+                    begun.elapsed()
+                );
+            }
+        }
 
         Ok(())
     })

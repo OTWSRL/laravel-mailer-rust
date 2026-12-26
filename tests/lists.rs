@@ -1,0 +1,496 @@
+//! A mail to several people: each address is a delivery of its own. Whoever has the mail isn't sent it again, and nobody
+//! else's address keeps it from the others.
+
+mod common;
+
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use common::post_office::PostOffice;
+use common::*;
+use laravel::db;
+use laravel::http::client::{self, response};
+use laravel::mail::{self, Address, Attachment, Message, SentMessage};
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use otwdesign_admin::mail::Private;
+use otwdesign_mailer::{Failure, Letter, Settings};
+use serde_json::{Value, json};
+
+/// What the services of a test brought, each time to whom, and which of their ways the test is at.
+struct Carried {
+    way: usize,
+    was_busy: bool,
+    to: Vec<Vec<String>>,
+    /// What the mails said, and where each of them stood.
+    said: Vec<(String, [usize; 3])>,
+}
+
+static CARRIED: Mutex<Carried> = Mutex::new(Carried {
+    way: 0,
+    was_busy: false,
+    to: Vec::new(),
+    said: Vec::new(),
+});
+
+/// The tests of this file share it, so each holds this while it runs.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn carried() -> MutexGuard<'static, Carried> {
+    CARRIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whom it brought the mail since the last question.
+fn brought() -> Vec<Vec<String>> {
+    std::mem::take(&mut carried().to)
+}
+
+fn names(addresses: &[&Address]) -> Vec<String> {
+    addresses.iter().map(|one| one.email().to_owned()).collect()
+}
+
+fn list(many: usize) -> Vec<String> {
+    (0..many).map(|nth| format!("{nth:02}@example.test")).collect()
+}
+
+const WAYS: [&str; 6] = ["refused", "not now", "left out", "nobody knows", "taken", "taken later"];
+
+/// Coop brings it to whoever may be seen and is tired then. Barn is asked for each hidden one alone, and doesn't take it
+/// to one of them.
+fn one_is_not_taken(settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+    letter.handing_over();
+    let all: Vec<&Address> = letter.recipients().collect();
+    if settings.get("loft") == "Coop" {
+        letter.went_to_all_but(letter.bcc());
+        carried().to.push(names(&all[..all.len() - letter.bcc().len()]));
+        return Err(Failure::not_now("The pigeons are tired."));
+    }
+    assert!(
+        all.len() == 1 && letter.to().len() == 1,
+        "hidden ones never see one another"
+    );
+    if all[0].email() == "02@example.test" {
+        let refused = Failure::refused("Barn refused the mail.").numbered("HTTP", 422);
+        let way = carried().way;
+        match WAYS[way] {
+            "refused" => return Err(refused),
+            "not now" => return Err(Failure::not_now("Barn can't take it now.").numbered("HTTP", 403)),
+            "nobody knows" => return Err(Failure::not_known("Barn failed.").numbered("HTTP", 500)),
+            "taken later" if !std::mem::replace(&mut carried().was_busy, true) => {
+                return Err(Failure::busy("Barn was asked too often.").numbered("HTTP", 429));
+            }
+            "left out" => {
+                letter.left_out(all[0], &refused);
+                return Ok(SentMessage::default());
+            }
+            _ => {}
+        }
+    }
+    carried().to.push(names(&all));
+
+    Ok(SentMessage::default())
+}
+
+/// What a service says of one hidden recipient says nothing of the next: each has a turn.
+#[laravel::test]
+async fn one_hidden_recipient_who_is_turned_down_holds_up_no_other() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    world.state().answer = Some(one_is_not_taken);
+    let app = with(&world).create();
+    app.scope(async || {
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        for (way, said) in WAYS.iter().enumerate() {
+            choose(Some(coop), Some(barn)).await?;
+            carried().way = way;
+            let is_taken = said.starts_with("taken");
+            mail::to("shop@example.test").bcc(list(6)).send(note("News")).await?;
+            let mut all = brought().concat();
+            all.sort();
+            let mut expected = [list(6), vec!["shop@example.test".to_owned()]].concat();
+            expected.retain(|one| one != "02@example.test" || is_taken);
+            assert_eq!(all, expected, "{said}");
+            let entry = entries().await?.pop().expect("an entry");
+            let problem = entry.problem.unwrap_or_default();
+            if is_taken {
+                assert_eq!(entry.status, "sent", "{problem}");
+            } else {
+                assert_eq!(entry.status, "partly", "{said}: {problem}");
+                assert!(
+                    problem.contains("Barn: Not to 02@example.test: Barn"),
+                    "{said}: {problem}"
+                );
+                assert_eq!(problem.matches("@example.test").count(), 1, "{said}: {problem}");
+            }
+
+            // A mail to hidden ones alone goes to each of them in the same way, from the first connection on.
+            choose(Some(barn), None).await?;
+            carried().was_busy = false;
+            mail::to(Vec::<String>::new()).bcc(list(6)).send(note("News")).await?;
+            let mut all = brought().concat();
+            all.sort();
+            expected.retain(|one| one != "shop@example.test");
+            assert_eq!(all, expected, "{said}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Two for a call, and it ends the call at the third.
+fn two_at_a_time(_: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
+    let all: Vec<&Address> = letter.recipients().collect();
+    let (two, others) = all.split_at(all.len().min(2));
+    letter.handing_over();
+    carried().to.push(names(two));
+    let files: Vec<(&str, &str)> = letter
+        .attachments()
+        .iter()
+        .map(|one| (one.file_name(), one.mime_type()))
+        .collect();
+    let is_private = matches!(letter.option::<Private>(), Ok(Some(_)));
+    carried().said.push((
+        format!(
+            "{} {:?} {} {:?} {:?} {:?} {files:?} {is_private}",
+            letter.from(),
+            letter.reply_to(),
+            letter.subject(),
+            letter.text(),
+            letter.html(),
+            letter.headers()
+        ),
+        [letter.to().len(), letter.cc().len(), letter.bcc().len()],
+    ));
+    letter.went_to_all_but(others.iter().copied());
+    if others.is_empty() {
+        return Ok(SentMessage::default());
+    }
+
+    Err(match carried().way {
+        0 => Failure::not_now("The pigeons are tired."),
+        1 => {
+            letter.handing_over();
+            Failure::not_known("The pigeons didn't come back.")
+        }
+        _ => Failure::refused("The pigeons want no more of this."),
+    })
+}
+
+/// Whoever stands on a mail twice, in whatever letters, has it once.
+#[laravel::test]
+async fn whoever_stands_on_a_mail_twice_has_it_once() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    world.state().answer = Some(two_at_a_time);
+    let app = with(&world).with_env("QUEUE_CONNECTION", "sync").create();
+    app.scope(async || {
+        carried().way = 0;
+        choose(Some(loft("Coop").await?), Some(loft("Barn").await?)).await?;
+        let twice = Address::new("ADA@example.test").with_name("Ada");
+        mail::to(["ada@example.test", "bo@bücher.test"])
+            .cc(vec![twice, Address::new("cy@example.test")])
+            .bcc(["bo@xn--bcher-kva.test", "Bo@Bücher.test", "cy@example.test"])
+            .send(note("News"))
+            .await?;
+        assert_eq!(
+            brought(),
+            [
+                vec!["ada@example.test", "bo@xn--bcher-kva.test"],
+                vec!["cy@example.test"]
+            ]
+        );
+        let entry = entries().await?.pop().expect("an entry");
+        assert_eq!(
+            (entry.status.as_str(), entry.problem.as_deref()),
+            ("sent", Some("Coop, after 2 had it: The pigeons are tired."))
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever is without a mail that others have gets it later, as a mail that says the same and is for them alone.
+#[laravel::test]
+async fn whoever_is_left_gets_the_mail_later_as_one_of_their_own() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    world.state().answer = Some(two_at_a_time);
+    let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
+    let works = async || {
+        for _ in 0..5 {
+            app.command("queue:work --stop-when-empty").await;
+            app.travel(2.minutes());
+        }
+    };
+    let sent = async || {
+        let message = Message::new()
+            .from(("shop@example.test", "The shop"))
+            .reply_to("answers@example.test")
+            .subject("News")
+            .text("words")
+            .html("<p>words</p>")
+            .header("X-Shop", "yes")
+            .attach(Attachment::from_bytes("a file", "file.txt"))
+            .with(Private);
+        mail::to("00@example.test")
+            .cc(["01@example.test", "02@example.test"])
+            .bcc(["03@example.test", "04@example.test"])
+            .send(message)
+            .await
+            .map(drop)
+    };
+    for (way, tries) in [("not now", 3), ("nobody knows", 1), ("refused", 1)].iter().enumerate() {
+        let (said, tries) = *tries;
+        app.scope(async || {
+            db::table("mailer_log").delete().await?;
+            carried().way = way;
+            carried().said.clear();
+            if way == 0 {
+                choose(Some(loft("Coop").await?), None).await?;
+            }
+            sent().await
+        })
+        .await?;
+        works().await;
+        app.scope(async || {
+            // Whoever may have it isn't sent it again, and whoever a service wants nothing for doesn't get it either.
+            assert_eq!(brought().concat(), list(if tries == 3 { 5 } else { 2 }), "{said}");
+            let all = entries().await?;
+            let status: Vec<&str> = all.iter().map(|one| one.status.as_str()).collect();
+            let problem = all[0].problem.clone().unwrap_or_default();
+            assert_eq!(
+                status,
+                if tries == 3 {
+                    vec!["partly", "partly", "sent"]
+                } else {
+                    vec!["partly"]
+                },
+                "{said}"
+            );
+            assert_eq!(
+                problem.contains("waits in the queue for 3 of them"),
+                tries == 3,
+                "{said}: {problem}"
+            );
+            for left in &list(5)[2..] {
+                assert!(problem.contains(left), "{said}: {problem}");
+            }
+            assert_eq!((rows("jobs").await?, rows("failed_jobs").await?), (0, 0), "{said}");
+            if tries == 3 {
+                let (texts, stood): (Vec<String>, Vec<[usize; 3]>) = carried().said.drain(..).unzip();
+                assert!(texts.iter().all(|text| *text == texts[0]), "{texts:?}");
+                assert!(
+                    texts[0].contains("X-Shop") && texts[0].ends_with("true"),
+                    "{}",
+                    texts[0]
+                );
+                // As the services are given them: of the hidden ones each is alone.
+                assert_eq!(stood, [[1, 2, 2], [1, 0, 2], [1, 0, 0]]);
+            }
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Without a queue that somebody works through, the email log names whoever is left, and that is all.
+#[laravel::test]
+async fn where_mails_go_at_once_nobody_waits_for_a_second_try() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    world.state().answer = Some(two_at_a_time);
+    let app = with(&world).with_env("QUEUE_CONNECTION", "sync").create();
+    app.scope(async || {
+        carried().way = 0;
+        choose(Some(loft("Coop").await?), None).await?;
+        mail::to(list(4)).send(note("News")).await?;
+        assert_eq!(brought(), [&list(4)[..2]]);
+        let entry = entries().await?.pop().expect("an entry");
+        assert_eq!(
+            entry.problem.as_deref(),
+            Some("Coop: Not to 02@example.test, 03@example.test: The pigeons are tired.")
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// A key against sending twice belongs to one request. Resend answers with a no to another one that has the same.
+#[laravel::test]
+async fn each_of_a_mails_requests_has_a_key_of_its_own() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    static KNOWN: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+    let world = World::default();
+    let office = PostOffice::open().await;
+    let app = with_office(&world, &office)
+        .with_env("QUEUE_CONNECTION", "database")
+        .create();
+    let resend = |fails: usize| {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        client::fake().with("https://api.resend.com/emails", move |request: &client::Request| {
+            let key = request.header("Idempotency-Key").unwrap_or_default().to_owned();
+            let body: Value = serde_json::from_slice(request.body()).unwrap();
+            if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < fails {
+                return response().status(502);
+            }
+            let mut known = KNOWN.lock().unwrap();
+            match known.iter().find(|(before, _)| *before == key) {
+                Some((_, before)) if *before != body => response().status(409).json(json!({ "statusCode": 409 })),
+                Some(_) => response().json(json!({ "id": "r-1" })),
+                None => {
+                    known.push((key, body));
+                    response().json(json!({ "id": "r-1" }))
+                }
+            }
+        })
+    };
+    app.scope(async || {
+        let main = smtp(&office, json!({}), "").await?;
+        let backup = connection("Resend", "resend", json!({}), json!({ "key": "k3y-of-the-service" })).await?;
+
+        choose(Some(main), Some(backup)).await
+    })
+    .await?;
+    for hidden in [true, false] {
+        KNOWN.lock().unwrap().clear();
+        app.scope(async || {
+            {
+                let mut state = office.state();
+                state.calls = 0;
+                (state.most, state.in_a_call) = (Some(3), Some((3, "451 4.3.2 enough for today")));
+                state.calls_in_all = Some(1);
+            }
+            let _http = resend(0);
+            let to = mail::to("shop@example.test");
+            if hidden { to.bcc(list(8)) } else { to.cc(list(8)) }
+                .send(note("News"))
+                .await?;
+            let known = KNOWN.lock().unwrap().clone();
+            let to: Vec<Value> = known.iter().map(|(_, body)| body["to"].clone()).collect();
+            let expected = &list(8)[2..];
+            if hidden {
+                assert_eq!(to, expected.iter().map(|one| json!([one])).collect::<Vec<_>>());
+            } else {
+                assert_eq!(to, [json!(expected)]);
+            }
+            let entry = entries().await?.pop().expect("an entry");
+            assert_eq!(entry.status, "sent", "{:?}", entry.problem);
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    // It stays the same when the queue tries the same request again, and whatever a server before it did.
+    KNOWN.lock().unwrap().clear();
+    app.scope(async || {
+        office.state().calls_in_all = Some(0);
+        mail::to(list(3)).queue(note("News")).await
+    })
+    .await?;
+    let mut keys = Vec::new();
+    for fails in [9, 9, 0] {
+        app.scope(async || {
+            let http = resend(fails);
+            app.command("queue:work --stop-when-empty").await;
+            let asked = http.sent();
+            keys.extend(
+                asked
+                    .iter()
+                    .filter_map(|one| one.header("Idempotency-Key").map(str::to_owned)),
+            );
+        })
+        .await;
+        app.travel(2.minutes());
+    }
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert!(keys.iter().all(|key| *key == keys[0]), "{keys:?}");
+
+    Ok(())
+}
+
+/// Postmark has shut an address off after a complaint, or because nobody is there. The backup doesn't go on with it.
+#[laravel::test]
+async fn whom_postmark_has_shut_off_gets_nothing_from_the_backup() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let settings = json!({ "stream": "" });
+        let main = connection(
+            "Postmark",
+            "postmark",
+            settings,
+            json!({ "token": "k3y-of-the-service" }),
+        )
+        .await?;
+        choose(Some(main), Some(loft("Barn").await?)).await?;
+        let _http = client::fake().with(
+            "https://api.postmarkapp.com/email",
+            response().json(json!({
+                "ErrorCode": 0,
+                "Message": "Message OK, but will not deliver to these inactive addresses: bo@example.test.",
+                "MessageID": "p-1",
+            })),
+        );
+        mail::to(["ada@example.test", "bo@example.test"])
+            .send(note("Hello"))
+            .await?;
+        assert_eq!(world.arrived().len(), 0);
+        let entry = entries().await?.remove(0);
+        assert_eq!((entry.status.as_str(), entry.connection_id), ("partly", Some(main)));
+        assert!(
+            entry
+                .problem
+                .as_deref()
+                .is_some_and(|why| why.contains("Not to bo@example.test: Postmark")),
+            "{:?}",
+            entry.problem
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// A service may name thousands one after the other, in whatever letters.
+#[laravel::test]
+async fn a_long_list_that_a_service_leaves_out_is_read_in_a_moment() -> laravel::Result<()> {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let world = World::default();
+    world.state().answer = Some(|_, letter| {
+        let all: Vec<Address> = letter
+            .recipients()
+            .skip(1)
+            .map(|one| Address::new(one.email().to_uppercase()))
+            .collect();
+        for one in &all {
+            letter.left_out(one, &Failure::refused("No such person."));
+        }
+        letter.went_to_all_but(&all);
+
+        Ok(SentMessage::default())
+    });
+    let app = with(&world).create();
+    app.scope(async || {
+        choose(Some(loft("Coop").await?), None).await?;
+        let all: Vec<String> = (0..5_000).map(|nth| format!("somebody.{nth}@example.test")).collect();
+        let begun = Instant::now();
+        mail::to(all).send(note("News")).await?;
+        assert!(begun.elapsed() < Duration::from_secs(3), "{:?}", begun.elapsed());
+        let entry = entries().await?.pop().expect("an entry");
+        assert_eq!(entry.status, "partly");
+        let why = entry.problem.expect("why");
+        assert!(why.contains(" and 4899 more: No such person."), "{why}");
+        assert_eq!(why.matches("@example.test").count(), 100, "{why}");
+
+        Ok(())
+    })
+    .await
+}

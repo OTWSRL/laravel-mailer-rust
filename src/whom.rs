@@ -1,49 +1,89 @@
 //! Whom a mail is with, and whom it is still for.
 //!
-//! A service may take a mail for some of the people it goes to and not for the others. Whoever has it isn't sent it
-//! again, and it goes on for the others alone: to the same service, when that only had too much to do, and then to the
-//! backup. Only an address that a service refuses for good is left out there and then.
+//! A mail is a delivery to each address it goes to, and each has a state of its own: somebody has it, or it is open. A
+//! service answers for deliveries, and whoever has the mail isn't sent it again. It goes on for the others alone: to the
+//! same service, when that only had too much to do, then to the backup, and then as a mail of its own. Only an address
+//! that a service refuses for good is left alone, once somebody has the mail.
 
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use laravel::mail::{Address, Email};
+use sha2::{Digest, Sha256};
 
-use crate::log::lowered;
+use crate::log::as_sent;
+use crate::secret::hex;
 use crate::service::{End, Failure, in_a_line};
 
-/// What stands for an address in the log that a service left out and called something else than the mail does.
-const IN_OTHER_WORDS: &str = "an address it named in other words";
-
-pub(crate) struct Whom<'a> {
-    email: &'a Email,
-    /// There once some have the mail and others don't.
-    rest: Option<Rest>,
-    /// How many have it.
-    reached: usize,
-    /// Those who don't get it, and why each.
-    given_up: Vec<(String, String)>,
-    /// What the service that has its turn says of single ones. `None` for an address that isn't one of the mail's.
-    left_out: Mutex<Vec<(Option<String>, Failure)>>,
-    /// Whom that service says the mail isn't with yet, now that it is with others.
-    others: Mutex<Option<Vec<String>>>,
-}
-
-/// Those the mail is still for.
-#[derive(Default)]
-struct Rest {
-    /// By their addresses in small letters: the address, and why it is without the mail.
-    without: BTreeMap<String, (String, Failure)>,
+pub(crate) struct Whom {
+    /// The mail's own id.
+    id: String,
+    all: Vec<Delivery>,
+    /// Where each address stands among them.
+    places: HashMap<String, usize>,
+    /// Those who are asked for now: where they stand, and as the service is given them.
+    asked: Vec<usize>,
     to: Vec<Address>,
     cc: Vec<Address>,
     bcc: Vec<Address>,
     /// Hidden ones whose turn at this connection is still to come, each alone.
-    later: Vec<Address>,
+    later: VecDeque<usize>,
+    /// What a service is given against sending the same twice.
+    key: String,
+    /// How many have the mail.
+    reached: usize,
+    /// The connection that has its turn, by its name, and which turn that is.
+    by: String,
+    turn: u32,
+    said: Mutex<Said>,
+}
+
+struct Delivery {
+    address: Address,
+    stands: Stands,
+    has_it: bool,
+    /// Why not, and by which connection.
+    without: Option<Without>,
+    /// Whether a connection couldn't tell what became of it.
+    may_have_it: bool,
+    /// Whether one said that it didn't go now.
+    may_go_later: bool,
+    /// How often a service turned this one down by itself. Whoever has the most is asked about last.
+    turned_down: u32,
+}
+
+struct Without {
+    by: String,
+    turn: u32,
+    why: Failure,
+    /// Whether the service refused the address itself, for good.
+    is_refused: bool,
+}
+
+/// Where the application put somebody.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stands {
+    To,
+    Cc,
+    Bcc,
+}
+
+/// What the service that has its turn says of single ones.
+#[derive(Default)]
+struct Said {
+    left_out: HashMap<usize, Failure>,
+    doubted: HashSet<usize>,
+    /// Whom the mail isn't with yet, now that it is with others.
+    others: Option<HashSet<usize>>,
+    /// Whom the mail was on its way to last, where the service hands it over for a few at a time.
+    handed: Option<HashSet<usize>>,
+    /// Whether it named somebody the mail isn't for.
+    is_unclear: bool,
 }
 
 /// What came of a try.
 pub(crate) enum Came {
-    /// Everybody has the mail, but for those who were given up.
+    /// Nobody is without the mail but whoever was refused it for good.
     Through,
     /// Some more have it and others don't, for this reason.
     On(Failure),
@@ -51,193 +91,330 @@ pub(crate) enum Came {
     Nowhere(Failure),
 }
 
-impl<'a> Whom<'a> {
-    pub(crate) fn of(email: &'a Email) -> Self {
-        Self {
-            email,
-            rest: None,
-            reached: 0,
-            given_up: Vec::new(),
-            left_out: Mutex::default(),
-            others: Mutex::default(),
+/// Somebody who is without the mail in the end.
+pub(crate) struct Left {
+    pub(crate) by: String,
+    pub(crate) address: String,
+    pub(crate) why: String,
+}
+
+/// Those a mail of their own is for.
+#[derive(Default)]
+pub(crate) struct Open {
+    pub(crate) to: Vec<Address>,
+    pub(crate) cc: Vec<Address>,
+    pub(crate) bcc: Vec<Address>,
+}
+
+impl Whom {
+    /// Whom `email` is for, each address once: where it stands first.
+    pub(crate) fn of(email: &Email) -> Self {
+        let lists = [
+            (email.to(), Stands::To),
+            (email.cc(), Stands::Cc),
+            (email.bcc(), Stands::Bcc),
+        ];
+        let mut all = Vec::new();
+        let mut places = HashMap::new();
+        for (addresses, stands) in lists {
+            for address in addresses {
+                places.entry(as_sent(address.email())).or_insert_with(|| {
+                    all.push(Delivery {
+                        address: address.clone(),
+                        stands,
+                        has_it: false,
+                        without: None,
+                        may_have_it: false,
+                        may_go_later: false,
+                        turned_down: 0,
+                    });
+
+                    all.len() - 1
+                });
+            }
         }
+
+        let mut whom = Self {
+            id: email.id().to_owned(),
+            all,
+            places,
+            asked: Vec::new(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            later: VecDeque::new(),
+            key: String::new(),
+            reached: 0,
+            by: String::new(),
+            turn: 0,
+            said: Mutex::default(),
+        };
+        whom.arrange(false);
+
+        whom
     }
 
     pub(crate) fn to(&self) -> &[Address] {
-        self.rest.as_ref().map_or(self.email.to(), |rest| &rest.to)
+        &self.to
     }
 
     pub(crate) fn cc(&self) -> &[Address] {
-        self.rest.as_ref().map_or(self.email.cc(), |rest| &rest.cc)
+        &self.cc
     }
 
     pub(crate) fn bcc(&self) -> &[Address] {
-        self.rest.as_ref().map_or(self.email.bcc(), |rest| &rest.bcc)
+        &self.bcc
     }
 
-    pub(crate) fn all(&self) -> impl Iterator<Item = &Address> {
-        self.to().iter().chain(self.cc()).chain(self.bcc())
+    /// Those who are asked for now. Whoever was turned down by themselves before comes last.
+    pub(crate) fn asked(&self) -> impl Iterator<Item = &Address> {
+        self.asked.iter().map(|at| &self.all[*at].address)
     }
 
-    /// The mail's own writing of `address`. What stands in the log is that, and never a service's text.
-    fn known(&self, address: &str) -> Option<String> {
-        let all = || self.all().map(Address::email);
-        let small = lowered(address);
-        let known = all()
-            .find(|known| *known == address)
-            .or_else(|| all().find(|known| lowered(known) == small));
-
-        known.map(in_a_line)
-    }
-
-    pub(crate) fn leaves_out(&self, address: &str, why: &Failure) {
-        held(&self.left_out).push((self.known(address), why.clone()));
-    }
-
-    pub(crate) fn is_with_all_but<'b>(&self, others: impl IntoIterator<Item = &'b str>) {
-        *held(&self.others) = Some(others.into_iter().map(ToOwned::to_owned).collect());
-    }
-
-    /// Whether the service that has its turn said that the mail is with some.
-    pub(crate) fn is_with_some(&self) -> bool {
-        held(&self.others).is_some()
-    }
-
-    /// The next try begins.
-    pub(crate) fn forget_what_was_said(&self) {
-        held(&self.left_out).clear();
-        *held(&self.others) = None;
+    pub(crate) fn key(&self) -> &str {
+        &self.key
     }
 
     pub(crate) const fn reached(&self) -> usize {
         self.reached
     }
 
-    /// Those who were given up since the last look.
-    pub(crate) fn given_up(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.given_up)
+    /// The connection called `name` has its turn from here on.
+    pub(crate) fn has_its_turn(&mut self, name: String) {
+        self.by = name;
+        self.turn += 1;
     }
 
-    /// Those the mail is still for when others have it.
-    pub(crate) fn still(&self) -> Vec<(String, String)> {
-        let without = self.rest.iter().flat_map(|rest| rest.without.values());
-
-        without
-            .map(|(address, why)| (address.clone(), why.why().to_owned()))
-            .collect()
+    fn said(&self) -> MutexGuard<'_, Said> {
+        self.said.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Makes the mail ready for a connection. When it is only for those who are still without it, they stand where the
-    /// application put them. A service that needs somebody in `To` finds those of the visible copies there, or one
-    /// hidden recipient after the other, each alone: none of them may see the others.
+    fn place(&self, address: &Address) -> Option<usize> {
+        self.places.get(&as_sent(address.email())).copied()
+    }
+
+    pub(crate) fn leaves_out(&self, address: &Address, why: &Failure) {
+        let place = self.place(address);
+        let mut said = self.said();
+        match place {
+            Some(at) => {
+                said.left_out.insert(at, why.clone());
+                said.doubted.insert(at);
+            }
+            None => said.is_unclear = true,
+        }
+    }
+
+    /// Something went wrong when the service was asked about `address`, so the others go first the next time.
+    #[cfg(feature = "smtp")]
+    pub(crate) fn doubts(&self, address: &Address) {
+        if let Some(at) = self.place(address) {
+            self.said().doubted.insert(at);
+        }
+    }
+
+    pub(crate) fn is_with_all_but<'b>(&self, others: impl IntoIterator<Item = &'b Address>) {
+        let places: Vec<Option<usize>> = others.into_iter().map(|one| self.place(one)).collect();
+        let mut said = self.said();
+        said.is_unclear |= places.contains(&None);
+        said.others = Some(places.into_iter().flatten().collect());
+    }
+
+    /// From here on the mail is on its way to `these` alone.
+    #[cfg(feature = "smtp")]
+    pub(crate) fn is_handed_to<'b>(&self, these: impl IntoIterator<Item = &'b Address>) {
+        let places: Vec<Option<usize>> = these.into_iter().map(|one| self.place(one)).collect();
+        let mut said = self.said();
+        said.is_unclear |= places.contains(&None);
+        said.handed = Some(places.into_iter().flatten().collect());
+    }
+
+    /// Whether the service that has its turn said that the mail is with some.
+    pub(crate) fn is_with_some(&self) -> bool {
+        self.said().others.is_some()
+    }
+
+    /// The next try begins.
+    pub(crate) fn forget_what_was_said(&self) {
+        *self.said() = Said::default();
+    }
+
+    /// Whether the mail is still for this one. For whoever was refused it only as long as nobody has it: then the
+    /// service may have had its own reasons.
+    fn is_open(&self, one: &Delivery) -> bool {
+        !one.has_it && (self.reached == 0 || !one.without.as_ref().is_some_and(|without| without.is_refused))
+    }
+
+    /// Makes the mail ready for a connection, for those who are still without it. They stand where the application put
+    /// them. A service that needs somebody in `To` finds those of the visible copies there, or one hidden recipient
+    /// after the other, each alone: none of them may see the others.
     pub(crate) fn arrange(&mut self, needs_to: bool) {
-        let Some(rest) = &mut self.rest else {
-            return;
-        };
-        let without = &rest.without;
-        let still = |all: &[Address]| -> Vec<Address> {
-            let all = all.iter();
-            all.filter(|one| without.contains_key(&lowered(one.email())))
-                .cloned()
-                .collect()
-        };
-        let (to, cc, bcc) = (still(self.email.to()), still(self.email.cc()), still(self.email.bcc()));
-        (rest.to, rest.cc, rest.bcc, rest.later) = if !needs_to || !to.is_empty() {
-            (to, cc, bcc, Vec::new())
-        } else if !cc.is_empty() {
-            (cc, Vec::new(), bcc, Vec::new())
-        } else {
-            let mut hidden = bcc.into_iter();
+        let open: Vec<usize> = (0..self.all.len()).filter(|at| self.is_open(&self.all[*at])).collect();
+        let mut asked = open.clone();
+        asked.sort_by_key(|at| self.all[*at].turned_down);
+        let is_hidden = |at: &usize| self.all[*at].stands == Stands::Bcc;
 
-            (
-                hidden.next().into_iter().collect(),
-                Vec::new(),
-                Vec::new(),
-                hidden.collect(),
-            )
+        self.later.clear();
+        if needs_to && !open.is_empty() && open.iter().all(is_hidden) {
+            self.later = asked.into();
+            self.goes_to_the_next();
+            return;
+        }
+        let in_copy = |copy: Stands| -> Vec<Address> {
+            let of_it = open.iter().map(|at| &self.all[*at]).filter(|one| one.stands == copy);
+
+            of_it.map(|one| one.address.clone()).collect()
         };
+        let (mut to, mut cc, bcc) = (in_copy(Stands::To), in_copy(Stands::Cc), in_copy(Stands::Bcc));
+        if needs_to && to.is_empty() {
+            to = std::mem::take(&mut cc);
+        }
+        (self.to, self.cc, self.bcc) = (to, cc, bcc);
+        self.asks_for(asked);
+    }
+
+    fn asks_for(&mut self, places: Vec<usize>) {
+        // One request differs from another by whom it is for. A service that is given the same key for both takes the
+        // second for the first.
+        self.key.clone_from(&self.id);
+        if places.len() < self.all.len() {
+            let mut sorted: Vec<String> = places.iter().map(|at| as_sent(self.all[*at].address.email())).collect();
+            sorted.sort_unstable();
+            let whom = hex(&Sha256::digest(sorted.join(" ")));
+            self.key = format!("{}-{}", self.id, &whom[..16]);
+        }
+        self.asked = places;
     }
 
     /// Whether another hidden recipient has a turn of their own now.
     pub(crate) fn goes_to_the_next(&mut self) -> bool {
-        match &mut self.rest {
-            Some(rest) if !rest.later.is_empty() => {
-                rest.to = vec![rest.later.remove(0)];
+        let Some(at) = self.later.pop_front() else {
+            return false;
+        };
+        self.to = vec![self.all[at].address.clone()];
+        (self.cc, self.bcc) = (Vec::new(), Vec::new());
+        self.asks_for(vec![at]);
 
-                true
-            }
-            _ => false,
-        }
+        true
     }
 
     /// Says what a try came to, when it ended well or with `failure`.
     pub(crate) fn after(&mut self, failure: Option<Failure>) -> Came {
-        let left_out = std::mem::take(&mut *held(&self.left_out));
-        let others = held(&self.others).take();
-        let first = left_out.first().map(|(_, why)| why.clone());
-        // Those who don't have it: for good when the service refused the address itself.
-        let mut without = BTreeMap::new();
-        let mut nameless = Vec::new();
-        let mut is_without = |address: Option<String>, why: Failure, is_for_good: bool| match address {
-            Some(address) => {
-                let entry = without.entry(lowered(&address));
-                entry.or_insert((address, why, is_for_good));
-            }
-            None => nameless.push(why),
+        let mut said = std::mem::take(&mut *self.said());
+        let failure = if said.is_unclear {
+            // It may be with everybody and with nobody.
+            (said.others, said.handed) = (None, None);
+            Some(Failure::not_known(
+                "The service named somebody the mail isn't for, so nobody can tell who has it.",
+            ))
+        } else {
+            failure
         };
-        for (address, why) in left_out {
-            let is_for_good = why.end() == End::Refused;
-            is_without(address, why, is_for_good);
-        }
-        if let Some(failure) = &failure {
-            let all = || self.all().map(|one| one.email().to_owned()).collect();
-            for address in others.unwrap_or_else(all) {
-                is_without(self.known(&address), failure.clone(), false);
-            }
-        }
 
-        let asked: Vec<String> = self.all().map(|one| lowered(one.email())).collect();
-        let reached = asked.iter().filter(|one| !without.contains_key(*one)).count();
-        let is_one_of_more = self.rest.as_ref().is_some_and(|rest| !rest.later.is_empty());
-        if reached == 0 && (failure.is_some() || !is_one_of_more) {
-            // Whoever is without it hears the last reason.
-            for (address, (_, why, _)) in without {
-                if let Some(known) = self.rest.as_mut().and_then(|rest| rest.without.get_mut(&address)) {
-                    known.1 = why;
-                }
-            }
-            return Came::Nowhere(failure.unwrap_or_else(|| {
-                let why = first.as_ref().map_or("", Failure::why);
+        let is_one_alone = self.asked.len() == 1;
+        let mut reached = 0;
+        let mut first = None;
+        for at in std::mem::take(&mut self.asked) {
+            let by_itself = said.left_out.remove(&at);
+            let is_without = said.others.as_ref().is_none_or(|others| others.contains(&at));
+            let is_refused = by_itself.as_ref().is_some_and(|why| why.end() == End::Refused);
+            let why = by_itself.or_else(|| {
+                let was_handed = said.handed.as_ref().is_none_or(|handed| handed.contains(&at));
 
-                Failure::of(End::NotNow, format!("Nobody got it. {why}"))
-            }));
+                failure
+                    .clone()
+                    .filter(|_| is_without)
+                    .map(|why| if was_handed { why } else { why.before_it_left() })
+            });
+            let Some(why) = why else {
+                let one = &mut self.all[at];
+                (one.has_it, one.without) = (true, None);
+                reached += 1;
+                continue;
+            };
+            first.get_or_insert_with(|| why.clone());
+            self.all[at].turned_down += u32::from(is_one_alone || said.doubted.contains(&at));
+            self.goes_without(at, why, is_refused);
         }
-
         self.reached += reached;
-        let nameless = nameless
-            .iter()
-            .map(|why| (IN_OTHER_WORDS.to_owned(), why.why().to_owned()));
-        self.given_up.extend(nameless);
-        let mut rest = self.rest.take().unwrap_or_default();
-        for one in &asked {
-            rest.without.remove(one);
+
+        let why = first.or_else(|| {
+            let mut open = self.all.iter().filter(|one| self.is_open(one));
+
+            open.find_map(|one| one.without.as_ref().map(|without| without.why.clone()))
+        });
+        if self.reached > 0 && !self.all.iter().any(|one| self.is_open(one)) {
+            return Came::Through;
         }
-        for (small, (address, why, is_for_good)) in without {
-            if is_for_good {
-                self.given_up.push((address, why.why().to_owned()));
-            } else {
-                rest.without.insert(small, (address, why));
+        let why = failure.unwrap_or_else(|| {
+            let why = why.as_ref().map_or("", Failure::why);
+            let nobody = if self.reached == 0 { "Nobody got it. " } else { "" };
+
+            Failure::of(End::NotNow, format!("{nobody}{why}"))
+        });
+        if reached > 0 { Came::On(why) } else { Came::Nowhere(why) }
+    }
+
+    /// The connection that has its turn ended with `why`. So much is true of everybody it wasn't asked about.
+    pub(crate) fn ends_with(&mut self, why: &Failure) {
+        for at in 0..self.all.len() {
+            let one = &self.all[at];
+            let was_asked = one.without.as_ref().is_some_and(|without| without.turn == self.turn);
+            if self.is_open(one) && !was_asked {
+                self.goes_without(at, why.clone().before_it_left(), false);
             }
         }
-        let Some((_, why)) = rest.without.values().next().cloned() else {
-            return Came::Through;
-        };
-        self.rest = Some(rest);
+    }
 
-        Came::On(failure.unwrap_or(why))
+    fn goes_without(&mut self, at: usize, why: Failure, is_refused: bool) {
+        let one = &mut self.all[at];
+        one.may_have_it |= why.end() == End::NotKnown;
+        one.may_go_later |= why.end() == End::NotNow;
+        one.without = Some(Without {
+            by: self.by.clone(),
+            turn: self.turn,
+            why,
+            is_refused,
+        });
+    }
+
+    /// Those who are without the mail, and why each. Their addresses are the mail's own, never a service's text.
+    pub(crate) fn left(&self) -> Vec<Left> {
+        let left = self.all.iter().filter(|one| !one.has_it);
+
+        left.filter_map(|one| {
+            let without = one.without.as_ref()?;
+
+            Some(Left {
+                by: without.by.clone(),
+                address: in_a_line(one.address.email()),
+                why: without.why.why().to_owned(),
+            })
+        })
+        .collect()
+    }
+
+    /// Those who don't have the mail for certain, and may get it another time.
+    pub(crate) fn open(&self) -> Open {
+        let mut open = Open::default();
+        for one in &self.all {
+            if !self.is_open(one) || one.may_have_it || !one.may_go_later {
+                continue;
+            }
+            let list = match one.stands {
+                Stands::To => &mut open.to,
+                Stands::Cc => &mut open.cc,
+                Stands::Bcc => &mut open.bcc,
+            };
+            list.push(one.address.clone());
+        }
+
+        open
     }
 }
 
-fn held<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
-    what.lock().unwrap_or_else(PoisonError::into_inner)
+impl Open {
+    pub(crate) fn how_many(&self) -> usize {
+        self.to.len() + self.cc.len() + self.bcc.len()
+    }
 }

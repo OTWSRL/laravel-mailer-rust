@@ -72,6 +72,8 @@ pub struct Office {
     pub most_wrong: Option<usize>,
     /// The mail it takes and then breaks off without a word, counted from one.
     pub silent_at: Option<usize>,
+    /// The mail whose text it refuses with these words, counted from one, and each after it.
+    pub refuses_from: Option<(usize, &'static str)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -345,6 +347,15 @@ impl Talk {
         mime.truncate(mime.len() - 3);
         let pace = held(&self.office).pace;
         tokio::time::sleep(pace).await;
+        let refused = {
+            let office = held(&self.office);
+
+            office.refuses_from.filter(|(nth, _)| office.taken.len() + 1 >= *nth)
+        };
+        if let Some((_, answer)) = refused {
+            let _ = stream.write_all(format!("{answer}\r\n").as_bytes()).await;
+            return true;
+        }
         let refuses = held(&self.office)
             .answers
             .get("TEXT")

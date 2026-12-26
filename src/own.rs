@@ -35,8 +35,9 @@ pub(crate) async fn send(email: &Email) -> laravel::Result<SentMessage> {
     HANDED_ON.scope((), anew(own, email)).await
 }
 
-/// The same mail once more, for a mailer that takes only what the framework hands it.
-async fn anew(own: Behind, email: &Email) -> laravel::Result<SentMessage> {
+/// What `email` says, for a mail that is made anew, with what packages told its mailer about it. `None` when one of
+/// these isn't known.
+pub(crate) async fn once_more(mailer: &Mailer, email: &Email) -> laravel::Result<Option<Message>> {
     let mut message = Message::new()
         .from(email.from().clone())
         .reply_to(email.reply_to().to_vec())
@@ -59,8 +60,14 @@ async fn anew(own: Behind, email: &Email) -> laravel::Result<SentMessage> {
     for (tag, value) in email.tags() {
         message = message.tag(tag, value);
     }
+
+    Ok(mailer.options().put_on(message, email).await)
+}
+
+/// The same mail once more, for a mailer that takes only what the framework hands it.
+async fn anew(own: Behind, email: &Email) -> laravel::Result<SentMessage> {
     let mailer = laravel::resolve::<Mailer>().await?;
-    let Some(message) = mailer.options().put_on(message, email).await? else {
+    let Some(message) = once_more(&mailer, email).await? else {
         return Err(laravel::Error::msg(format!(
             "the mail carries what a package told its mailer about it (a transport option), and none that this one can \
              hand on to the application's own mailer `{}`, so it wasn't sent. Name the option with \

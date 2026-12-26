@@ -4,7 +4,6 @@
 //! when somebody switched that on, in a table of its own, and never for a mail that is private or
 //! that carries what lets its reader in.
 
-use std::borrow::Cow;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::Duration;
 
@@ -18,6 +17,7 @@ use tokio::sync::oneshot;
 
 use crate::engine::Repeats;
 use crate::names::MAILER;
+use crate::rest::RestOf;
 use crate::service::{Mailer, cleaned, in_a_line};
 use crate::sight::Sight;
 use crate::store::{self, Choices, now};
@@ -262,6 +262,8 @@ impl Kept {
 /// An entry before it is written.
 struct Entry {
     mail: String,
+    /// The id that says when it was written.
+    written: String,
     outcome: Outcome,
     to_address: String,
     others: Option<String>,
@@ -535,6 +537,7 @@ impl Entry {
 
         Self {
             mail: email.id().chars().take(64).collect(),
+            written: RestOf::first(email),
             to_address: first,
             others: (!lines.is_empty()).then_some(lines),
             more: i64::try_from(more).unwrap_or(i64::MAX),
@@ -564,7 +567,7 @@ impl Entry {
         let others = self.others.iter().flat_map(|lines| lines.lines());
         let others = others.filter_map(|line| line.split_once(' ').map(|(_, address)| address));
         let everybody = std::iter::once(self.to_address.as_str()).chain(others);
-        if sweep::came_too_late(&self.mail, everybody).await? {
+        if sweep::came_too_late(&self.written, everybody).await? {
             return Ok(Written::Not);
         }
         let at = now();
@@ -744,9 +747,10 @@ fn content(email: &Email, choices: &Choices, is_many: bool, own: &str) -> (Conte
         return (Content::Large, None);
     }
     for part in [&mut kept.html, &mut kept.text].into_iter().flatten() {
-        if let Cow::Owned(without) = token::without_pictures(part) {
-            kept.envelope.had_pictures |= without != *part;
-            *part = without;
+        let without = token::without_pictures(part);
+        if without != *part {
+            kept.envelope.had_pictures = true;
+            *part = without.into_owned();
         }
     }
     // An answer that goes to `reply+k3j9...@` is written in its reader's name.

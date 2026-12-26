@@ -34,6 +34,7 @@ mod own;
 mod presses;
 mod quiet;
 mod readers;
+mod rest;
 mod room;
 mod screens;
 mod secret;

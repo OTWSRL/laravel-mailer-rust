@@ -361,6 +361,29 @@ impl Failure {
         self.end
     }
 
+    /// Whether the service answered, about this one mail as far as anybody can tell: the next one may go.
+    pub(crate) const fn is_an_answer(&self) -> bool {
+        !self.is_busy && (self.is_numbered || matches!(self.end, End::Refused))
+    }
+
+    /// The same, but not for good: what one service refuses another may take.
+    #[cfg(feature = "smtp")]
+    pub(crate) const fn for_now(mut self) -> Self {
+        if matches!(self.end, End::Refused) {
+            self.end = End::NotNow;
+        }
+
+        self
+    }
+
+    /// The same for somebody the service wasn't handed the mail for yet: they don't have it.
+    pub(crate) fn before_it_left(self) -> Self {
+        match self.end {
+            End::NotKnown => Self::not_now("There was no time left for this address."),
+            _ => self,
+        }
+    }
+
     /// Whether the service only had too much to do at that moment.
     pub(crate) const fn is_busy(&self) -> bool {
         self.is_busy

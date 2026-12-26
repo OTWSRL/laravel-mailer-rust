@@ -1,0 +1,95 @@
+//! A mail of its own for those whom a mail didn't come to while others have it.
+//!
+//! The queue tries a mail again only as a whole, and then everybody who has it would get it once more. So those who are
+//! still without it get a mail that says the same and is for them alone. The queue tries it as any other, and gives it
+//! up as any other: with an error that names nobody who has the mail.
+
+use std::time::Duration;
+
+use laravel::mail::{Email, TransportOption};
+use laravel::time::ToSpan;
+use serde::{Deserialize, Serialize};
+
+use crate::MAILER;
+use crate::own;
+use crate::service::Mailer;
+use crate::whom::Open;
+
+/// How long the queue leaves the mail before its first try, in seconds: whatever was wrong was wrong just now.
+const LATER: i64 = 15;
+
+/// How long the queue may take to accept it.
+pub(crate) const ACCEPTING: Duration = Duration::from_secs(2);
+
+/// Marks such a mail with the id of the one it is the rest of: it is as old as that one, and when somebody it goes to
+/// was deleted since, the log keeps nothing of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RestOf(String);
+
+impl TransportOption for RestOf {
+    const NAME: &'static str = "mailer.rest-of";
+}
+
+impl RestOf {
+    /// The id that says how old `email` is.
+    pub(crate) fn first(email: &Email) -> String {
+        let of = email.option::<Self>().ok().flatten();
+
+        of.map_or_else(|| email.id().to_owned(), |of| of.0)
+    }
+}
+
+/// Has `email` go on to those in `open`, and says to how many. To none where the application has no queue that would
+/// try it later: then the email log names them, and that is all.
+pub(crate) async fn goes_on(mailer: &Mailer, email: &Email, open: Open) -> usize {
+    let many = open.how_many();
+    if many == 0 || !has_a_queue() {
+        return 0;
+    }
+    let message = match own::once_more(mailer, email).await {
+        Ok(Some(message)) => message.with(RestOf(RestOf::first(email))),
+        Ok(None) => {
+            tracing::warn!(
+                mail = email.id(),
+                "Email: a mail can't go on to those who are without it, since it carries what a package told its mailer \
+                 about it (a transport option). Name the option with `app.mailer().carries::<TheOption>()`"
+            );
+            return 0;
+        }
+        Err(error) => {
+            tracing::error!(
+                mail = email.id(),
+                error = format!("{error:#}"),
+                "Email: a mail couldn't be made anew"
+            );
+            return 0;
+        }
+    };
+    let queued = laravel::mail::mailer(MAILER)
+        .to(open.to)
+        .cc(open.cc)
+        .bcc(open.bcc)
+        .queue(message)
+        .delay(LATER.seconds());
+    let problem = match tokio::time::timeout(ACCEPTING, queued.into_future()).await {
+        Ok(Ok(())) => return many,
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(_) => "the queue didn't answer in time".to_owned(),
+    };
+    tracing::error!(
+        mail = email.id(),
+        error = problem,
+        "Email: the queue didn't take a mail for those who are without it"
+    );
+
+    0
+}
+
+/// Whether mails that are queued wait for a worker. Otherwise whoever sends the mail would wait for its second try.
+fn has_a_queue() -> bool {
+    let config = laravel::config();
+    let name = config.mail.queue_connection.as_ref().unwrap_or(&config.queue.default);
+    let connection = config.queue.connections.get(name);
+
+    connection.is_some_and(|connection| !matches!(connection.driver(), "sync" | "discard"))
+}

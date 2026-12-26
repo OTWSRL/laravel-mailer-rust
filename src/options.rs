@@ -15,12 +15,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::engine::{Repeats, Test};
+use crate::rest::RestOf;
 
 /// Reads the option from a mail, and puts it on the one that is written anew.
-type Carries = fn(&Email, Message, &mut Known) -> laravel::Result<Message>;
+type Carries = fn(&Email, Message, &mut Known) -> Message;
 
-/// Finds the option on a mail.
-type Finds = fn(&Email, &mut Known) -> laravel::Result<()>;
+/// Finds the option on a mail. One that can't be read isn't known, and such a mail counts as one with others.
+type Finds = fn(&Email, &mut Known);
 
 /// The options that were found on a mail, by their names.
 type Known = BTreeMap<&'static str, Value>;
@@ -52,8 +53,9 @@ pub(crate) struct Options {
 }
 
 /// The marks that say how a mail is treated here, and that a mail through a connection may carry.
-const MARKS: [Finds; 5] = [
+const MARKS: [Finds; 6] = [
     find::<Repeats>,
+    find::<RestOf>,
     find::<Test>,
     find::<Private>,
     find::<Awaited>,
@@ -86,22 +88,39 @@ impl Options {
 
     /// `message`, which is `email` written anew, with the options of `email`; or `None` when it has one that
     /// isn't known.
-    pub(crate) async fn put_on(&self, mut message: Message, email: &Email) -> laravel::Result<Option<Message>> {
-        // This package's own mark on a mail that is sent again says nothing to another mailer.
-        let mut known = known(email, &[find::<Repeats>], &self.ignored)?;
+    pub(crate) async fn put_on(&self, mut message: Message, email: &Email) -> Option<Message> {
+        // This package's own marks on a mail that is sent again say nothing to another mailer.
+        let mut known = known(email, &[find::<Repeats>, find::<RestOf>], &self.ignored);
         for carries in &self.carried {
-            message = carries(email, message, &mut known)?;
+            message = carries(email, message, &mut known);
         }
 
-        Ok(has_only(email, known).await?.then_some(message))
+        has_only(email, known).await.then_some(message)
+    }
+
+    /// The names of those options of `email` that somebody here knows, and that aren't among those a service `reads`.
+    /// They stand in the program, and not in the mail.
+    pub(crate) fn unread(&self, email: &Email, reads: &[Reads]) -> Vec<&'static str> {
+        let mut read = Known::new();
+        for Reads(find) in reads {
+            find(email, &mut read);
+        }
+        let mut all = Known::new();
+        for carries in &self.carried {
+            let _ = carries(email, Message::new(), &mut all);
+        }
+        let ours = known(email, &MARKS, &self.ignored);
+        all.retain(|name, _| !read.contains_key(name) && !ours.contains_key(name));
+
+        all.into_keys().collect()
     }
 
     /// Whether whoever sends `email` through a connection leaves nothing of what a package said about it unread. A
     /// service reads the options in `reads`.
-    pub(crate) async fn are_read(&self, email: &Email, reads: &[Reads]) -> laravel::Result<bool> {
-        let mut known = known(email, &MARKS, &self.ignored)?;
+    pub(crate) async fn are_read(&self, email: &Email, reads: &[Reads]) -> bool {
+        let mut known = known(email, &MARKS, &self.ignored);
         for Reads(find) in reads {
-            find(email, &mut known)?;
+            find(email, &mut known);
         }
 
         has_only(email, known).await
@@ -112,30 +131,33 @@ impl Options {
 /// milliseconds, and as long nothing else would go on beside it.
 const LARGE: usize = 256 * 1024;
 
-async fn has_only(email: &Email, known: Known) -> laravel::Result<bool> {
+async fn has_only(email: &Email, known: Known) -> bool {
     let texts = [email.html(), email.text()].into_iter().flatten();
     if texts.map(str::len).sum::<usize>() <= LARGE {
-        return Ok(has_no_others(email, &known));
+        return has_no_others(email, &known);
     }
     let email = email.clone();
 
     tokio::task::spawn_blocking(move || has_no_others(&email, &known))
         .await
-        .map_err(|error| laravel::Error::new(500, error))
+        .unwrap_or(false)
 }
 
 /// Whether the mail carries options of other packages than this.
 pub(crate) fn is_instructed(email: &Email) -> bool {
-    !known(email, &[find::<Repeats>, find::<Line>], &[]).is_ok_and(|known| has_no_others(email, &known))
+    !has_no_others(
+        email,
+        &known(email, &[find::<Repeats>, find::<RestOf>, find::<Line>], &[]),
+    )
 }
 
-fn known(email: &Email, marks: &[Finds], ignored: &[Finds]) -> laravel::Result<Known> {
+fn known(email: &Email, marks: &[Finds], ignored: &[Finds]) -> Known {
     let mut known = Known::new();
     for find in marks.iter().chain(ignored) {
-        find(email, &mut known)?;
+        find(email, &mut known);
     }
 
-    Ok(known)
+    known
 }
 
 /// The option as it stands in the mail, and not as its type reads it: one that waited in the queue may be from
@@ -152,21 +174,19 @@ impl<T: TransportOption> TransportOption for AsItIs<T> {
     const NAME: &'static str = T::NAME;
 }
 
-fn find<T: TransportOption>(email: &Email, known: &mut Known) -> laravel::Result<()> {
-    if let Some(option) = email.option::<AsItIs<T>>()? {
+fn find<T: TransportOption>(email: &Email, known: &mut Known) {
+    if let Ok(Some(option)) = email.option::<AsItIs<T>>() {
         known.insert(T::NAME, option.value);
     }
-
-    Ok(())
 }
 
-fn carry<T: TransportOption>(email: &Email, message: Message, known: &mut Known) -> laravel::Result<Message> {
-    let Some(option) = email.option::<AsItIs<T>>()? else {
-        return Ok(message);
+fn carry<T: TransportOption>(email: &Email, message: Message, known: &mut Known) -> Message {
+    let Ok(Some(option)) = email.option::<AsItIs<T>>() else {
+        return message;
     };
     known.insert(T::NAME, option.value.clone());
 
-    Ok(message.with(option))
+    message.with(option)
 }
 
 /// Whether the mail has no option but the `known` ones. All of them stand in what the framework writes of a mail

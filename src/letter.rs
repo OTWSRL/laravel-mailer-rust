@@ -7,11 +7,10 @@ use std::time::Duration;
 use laravel::mail::{Address, Attachment, Email, Message, TransportOption};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as Written;
-use otwdesign_admin::mail::{Awaited, Line, Private};
+use otwdesign_admin::mail::{Awaited, Private};
 use tokio::sync::OnceCell;
 
 use crate::engine::Test;
-use crate::gate::Page;
 use crate::http;
 use crate::log::lowered;
 use crate::room::{Kept, Room};
@@ -38,7 +37,9 @@ pub struct Letter<'a> {
     says_when: AtomicBool,
     goes_once: AtomicBool,
     /// Whom it is with, and whom it is still for.
-    pub(crate) whom: Whom<'a>,
+    pub(crate) whom: Whom,
+    /// The name of the line it stands in, if the application knows it.
+    line: Option<&'static str>,
     /// The room for files from the web.
     room: Arc<Room>,
 }
@@ -105,7 +106,7 @@ impl std::fmt::Debug for Letter<'_> {
 }
 
 impl<'a> Letter<'a> {
-    pub(crate) fn new(email: &'a Email, from: Address, room: Arc<Room>) -> Self {
+    pub(crate) fn new(email: &'a Email, from: Address, line: Option<&'static str>, room: Arc<Room>) -> Self {
         Self {
             email,
             from,
@@ -115,6 +116,7 @@ impl<'a> Letter<'a> {
             says_when: AtomicBool::new(false),
             goes_once: AtomicBool::new(false),
             whom: Whom::of(email),
+            line,
             room,
         }
     }
@@ -133,11 +135,17 @@ impl<'a> Letter<'a> {
         self.says_when.store(true, Ordering::Release);
     }
 
-    /// Promises that the service is given the mail's [id](Self::id) as its key against sending twice, so that it
-    /// knows a mail it has and brings it once, however often it is handed over. Then the queue tries a mail that
-    /// may have gone as often as any other. Without the promise it does so one time only.
-    pub fn goes_once(&self) {
+    /// The key to give a service that knows a mail it has by such a key, and brings it once however often it is handed
+    /// over. It is the same each time this mail is tried for the same people, and another one when it is for some of
+    /// them.
+    ///
+    /// Asking for it is the promise that the service is given it with the mail: then the queue tries a mail that may
+    /// have gone as often as any other. Without the promise it does so one time only.
+    #[must_use]
+    pub fn goes_once(&self) -> &str {
         self.goes_once.store(true, Ordering::Release);
+
+        self.whom.key()
     }
 
     pub(crate) fn goes_only_once(&self) -> bool {
@@ -146,9 +154,12 @@ impl<'a> Letter<'a> {
 
     /// Says that the service has the mail for everybody but `others`, when it takes it for a few at a time.
     /// Should it fail or its time be over before it has it for them, the mail goes on for them alone, and nobody gets
-    /// it twice.
-    pub fn went_to_all_but<'b>(&self, others: impl IntoIterator<Item = &'b str>) {
+    /// it twice. For `others` nothing has left yet: [`handing_over`](Self::handing_over) is said again before the next of
+    /// them. The addresses are those of the [`recipients`](Self::recipients). With one that isn't, nobody can tell who has
+    /// the mail, and that is a [`Failure::not_known`].
+    pub fn went_to_all_but<'b>(&self, others: impl IntoIterator<Item = &'b Address>) {
         self.whom.is_with_all_but(others);
+        self.is_out.store(false, Ordering::Release);
     }
 
     /// Whether nothing of the mail has left, for certain.
@@ -158,10 +169,11 @@ impl<'a> Letter<'a> {
 
     /// Says that the service took the mail for the others and not for `address`, and `why`, as if the whole mail had
     /// failed so. When it [refused](Failure::refused) the address, that is the end of it. For any other reason the
-    /// backup is given the mail for this address alone. The email log names whoever is left without it, by the address
-    /// among the [`recipients`](Self::recipients). When nobody gets the mail, fail instead: with everyone left out it
-    /// counts as a [`Failure::not_now`].
-    pub fn left_out(&self, address: &str, why: &Failure) {
+    /// backup is given the mail for this address alone. The email log names whoever is left without it. The address is
+    /// one of the [`recipients`](Self::recipients); with another one nobody can tell who has the mail, and that is a
+    /// [`Failure::not_known`]. When nobody gets the mail, fail instead: with everyone left out it counts as a
+    /// [`Failure::not_now`].
+    pub fn left_out(&self, address: &Address, why: &Failure) {
         self.whom.leaves_out(address, why);
     }
 
@@ -183,8 +195,8 @@ impl<'a> Letter<'a> {
         self.email
     }
 
-    /// The mail's own id. It is the same each time the queue tries this mail again, so a service
-    /// that takes a key against sending twice is given this one.
+    /// The mail's own id. It is the same each time the queue tries this mail again. A service that takes a key against
+    /// sending twice is given [another one](Self::goes_once).
     #[must_use]
     pub fn id(&self) -> &str {
         self.email.id()
@@ -221,9 +233,9 @@ impl<'a> Letter<'a> {
         Private::marks(self.email)
     }
 
-    /// Which page of the application it is from.
-    pub(crate) fn page(&self) -> Page {
-        self.room.subjects.page(Line::named_by(self.email), self.subject())
+    /// The name of the line it stands in. Those without one stand in line together.
+    pub(crate) const fn line(&self) -> Option<&'static str> {
+        self.line
     }
 
     /// Whether somebody waits for it who has shown who they are: it has the mark, or is a test email.
@@ -244,9 +256,9 @@ impl<'a> Letter<'a> {
         self.whom.bcc()
     }
 
-    /// Everybody it goes to.
+    /// Everybody it goes to, each address once. Those that a service had trouble with before come last.
     pub fn recipients(&self) -> impl Iterator<Item = &Address> {
-        self.whom.all()
+        self.whom.asked()
     }
 
     /// The subject.
@@ -314,7 +326,7 @@ impl<'a> Letter<'a> {
         let read = async || {
             let mut files = Vec::with_capacity(self.email.attachments().len());
             let mut weight = 0;
-            let mut kept = Kept::new(Arc::clone(&self.room), self.page());
+            let mut kept = Kept::new(Arc::clone(&self.room), self.line);
             for attachment in self.email.attachments() {
                 let data = match attachment.url() {
                     Some(url) => http::file(url, MOST_FILES - weight, &mut kept)
@@ -567,7 +579,7 @@ mod tests {
 
         impl laravel::mail::Transport for Fetches {
             async fn send(&self, email: &Email) -> laravel::Result<laravel::mail::SentMessage> {
-                let letter = Letter::new(email, email.from().clone(), Arc::default());
+                let letter = Letter::new(email, email.from().clone(), None, Arc::default());
                 let began = std::time::Instant::now();
                 let why = letter.fetch(Duration::from_secs(1)).await.unwrap_err();
                 assert!(why.why().contains("in time"), "{}", why.why());

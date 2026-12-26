@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 use laravel::mail::{Address, Email, SentMessage, Transport, TransportOption};
 use laravel_queue::queue::delivery::Refused;
-use otwdesign_admin::mail::{Awaited, Private};
+use otwdesign_admin::mail::{Awaited, Line, Private};
 use serde::{Deserialize, Serialize};
 
 use crate::gate::Asks;
@@ -17,10 +17,11 @@ use crate::letter::Letter;
 use crate::log::{self, Before, Outcome, Status};
 use crate::notice;
 use crate::own;
+use crate::rest;
 use crate::secret;
 use crate::service::{End, Failure, Mailer, Offered, Settings};
 use crate::store::{self, Choices, Connection, State};
-use crate::whom::Came;
+use crate::whom::{Came, Left};
 use crate::work::{self, Asker};
 
 /// How long there is for a small mail, for the main connection and its backup together. Whoever
@@ -38,9 +39,9 @@ const READING_ASIDE: Duration = Duration::from_millis(500);
 /// How long the word that the way was changed waits before it asks a service again that has too much to do.
 const PAUSE: Duration = Duration::from_millis(500);
 
-/// How often an ordinary mail asks one again, at the last connection there is for it. It has its place meanwhile,
+/// How long an ordinary mail asks one again, at the last connection there is for it. Whoever sends it waits meanwhile,
 /// and a service may say the same for the rest of the day.
-const AGAIN: u32 = 4;
+const AGAIN: Duration = Duration::from_secs(5);
 
 /// How much longer a connection has for each of so many bytes: a line that carries 12 megabits a second.
 const FOR_A_SECOND: usize = 1_500_000;
@@ -306,7 +307,8 @@ async fn through(
 ) -> laravel::Result<SentMessage> {
     let EntryOf { place, ahead } = entry;
     let from = sender(choices, email.from(), &laravel::config().mail.from);
-    let mut letter = Letter::new(email, from, Arc::clone(&mailer.lanes().files));
+    let line = Line::known_of(email).await;
+    let mut letter = Letter::new(email, from, line, Arc::clone(&mailer.lanes().files));
     let gone = begun.elapsed();
     let mut turn = Turn {
         patience: patience(letter.weight().await, named.len(), gone),
@@ -317,25 +319,25 @@ async fn through(
 
     let unsaid = log::Unsaid::of(email, ahead);
     let mut tried = Vec::with_capacity(named.len());
-    // Whom it doesn't go to, by the name of the connection that left them out, and which connection took it last.
-    let mut left_out = Vec::new();
+    // Which connection took it last.
     let mut taker = None;
     let mut sent = None;
     for (nth, one) in named.iter().enumerate() {
         turn.is_last = nth + 1 == named.len();
         let before = letter.whom.reached();
+        letter.whom.has_its_turn(one.name());
         let ended = Box::pin(attempt(mailer, one, &mut letter, turn)).await;
         let more = letter.whom.reached() - before;
         if more > 0 {
             taker = one.id;
         }
-        left_out.push((one.name(), letter.whom.given_up()));
         match ended {
             Ok(taken) => {
                 sent = Some(taken);
                 break;
             }
             Err(failure) => {
+                letter.whom.ends_with(&failure);
                 tracing::warn!(
                     mail = email.id(),
                     connection = one.name(),
@@ -356,21 +358,31 @@ async fn through(
         if sent.is_none() {
             // The last connection's reasons stand beside those it left out.
             tried.pop();
-            left_out.push((named.last().map(Named::name).unwrap_or_default(), letter.whom.still()));
         }
-        left_out.retain(|(_, whom)| !whom.is_empty());
-        let how_many: usize = left_out.iter().map(|(_, whom)| whom.len()).sum();
+        let left = letter.whom.left();
+        let how_many = left.len();
+        let mut again = 0;
         if how_many > 0 {
+            // Inside a transaction on SQLite the queue has to wait for its end, and the sender with it.
+            if rank != Rank::Word && !place.is_asked_here() {
+                again = rest::goes_on(mailer, email, letter.whom.open()).await;
+            }
             tracing::warn!(
                 mail = email.id(),
-                connection = left_out.first().map(|(name, _)| name),
+                connection = left.first().map(|one| &one.by),
                 left_out = how_many,
+                again,
                 "Email: a mail went to some of its recipients and not to others. The email log names them, when one is \
                  kept"
             );
         }
         let mut problem: Vec<String> = (!tried.is_empty()).then(|| told(&tried)).into_iter().collect();
-        problem.extend(left_out.iter().map(|(name, whom)| format!("{name}: {}", listed(whom))));
+        problem.extend(listed(&left));
+        if again > 0 {
+            problem.push(format!(
+                "An email of its own waits in the queue for {again} of them, and gets an entry of its own."
+            ));
+        }
         let problem = problem.join(" ");
         let sent = sent.unwrap_or_default();
         let outcome = Outcome {
@@ -429,25 +441,24 @@ impl Turn {
 }
 
 /// Whom a mail didn't go to, in words for people: those with one reason together.
-fn listed(left_out: &[(String, String)]) -> String {
-    let mut by_reason: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (address, why) in left_out {
-        by_reason.entry(why).or_default().push(address);
+fn listed(left: &[Left]) -> Vec<String> {
+    let mut by_reason: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+    for one in left {
+        by_reason.entry((&one.by, &one.why)).or_default().push(&one.address);
     }
-    let lines: Vec<String> = by_reason
+
+    by_reason
         .into_iter()
-        .map(|(why, addresses)| {
+        .map(|((by, why), addresses)| {
             let more = match addresses.len().saturating_sub(MOST_LISTED) {
                 0 => String::new(),
                 more => format!(" and {more} more"),
             };
             let addresses = addresses[..addresses.len().min(MOST_LISTED)].join(", ");
 
-            format!("Not to {addresses}{more}: {why}")
+            format!("{by}: Not to {addresses}{more}: {why}")
         })
-        .collect();
-
-    lines.join(" ")
+        .collect()
 }
 
 /// One connection's turn. Its service is another's code: it may fail, take for ever or panic, and
@@ -465,15 +476,20 @@ async fn attempt(
         .ready(mailer)
         .map_err(|why| Failure::of(End::NotNow, why.said()))?;
     // One that nobody reads may be what keeps the mail from the person it is addressed to.
-    if !mailer
-        .options()
-        .are_read(letter.email(), &service.reads)
-        .await
-        .unwrap_or(false)
-    {
-        return Err(Failure::refused(
-            "The mail carries what a package told its mailer about it (a transport option), and this connection doesn't \
-             know what that means.",
+    if !mailer.options().are_read(letter.email(), &service.reads).await {
+        let names = mailer.options().unread(letter.email(), &service.reads).join("`, `");
+        let named = if names.is_empty() {
+            "a transport option that this application named with neither `carries` nor `ignores`".to_owned()
+        } else {
+            format!("the transport option `{names}`")
+        };
+
+        return Err(Failure::of(
+            End::Refused,
+            format!(
+                "The mail carries what a package told its mailer about it ({named}), and this \
+                 connection doesn't know what that means."
+            ),
         ));
     }
     let now = tokio::time::Instant::now;
@@ -485,17 +501,25 @@ async fn attempt(
         None
     } else {
         let places = service.at_once(&settings)?;
+        let page = mailer.gates().page(letter.line(), letter.subject());
         let asks = if letter.is_awaited() {
             Asks::Awaited(letter.whom())
         } else if turn.rank == Rank::First {
-            Asks::Private(letter.whom(), letter.page())
+            Asks::Private(letter.whom(), page)
         } else {
-            Asks::Ordinary(letter.page())
+            Asks::Ordinary(page)
         };
         let place = mailer.gates().place(connection.id, places, asks, turn.in_line(end));
         let place = place.await.ok_or_else(|| {
             let label = &service.label;
-            let why = format!("{label} sends as many emails as it takes at once, and this one waited in vain.");
+            let why = if letter.is_awaited() || letter.line().is_some() {
+                format!("{label} sends as many emails as it takes at once, and this one waited in vain.")
+            } else {
+                format!(
+                    "{label} sends as many emails as it takes at once, and this one waited in vain. It has no line of \
+                     its own, so it stands behind all others without one: name one for its page (Line)."
+                )
+            };
 
             Failure::of(End::NotNow, why).for_a_moment()
         })?;
@@ -504,20 +528,32 @@ async fn attempt(
         Some(place)
     };
 
+    let mut patient_until = if turn.rank == Rank::Ordinary {
+        now() + AGAIN
+    } else {
+        end
+    };
     letter.whom.arrange(service.needs_to);
-    let mut again = 0;
+    let begun = now();
     loop {
-        let (sent, failure) = match Box::pin(once(&service, &settings, letter, turn, end)).await {
+        let (sent, failure) = match Box::pin(once(&service, &settings, letter, turn, [begun, end])).await {
             Ok(sent) => (sent, None),
             Err(failure) => (SentMessage::default(), Some(failure)),
         };
         let is_over = failure.is_none();
-        let failure = match letter.whom.after(failure) {
+        let is_about_these = failure.as_ref().is_none_or(Failure::is_an_answer);
+        if let Some(place) = place.as_ref().filter(|_| is_about_these) {
+            place.is_answered();
+        }
+        let came = letter.whom.after(failure);
+        // What a service says of one hidden recipient says nothing of the next.
+        if is_about_these && now() < end && letter.whom.goes_to_the_next() {
+            continue;
+        }
+        let failure = match came {
             Came::Through => return Ok(taken(sent, letter, &service, &settings)),
-            Came::On(_) if is_over && now() < end && letter.whom.goes_to_the_next() => continue,
             Came::On(why) => {
-                again = 0;
-                letter.whom.arrange(service.needs_to);
+                patient_until = patient_until.max(end.min(now() + AGAIN));
                 why
             }
             Came::Nowhere(why) => why,
@@ -530,7 +566,7 @@ async fn attempt(
                     if failure.is_everybodys() {
                         place.rest();
                     }
-                    (rank == Rank::First || turn.is_last && again < AGAIN) && place.may_go_again(end).await
+                    (rank == Rank::First || turn.is_last) && place.may_go_again(end.min(patient_until)).await
                 }
                 (None, _) => tokio::time::timeout_at(end - PAUSE, tokio::time::sleep(PAUSE))
                     .await
@@ -541,7 +577,7 @@ async fn attempt(
                 .repeatable(letter.goes_only_once())
                 .without_secrets(service.secrets_in(&settings)));
         }
-        again += 1;
+        letter.whom.arrange(service.needs_to);
     }
 }
 
@@ -560,27 +596,27 @@ fn taken(sent: SentMessage, letter: &Letter<'_>, service: &Offered, settings: &S
     }
 }
 
-/// Asks the service once, and waits for it until `end`.
+/// Asks the service once, and waits for it until `end`. It was asked about this mail first when that had `begun`.
 async fn once(
     service: &Offered,
     settings: &Settings,
     letter: &Letter<'_>,
     turn: Turn,
-    end: tokio::time::Instant,
+    [begun, end]: [tokio::time::Instant; 2],
 ) -> Result<SentMessage, Failure> {
     letter.is_back();
-    let begun = tokio::time::Instant::now();
+    let asked = tokio::time::Instant::now();
     let sending = AssertUnwindSafe(WITH_A_SERVICE.scope((), async { service.send(settings, letter).await }));
     let sending = sending.catch_unwind();
     let mut sending = std::pin::pin!(sending);
     let mut ended = tokio::time::timeout_at(end, &mut sending).await;
-    if ended.is_err() && letter.is_out() && turn.rank != Rank::First {
-        // The service has the mail and says nothing. Whoever waits for a code gets it from the backup
-        // now, though it may come twice. For any other mail the answer is worth more.
-        ended = tokio::time::timeout_at(turn.last.min(begun + LONGEST_TRY), &mut sending).await;
+    if ended.is_err() && (letter.is_out() || letter.whom.is_with_some()) && turn.rank != Rank::First {
+        // The service has the mail and says nothing, or has it for some and goes on with the others. Whoever waits for a
+        // code gets it from the backup now, though it may come twice. For any other mail the answer is worth more.
+        ended = tokio::time::timeout_at(turn.last.min(asked + LONGEST_TRY), &mut sending).await;
     }
 
-    let took = begun.elapsed().as_secs();
+    let took = begun.elapsed().as_secs().max(1);
     let label = &service.label;
     let is_over = ended.is_err();
     let failure = match ended {
@@ -592,19 +628,23 @@ async fn once(
         return Err(failure);
     }
     if is_over && letter.whom.is_with_some() {
-        return Err(Failure::not_known(
-            "There was no time left for this address, so it may not have got the mail.",
-        ));
+        let failure = Failure::not_known("There was no time left for this address, so it may not have got the mail.");
+
+        return Err(if letter.is_here() {
+            failure.before_it_left()
+        } else {
+            failure
+        });
     }
 
     Err(match (is_over, letter.is_here()) {
         (true, true) => Failure::of(
             End::NotNow,
-            format!("{label} didn't answer in {took} seconds, and the mail wasn't handed to it."),
+            format!("{label} wasn't done after {took} seconds, and the mail wasn't handed to it."),
         ),
         (true, false) => Failure::of(
             End::NotKnown,
-            format!("{label} didn't answer in {took} seconds, so the mail may have gone."),
+            format!("{label} wasn't done after {took} seconds, so the mail may have gone."),
         ),
         (false, true) => Failure::of(
             End::NotNow,
@@ -742,8 +782,9 @@ mod tests {
             TRIES,
             "the reading is part of it"
         );
-        // With the reading, the entry in the log, and a little of the queue's own.
-        assert!(READING + WHOLE + Duration::from_secs(2) < Duration::from_secs(60));
+        // With the reading, the queue's yes to a mail for those who are left, the entry in the log, and a little of the
+        // queue's own.
+        assert!(READING + WHOLE + rest::ACCEPTING + Duration::from_secs(2) < Duration::from_secs(60));
     }
 
     #[test]

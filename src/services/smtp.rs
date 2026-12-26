@@ -34,16 +34,14 @@ const AT_ONCE: usize = 3;
 /// How long a goodbye is waited for, once the mail is taken.
 const GOODBYE: Duration = Duration::from_millis(500);
 
-/// How long a server is left alone before it is called again for the rest of a mail's recipients.
+/// How long a server is left alone before it is called again for the rest of a mail's recipients, and how long after a
+/// call that got somewhere.
 const BETWEEN_CALLS: Duration = Duration::from_millis(500);
+const AFTER_A_GOOD_ONE: Duration = Duration::from_millis(125);
 
 /// How many calls in a row may fail before the rest of the recipients are given up, each with twice the pause
 /// before it: a server that starts anew is away for some seconds.
 const IN_VAIN: u32 = 4;
-
-/// How many calls in a row may bring the mail to nobody when each settles an address or more: a server hangs up when
-/// so many addresses of a list don't exist, after twenty of them as a rule.
-const MOST_IN_VAIN: u32 = 10;
 
 pub(super) struct Smtp;
 
@@ -88,9 +86,9 @@ impl Service for Smtp {
                 .max(500)
                 .help("For a mailbox with two-step sign-in, an app password made for it."),
             Field::text("at_once", "Emails at once").max(3).help(
-                "How many the server is given at the same time by each copy of this site. Empty means 3, which every \
-                 server takes. More of them wait for a moment, and one place is kept for sign-in codes. With 1, a code \
-                 goes beside the email that is under way.",
+                "How many the server is given at the same time by each copy of this site: with several copies, divide what \
+                 the server takes by their number. Empty means 3, which every server takes. More of them wait for a \
+                 moment, and one place is kept for sign-in codes. With 1, a code goes beside the email that is under way.",
             ),
         ]
     }
@@ -316,7 +314,7 @@ impl<'a> Outgoing<'a> {
                 Ok(address) => to.push(address),
                 Err(_) => {
                     let why = Failure::refused("It isn't an address a mail server takes.");
-                    letter.left_out(address.email(), &why);
+                    letter.left_out(address, &why);
                 }
             }
         }
@@ -357,6 +355,11 @@ struct Way<'a> {
     reached: usize,
 }
 
+/// The address as the mail has it.
+fn named(address: &Address) -> laravel::mail::Address {
+    laravel::mail::Address::new(address.to_string())
+}
+
 impl<'a> Way<'a> {
     fn of(mail: &'a Outgoing<'a>) -> Self {
         Self {
@@ -383,6 +386,7 @@ impl<'a> Way<'a> {
             return;
         }
         let address = self.rest.remove(0);
+        self.mail.letter.whom.doubts(&named(&address));
         if self.is_their_turn {
             self.missed(address, why, false);
         } else {
@@ -400,9 +404,10 @@ impl<'a> Way<'a> {
     /// The server took nothing for `address`. For now, or for as long as this try lasts.
     fn missed(&mut self, address: Address, why: Failure, is_for_now: bool) {
         if is_for_now {
+            self.mail.letter.whom.doubts(&named(&address));
             self.waiting.push((address, why));
         } else {
-            self.mail.letter.left_out(address.as_ref(), &why);
+            self.mail.letter.left_out(&named(&address), &why);
             self.left_out.push(why);
         }
     }
@@ -411,16 +416,17 @@ impl<'a> Way<'a> {
     fn reached(&mut self, many: usize) {
         self.reached += many;
         let waiting = self.waiting.iter().map(|(address, _)| address);
-        let others = self.rest.iter().chain(waiting).chain(&self.aside);
-        self.mail.letter.went_to_all_but(others.map(AsRef::as_ref));
+        let others: Vec<_> = self.rest.iter().chain(waiting).chain(&self.aside).map(named).collect();
+        self.mail.letter.went_to_all_but(&others);
     }
 
     /// Nothing more comes of those that aren't through yet.
     fn end(mut self, why: Option<&Failure>) -> Result<SentMessage, Failure> {
         self.wait_no_more();
         if let Some(why) = why {
+            // Whatever it says of the mail or of this site, it is no word about somebody's address.
             for address in [std::mem::take(&mut self.rest), std::mem::take(&mut self.aside)].concat() {
-                self.missed(address, why.clone(), false);
+                self.missed(address, why.clone().for_now(), false);
             }
         }
 
@@ -441,16 +447,16 @@ async fn deliver(
     mail: &Outgoing<'_>,
 ) -> Result<SentMessage, Failure> {
     let mut way = Way::of(mail);
-    // How many calls in a row got nowhere, and how many brought the mail to nobody.
-    let (mut in_vain, mut for_nobody) = (0, 0);
+    // How many calls in a row got nowhere. One that settles an address or more did, whether or not that one has the mail:
+    // a server hangs up when so many addresses of a list don't exist. What ends these is the time there is.
+    let mut in_vain = 0;
     loop {
         let (reached, open) = (way.reached, way.open());
         let is_one_alone = open + way.aside.len() == 1;
         let ended = a_call(server, addresses, &mut way).await;
-        for_nobody = if way.reached > reached { 0 } else { for_nobody + 1 };
-        let is_further = way.open() < open && !is_one_alone && for_nobody < MOST_IN_VAIN;
+        let is_further = way.open() < open && !is_one_alone;
         match ended {
-            _ if for_nobody == 0 => in_vain = 0,
+            _ if way.reached > reached => in_vain = 0,
             // The next call is about fewer of them, and the one that ended this one isn't the first there.
             Err(failure) if failure.end() == End::NotNow && is_further => {}
             Err(failure) if way.reached == 0 => return Err(failure),
@@ -467,9 +473,14 @@ async fn deliver(
             way.is_their_turn = true;
             way.rest = std::mem::take(&mut way.aside);
         }
+        let pause = if way.waiting.is_empty() && (is_further || way.reached > reached) {
+            AFTER_A_GOOD_ONE
+        } else {
+            BETWEEN_CALLS * 2_u32.pow(in_vain)
+        };
         way.rest
             .extend(std::mem::take(&mut way.waiting).into_iter().map(|(address, _)| address));
-        tokio::time::sleep(BETWEEN_CALLS * 2_u32.pow(in_vain)).await;
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -583,7 +594,7 @@ async fn a_round(smtp: &mut AsyncSmtpConnection, options: &[MailParameter], way:
 
     let mail = way.mail;
     let handed = match ended {
-        Ok(()) => the_text(smtp, mail).await,
+        Ok(()) => the_text(smtp, mail, &taken).await,
         Err(failure) => Err(failure),
     };
     match handed {
@@ -592,10 +603,11 @@ async fn a_round(smtp: &mut AsyncSmtpConnection, options: &[MailParameter], way:
             Ok(())
         }
         Err(failure) => {
-            // Whoever may have it isn't sent it again, and a text it refuses is refused for the next, too.
+            // Whoever may have it isn't sent it again, and a text it refuses is refused for the next, too. The backup may
+            // take it.
             let is_for_now = failure.end() == End::NotNow;
             for address in taken {
-                way.missed(address, failure.clone(), is_for_now);
+                way.missed(address, failure.clone().for_now(), is_for_now);
             }
             Err(failure)
         }
@@ -603,11 +615,13 @@ async fn a_round(smtp: &mut AsyncSmtpConnection, options: &[MailParameter], way:
 }
 
 /// Hands over the mail's own text, for those the server said yes to.
-async fn the_text(smtp: &mut AsyncSmtpConnection, mail: &Outgoing<'_>) -> Result<(), Failure> {
+async fn the_text(smtp: &mut AsyncSmtpConnection, mail: &Outgoing<'_>, taken: &[Address]) -> Result<(), Failure> {
     let go = smtp.command(Data).await.map_err(|error| before_the_mail(&error))?;
     if !go.has_code(354) {
         return Err(out_of_turn());
     }
+    let taken: Vec<_> = taken.iter().map(named).collect();
+    mail.letter.whom.is_handed_to(&taken);
     mail.letter.handing_over();
     let answer = smtp.message(mail.mime).await.map_err(|error| after_the_mail(&error))?;
     if !answer.has_code(250) {

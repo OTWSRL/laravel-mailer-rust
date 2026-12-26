@@ -388,11 +388,7 @@ impl Service for Pigeons {
                 return sent.map_err(|_| Failure::not_now("The pigeons flew in a circle."));
             }
             Mood::LeavesOut => {
-                let first = letter
-                    .to()
-                    .first()
-                    .map(laravel::mail::Address::email)
-                    .unwrap_or_default();
+                let first = letter.to().first().expect("somebody to leave out");
                 let said = format!("no loft for {}, says {}", letter.subject(), settings.get("whistle"));
                 letter.left_out(first, &Failure::refused("no such loft").said(said));
                 return Ok(SentMessage::new(format!(
@@ -407,9 +403,10 @@ impl Service for Pigeons {
             }
             Mood::Tires => {
                 letter.handing_over();
-                let mut all: Vec<String> = letter.recipients().map(|one| one.email().to_owned()).collect();
+                let all: Vec<_> = letter.recipients().cloned().collect();
                 let mut state = self.world.state();
-                let others = all.split_off(state.room.unwrap_or(2).min(all.len()));
+                let (all, others) = all.split_at(state.room.unwrap_or(2).min(all.len()));
+                let all: Vec<String> = all.iter().map(|one| one.email().to_owned()).collect();
                 if !all.is_empty() {
                     state.arrived.push(Arrived {
                         by: loft,
@@ -418,7 +415,7 @@ impl Service for Pigeons {
                     });
                 }
                 drop(state);
-                letter.went_to_all_but(others.iter().map(String::as_str));
+                letter.went_to_all_but(others);
                 return Err(Failure::busy("The pigeons have too many letters."));
             }
             Mood::Quotes => {
