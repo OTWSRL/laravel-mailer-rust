@@ -313,6 +313,13 @@ pub(crate) fn problem(config: &Config) -> Option<String> {
         return Some("MAILER_INSTEAD_OF is set, and the connections aren't this application's mailer".to_owned());
     }
     if let Some((one, member)) = own.and_then(|own| goes_round(config, own, &instead)) {
+        if settings.keeps_name && instead.contains(&member) {
+            return Some(format!(
+                "the mailer `{one}` hands its mails to `{member}`, and MAILER_INSTEAD_OF puts the connections in the place \
+                 of that one, while MAILER_KEEPS_NAME leaves `{one}` as it is. Take `{member}` out of MAILER_INSTEAD_OF, \
+                 or leave MAILER_KEEPS_NAME out"
+            ));
+        }
         return Some(format!(
             "the mailer `{one}` hands its mails to `{member}`, and the connections stand in the place of that one. Call \
              `otwdesign_mailer::take_over(config)` in `with_config`, after the mailer"

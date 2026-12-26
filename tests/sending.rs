@@ -241,6 +241,18 @@ async fn what_was_queued_before_goes_the_way_mail_goes_now() -> laravel::Result<
     // The tests' host sets its mailer up after the package's provider.
     with(&world).create().scope(async || ()).await;
     assert!(passed_by() > 0, "whoever runs the site is told");
+    // One that keeps its name was told where such a mail goes.
+    let app = with(&world)
+        .with_env("MAILER_KEEPS_NAME", "true")
+        .with_env("MAIL_MAILER", "keeps")
+        .with_config(|config, _| {
+            config
+                .mail
+                .add_mailer("keeps", laravel::config::mail::MailerConfig::custom("own"));
+        })
+        .create();
+    app.scope(async || ()).await;
+    assert_eq!(logged("its mailer `keeps` up after").len(), 0);
     let app = with(&world)
         .with_env("QUEUE_CONNECTION", "database")
         .with_config(|config, _| otwdesign_mailer::take_over(config))
@@ -445,7 +457,12 @@ async fn a_connection_sends_no_mail_with_an_option_that_nobody_reads() -> larave
                 assert_eq!((sent.is_ok(), arrived), (ignored, usize::from(ignored)));
                 if !ignored {
                     let problem = entries().await?.pop().expect("an entry").problem.unwrap_or_default();
-                    assert!(problem.contains("a transport option"), "{problem}");
+                    let named = if carried {
+                        "the transport option `sandbox`"
+                    } else {
+                        "with neither `carries` nor `ignores`"
+                    };
+                    assert!(problem.contains(&format!("{named})")), "{problem}");
                 }
 
                 // What the mail says stands at the service that doesn't get it: it would go out empty.
@@ -453,9 +470,13 @@ async fn a_connection_sends_no_mail_with_an_option_that_nobody_reads() -> larave
                     .subject("Hello")
                     .with(mail::resend::Template::new("order"));
                 assert!(send(template).await.is_err());
-                // And whoever wants no news of a topic would get them.
+                // And whoever wants no news of a topic would get them. The option's name says what to look for.
                 let topic = note("News").with(mail::resend::Topic::new("news"));
-                assert!(send(topic).await.is_err());
+                let why = send(topic).await.map(drop).unwrap_err().to_string();
+                assert!(
+                    why.contains(<mail::resend::Topic as mail::TransportOption>::NAME),
+                    "{why}"
+                );
                 assert_eq!(world.arrived().len() + office.taken().len(), 0);
 
                 // The marks of the admin say nothing that a service has to know.
@@ -680,6 +701,21 @@ async fn a_mailer_of_before_is_still_there_for_the_applications_own() -> laravel
     let said = app.boot().await.expect_err("it doesn't start").to_string();
     assert!(
         said.contains("`both` hands its mails to `resend`") && said.contains("take_over(config)"),
+        "{said}"
+    );
+    // Where the own failover keeps its name and one of its members doesn't, it is said which of the two to change.
+    let app = today(with(&world), "both")
+        .with_env("MAILER_KEEPS_NAME", "true")
+        .with_env("MAILER_INSTEAD_OF", "spare")
+        .with_config(|config, _| {
+            config.mail.add_mailer("spare", Definition::custom("own"));
+            config.mail.add_mailer("both", Definition::failover(["own", "spare"]));
+            otwdesign_mailer::take_over(config);
+        })
+        .create();
+    let said = app.boot().await.expect_err("it doesn't start").to_string();
+    assert!(
+        said.contains("Take `spare` out of MAILER_INSTEAD_OF, or leave MAILER_KEEPS_NAME out"),
         "{said}"
     );
     let app = with(&world)

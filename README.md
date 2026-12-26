@@ -130,9 +130,13 @@ queued mail that it took without an answer may come twice.
   mail is refused.
 - **When some have the mail and a connection fails for the others,** it goes on for the others alone: the same service is
   asked again when it only had too much to do, and then the backup is. Nobody who is known to have it gets it a second
-  time, and hidden recipients don't see one another. An address at which a mail server ends the call is asked about after all the others.
-  Whoever stays without the mail is named in the log's entry, which says "Not to everybody" then. The queue doesn't try such
-  a mail again: it would go to all of them once more.
+  time, and hidden recipients don't see one another. Each address gets a mail once, however often it stands on it. An
+  address at which a mail server ends the call is asked about after all the others.
+- **Whoever is still without it then gets it later, as an email of their own:** through the queue, with an entry of its own,
+  and to nobody else. That needs a queue that a worker works through. With `QUEUE_CONNECTION=sync`, and for an email that is
+  sent inside a transaction on SQLite, they stay without it. Those whom a service refuses for good do so as well. The
+  log's entry says "Not to everybody", names up to a hundred of them with the reason, and counts the rest. The queue doesn't
+  try the first email again: it would go to all of them once more.
 - **A mail with an option that the connection's service doesn't read isn't sent through it.** A package tells its own mailer
   about a mail with a transport option, and it may be what keeps the mail from the person it is addressed to. Resend reads
   `Template` and `Topic`. Of one that is a mere note the application says so, with `app.mailer().ignores::<Campaign>()`.
@@ -152,17 +156,24 @@ service that is asked over HTTP. Who can cause a mail says how it gets one:
 - **All others** go in the order they came.
 
 **The pages of your application take turns as well.** However many mails somebody has one page send, the next page's mail
-waits for one or two of them and no longer. Nobody but you knows which page a mail is from, so name its line, with a mark of
-the admin's: `.with(otwdesign_admin::mail::Line::of("shop.orders"))`. A mail without one goes by its subject, without the numbers in it. That
-does for a page whose mails all have the same words there. Those of a page that puts a visitor's words into the subject look
-like a new page each, and all pages that weren't seen lately have one turn together. A page that is flooded still holds up
-its own mails: limit how often one visitor may ask, as the framework's `throttle` does.
+waits for one or two of them and no longer. Nobody but you knows which page a mail is from, so **give its line a name.** Say
+the name when the application starts, `app.admin().mail_line("shop.orders")` in a provider's `register`, and with each mail:
+`.with(otwdesign_admin::mail::Line::of("shop.orders"))`. Only a name that was said at the start counts, so nobody makes one up.
+
+**All mails without a name stand in one line together,** and among themselves go by their subject. A page that puts a
+visitor's words into its subjects can fill that line, and then nothing of the other pages in it goes. So name the lines of
+the pages that matter: a password, an order, a booking. A page that is flooded still holds up its own mails: limit how often
+one visitor may ask, as the framework's `throttle` does.
+
+**The number is each copy's own.** With three copies of the application a server that takes six calls at once needs a "2" under
+"Emails at once". With more the server turns some away, and a flood in one copy takes the others' calls.
 
 Of several codes or private mails that wait the newest goes first, and one address never has all places. When more than 200
 wait, the page that has the most loses one.
 
 When a service says that it was asked too often, all but the codes rest for a second and are then tried again, an ordinary
-mail up to four times.
+mail for up to five seconds. One other mail asks meanwhile, since a service may say so of a single address. When that one goes, the
+rest is over.
 
 A mail waits for a place for half of its time at most. Then it is the backup's turn, or the queue's. An ordinary one waits
 for up to fifteen seconds at its last connection. **What comes in bursts belongs into the queue:** `mail::to(..).queue(..)`.
@@ -178,8 +189,8 @@ four times at the very most. It knows from the log that there was a try: without
 written, the queue doesn't try such a mail again. A queued mail may also come twice when its worker is stopped right after
 the mail went and before the queue was told, as with everything a queue does.
 
-Resend is told each mail's own id and sends it once, however often it is asked within a day, so the queue tries such a mail
-as often as any other. The other services take no such id. A newsletter that must not come twice needs a service that keeps
+Resend is told a key with each mail, its own id, and sends it once, however often it is asked within a day, so the queue tries
+such a mail as often as any other. The other services take no such id. A newsletter that must not come twice needs a service that keeps
 count itself.
 
 A mail server that takes the call and then says nothing at all was never handed the mail. That counts as one that can't be
@@ -211,8 +222,10 @@ certificates. So send a test email before you choose one, and look whether it ar
 - **A file that a mail names by its address** (`Attachment::from_url`) is fetched from the public internet alone, not even
   from a server in `MAILER_HOSTS_INSIDE`, and through no proxy. Resend is given the address and fetches it itself. Files
   from the web stay in memory until their mail has gone. Those of all mails take 100 MB together in each copy of the
-  application, not counting the first 256 KB of each mail, and the mails of one [page](#many-at-once) no more than what they
-  leave to the others: 50 MB. A mail that finds no room is let down at once, and the backup or the queue has its turn.
+  application, not counting the first 256 KB of each mail. The mails of one [line](#many-at-once) take no more than what they
+  leave to the others: 50 MB, and those without a name are one line here, too. Within a line a mail takes no more than it leaves
+  to the next, unless it is the only one: so one with 25 MB goes at a time, and smaller ones beside it. A mail that finds no room is let
+  down at once, and the backup or the queue has its turn.
 - **Encryption that was asked for isn't done without.** With STARTTLS a server that doesn't offer it gets no mail, and a
   certificate that isn't valid for the server's name is refused. There is no box to switch that off: for a certificate of
   your own, name its file in `MAILER_CA_FILE`. "None" with a password is refused, unless the server is one of
@@ -289,11 +302,12 @@ the service or the server took the email. Whether it reached the inbox isn't kno
   counts as one that lets its reader in. So harmless mails aren't kept either: one with a parcel's or an order's number of
   six digits or more in a link, a video's link, a link with `utm_content=button-1a`, or one to
   `/activate-your-offer/winter`. What a button of a form in a mail sends along counts as a link.
-- **Files aren't kept,** and neither are the pictures that a mail holds itself (`data:image/…`): one of them may be the square
-  of dots that signs somebody in. The entry says so, and such a mail isn't sent again.
+- **Files aren't kept,** and neither are the pictures that a mail holds itself: one of them may be the square of dots that
+  signs somebody in. That is so whether it is a picture (`data:image/…`), a drawing (`<svg>`) or a pattern of small coloured
+  cells or of block letters. The entry says so, and such a mail isn't sent again.
 - **That wall has holes:** in the text of a mail that nobody marked, "Your code is 123456" is kept where keeping is switched
-  on, and so is a link whose secret looks like a word or a short number, `/go/kqzvxjwbplmr` or `?k=48213`. People who manage
-  users can read it. Look at what your packages send, and ask their authors for the mark.
+  on, and so is a link whose secret looks like a word or a short number, `/go/kqzvxjwbplmr`, `myapp:kqzvxjwbpl` or `?k=48213`, and a
+  picture that is drawn in still another way. People who manage users can read it. Look at what your packages send, and ask their authors for the mark.
 - **At a browser that was left open nobody reads a subject or a text.** Whoever manages users is shown them for fifteen
   minutes after they typed their password, as with the admin's own form of a user, and presses "Show" and types it again
   after that. `ADMIN_CONFIRM_PASSWORD=false` switches off both questions.
@@ -453,15 +467,19 @@ app.mailer().service(Pigeons);
 - **`check` judges what was typed,** beyond what the fields ask for, and has five seconds. When it fails, hangs or panics,
   nothing is saved and the person is told so. They are shown 250 characters of what it answers.
 - **`at_once` says how many mails your service is given at once** by each copy of the application: ten unless you say another
-  number. Answer `Failure::busy` when it has too many all the same: a private mail is then tried again while it has time.
+  number. Answer `Failure::busy` when it has too many all the same, or was asked too often: the others rest for a moment then,
+  and the mail is tried again.
 - **Say `letter.handing_over()` right before the mail leaves.** From then on an ordinary mail's slow answer is waited for,
   and the backup doesn't send the same mail meanwhile. With `letter.says_when()` before it you promise that nothing leaves
   earlier, so a mail that never got that far is known not to have gone.
-- **Say `letter.goes_once()`** when your service is given `letter.id()` as its key against sending twice: then a mail without
-  an answer is tried again as often as any other.
+- **`letter.goes_once()` gives you a key against sending twice,** for a service that takes one. By asking for it you say
+  that your service gets it, and a mail without an answer is tried again as often as any other. A mail to hidden recipients
+  is given to your service several times, to somebody else each time, and has another key each time. So don't take `letter.id()`.
 - **Not everybody:** say `letter.left_out(address, &why)`, with a `Failure` as the reason, for an address that your service
   didn't take while it took the others, and `letter.went_to_all_but(others)` as it goes, when it takes the mail for a few at a
-  time. When it fails then, the mail goes on for the others: `letter.to()`, `cc()` and `bcc()` hold those who don't have it
+  time. Say `letter.handing_over()` again before the next few. Both take the `Address` that the letter gave you. Capital
+  letters make no difference, and an address that isn't on the mail makes it one of which nobody knows who has it. When your
+  service fails then, the mail goes on for the others: `letter.to()`, `cc()` and `bcc()` hold those who don't have it
   yet and nobody else. When only hidden recipients are left, your service is given the mail for each of them alone, in
   `to()`, unless `needs_to` says that it can do with none.
 - **Say with `reads` which transport options your service reads** from `letter.option::<T>()`:
