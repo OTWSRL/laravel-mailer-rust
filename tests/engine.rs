@@ -11,7 +11,7 @@ use laravel::db::{self, col, values};
 use laravel::mail::{self, Attachment, Message, SentMessage};
 use laravel::testing::prelude::*;
 use otwdesign_admin::mail::{Private, Reach, reaches_people};
-use otwdesign_mailer::Failure;
+use otwdesign_mailer::{Failure, Letter, Settings};
 use serde_json::json;
 
 const COOP: [(&str, &str); 5] = [
@@ -715,39 +715,70 @@ async fn a_secret_goes_nowhere_but_where_it_was_typed_for() -> laravel::Result<(
 }
 
 /// Whom a service left out and the number it gave a mail stand in the log, which people read who are shown
-/// neither the mail's subject nor the connection's key.
+/// neither the mail nor the connection's key.
 #[laravel::test]
-async fn what_a_service_says_of_a_mail_that_went_holds_no_key_and_no_subject() -> laravel::Result<()> {
+async fn what_a_service_says_of_a_mail_that_went_holds_no_key_and_nothing_of_the_mail() -> laravel::Result<()> {
     let world = World::default();
     let app = with(&world).create();
     app.scope(async || {
         choose(Some(loft("Coop").await?), None).await?;
         world.loft("Coop", Mood::LeavesOut);
-        let mail = note("Your code is 482913").with(Private);
-        mail::to(["bo@example.test", "ada@example.test"]).send(mail).await?;
-        let entry = entries().await?.pop().expect("an entry");
-        let problem = entry.problem.unwrap_or_default();
-        assert_eq!(entry.status, "sent");
-        assert_eq!(entry.service_id, None, "it held the key");
-        assert!(problem.contains("Coop: Not to bo@example.test: "), "{problem}");
-        assert!(!problem.contains("whistle") && !problem.contains("482913"), "{problem}");
+        for is_private in [true, false] {
+            let mut mail = note("Your code is 482913");
+            if is_private {
+                mail = mail.with(Private);
+            }
+            mail::to(["bo@example.test", "ada@example.test"]).send(mail).await?;
+            let entry = entries().await?.pop().expect("an entry");
+            assert_eq!(entry.status, "sent");
+            assert_eq!(entry.service_id, None, "it held the key");
+            assert_eq!(
+                entry.problem.as_deref(),
+                Some("Coop: Not to bo@example.test: no such loft")
+            );
+        }
 
         Ok(())
     })
     .await
 }
 
-/// Whatever a service gives as an address, a reason or an id, what is written down names the mail's own addresses and
-/// holds nothing of the key or of the mail: people read the log who are shown neither.
+/// What a mail says, in the writings a provider's answer may repeat it in.
+fn repeated(settings: &Settings, letter: &Letter<'_>) -> String {
+    let text = letter.text().unwrap_or_default();
+    let percent: String = text.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    let digits: Vec<String> = text.chars().filter(char::is_ascii_digit).map(String::from).collect();
+    let as_json = json!({ "text": format!("\n{text}") });
+    let whistle = settings.get("whistle");
+
+    format!(
+        "{} {text} {as_json} {percent} {} {whistle}",
+        letter.subject(),
+        digits.join(",")
+    )
+}
+
+/// What a service of another author was answered goes into no log, in whatever writing: it may hold a code or a link
+/// that lets its reader in. A reason can't hold it, for it stands in the program, and the number the service gives a
+/// private mail isn't kept.
 #[laravel::test]
 async fn a_service_that_passes_on_what_it_was_told_puts_none_of_it_into_the_log() -> laravel::Result<()> {
     keep_the_log();
-    let answers: [(&str, Answer, &str); 7] = [
+    let answers: [(&str, Answer, &str); 5] = [
+        (
+            "the words of a no",
+            |settings, letter| {
+                let failure = Failure::refused("Not taken.").numbered("HTTP", 422);
+
+                Err(failure.said(repeated(settings, letter)))
+            },
+            "Coop: Not taken (HTTP 422).",
+        ),
         (
             "an answer as the address",
             |settings, letter| {
-                let line = format!("bo@example.test ({}), {}", letter.subject(), settings.get("whistle"));
-                letter.left_out(&line, "no such loft");
+                let line = format!("bo@example.test: {}", repeated(settings, letter));
+                letter.left_out(&line, &Failure::not_now("no such loft").said(&line));
                 Ok(SentMessage::new("1"))
             },
             "Coop: Not to an address it named in other words: no such loft",
@@ -755,9 +786,8 @@ async fn a_service_that_passes_on_what_it_was_told_puts_none_of_it_into_the_log(
         (
             "an answer as whom it hasn't brought it",
             |settings, letter| {
-                let line = format!("bo@example.test ({}), {}", letter.subject(), settings.get("whistle"));
                 letter.handing_over();
-                letter.went_to_all_but([line.as_str()]);
+                letter.went_to_all_but([repeated(settings, letter).as_str()]);
                 Err(Failure::not_now("no wind"))
             },
             "Coop: Not to an address it named in other words: no wind",
@@ -765,68 +795,54 @@ async fn a_service_that_passes_on_what_it_was_told_puts_none_of_it_into_the_log(
         (
             "an address in other letters",
             |_, letter| {
-                letter.left_out(" BO@Example.test", "no such loft");
+                letter.left_out(" BO@Example.test", &Failure::not_now("no such loft"));
                 Ok(SentMessage::new("1"))
             },
             "Coop: Not to bo@example.test: no such loft",
         ),
         (
-            "the subject in small letters",
-            |_, letter| {
-                letter.left_out("bo@example.test", &letter.subject().to_lowercase());
-                Ok(SentMessage::new("1"))
-            },
-            "Coop: Not to bo@example.test: …",
-        ),
-        (
-            "half of the subject",
-            |_, letter| {
-                let half = letter.subject().replace("Your", "").to_lowercase();
-                Err(Failure::refused(format!("not taken (HTTP 422): {half}")))
-            },
-            "not taken (HTTP 422): …",
-        ),
-        (
-            "what the text says",
-            |_, letter| {
-                let text = letter.text().unwrap_or_default();
-                Err(Failure::refused(format!("not taken (HTTP 422): {text}")))
-            },
-            "not taken (HTTP 422): Hello, it",
-        ),
-        (
-            "the subject as the id",
-            |_, letter| Ok(SentMessage::new(format!("1-{}", letter.subject()))),
+            "an answer as the mail's number",
+            |_, letter| Ok(SentMessage::new(repeated(&Settings::default(), letter))),
             "",
         ),
     ];
-    for code in ["KXWQ-PLRT", "482913", "482 913"] {
+    for code in ["KXWQ-PLRT", "482913", "https://site.test/new-password#1.17983.043accb6"] {
         for (how, answer, said) in answers {
             let world = World::default();
             world.state().answer = Some(answer);
-            let app = with(&world).create();
+            let app = with(&world).with_env("QUEUE_CONNECTION", "database").create();
             app.scope(async || {
                 choose(Some(loft("Coop").await?), None).await?;
                 let mail = Message::new()
                     .subject(format!("Your code is {code}"))
-                    .text(format!("Hello, it is {code}, for ten minutes."))
+                    .text(format!("Hello, it is\n{code}\nfor ten minutes."))
                     .with(Private);
-                let _ = mail::to(["ada@example.test", "bo@example.test"]).send(mail).await;
+                let to = mail::to(["ada@example.test", "bo@example.test"]);
+                to.queue(mail).await?;
+
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+            app.command("queue:work --stop-when-empty").await;
+            app.scope(async || {
                 let entry = entries().await?.pop().expect("an entry");
-                let all = format!("{:?} {:?}", entry.problem, entry.service_id).to_lowercase();
-                for part in ["whistle", "482", "913", "kxwq", "plrt"] {
-                    assert!(!all.contains(part), "{how}, {code}: {all}");
+                assert_eq!(entry.problem.unwrap_or_default(), said, "{how}, {code}");
+                assert_eq!(entry.service_id, None, "{how}, {code}");
+                let failed: Vec<String> = db::table("failed_jobs").pluck("error").await?;
+                assert_eq!(failed.len(), usize::from(how == "the words of a no"), "{how}");
+                for error in failed {
+                    assert!(error.contains("Not taken (HTTP 422)."), "{error}");
+                    assert!(!error.contains("whistle of") && !error.contains(code), "{error}");
                 }
-                let problem = entry.problem.unwrap_or_default();
-                assert!(problem.contains(said), "{how}, {code}: {problem}");
 
                 Ok::<_, laravel::Error>(())
             })
             .await?;
         }
-    }
-    for part in ["whistle of", "kxwq", "KXWQ", "482913", "482 913"] {
-        assert!(logged(part).is_empty(), "{part}: {:?}", logged(part));
+        let percent: String = code.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        for part in [code, percent.as_str(), "whistle of", "4,8,2,9,1,3"] {
+            assert!(logged(part).is_empty(), "{part}: {:?}", logged(part));
+        }
     }
 
     Ok(())
@@ -1049,9 +1065,10 @@ async fn a_mail_that_nobody_gets_is_not_sent() -> laravel::Result<()> {
     let world = World::default();
     world.state().answer = Some(|settings, letter| {
         if settings.get("loft") == "Coop" {
-            letter.left_out("Ada@example.test", "The mailbox is full.");
-            letter.left_out("bo@example.test", "No such person.");
-            letter.left_out("somebody@else.test", "Who?");
+            let left_out = |who: &str, why: &'static str| letter.left_out(who, &Failure::not_now(why));
+            left_out("Ada@example.test", "The mailbox is full.");
+            left_out("bo@example.test", "No such person.");
+            left_out("somebody@else.test", "Who?");
         }
 
         Ok(SentMessage::new("1"))

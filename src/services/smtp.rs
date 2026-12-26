@@ -306,7 +306,10 @@ impl<'a> Outgoing<'a> {
         for address in letter.recipients() {
             match read(address) {
                 Ok(address) => to.push(address),
-                Err(_) => letter.left_out(address.email(), "It isn't an address a mail server takes."),
+                Err(_) => {
+                    let why = Failure::refused("It isn't an address a mail server takes.");
+                    letter.left_out(address.email(), &why);
+                }
             }
         }
         if to.is_empty() {
@@ -356,7 +359,7 @@ impl<'a> Way<'a> {
         if is_for_now {
             self.waiting.push((address, why));
         } else {
-            self.mail.letter.left_out(address.as_ref(), why.why());
+            self.mail.letter.left_out(address.as_ref(), &why);
             self.left_out.push(why);
         }
     }
@@ -471,18 +474,16 @@ fn options(smtp: &AsyncSmtpConnection, way: &mut Way<'_>) -> Result<Vec<MailPara
     if is_other && smtp.server_info().supports_feature(Extension::SmtpUtfEight) {
         options.push(MailParameter::SmtpUtfEight);
     } else if is_other {
-        let no = |whose: &str| {
-            Failure::refused(format!(
-                "The mail server takes only addresses in plain letters and digits, and {whose} has another."
-            ))
-        };
         if has_other_letters(&way.mail.from) {
-            return Err(no("the sender's"));
+            return Err(Failure::refused(
+                "The mail server takes only addresses in plain letters and digits, and the sender's has another.",
+            ));
         }
         let (others, plain) = std::mem::take(&mut way.rest).into_iter().partition(has_other_letters);
         way.rest = plain;
         for address in others {
-            way.missed(address, no("this one"), false);
+            let why = "The mail server takes only addresses in plain letters and digits, and this one has another.";
+            way.missed(address, Failure::refused(why), false);
         }
     }
     if !way.mail.mime.is_ascii() && smtp.server_info().supports_feature(Extension::EightBitMime) {
@@ -606,11 +607,12 @@ fn about(error: &Error) -> Option<(u8, u16, u16)> {
 fn at_an_address(error: &Error) -> Failure {
     let failure = match (error.status().map(u16::from), about(error)) {
         // 5.1.7 and 5.1.8 are about the sender's address.
-        (Some(code @ 500..), Some((5, 1, detail))) if !matches!(detail, 7 | 8) => Failure::refused(format!(
-            "The mail server doesn't take this address (SMTP {code}, 5.1.{detail})."
-        )),
+        (Some(code @ 500..), Some((5, 1, detail))) if !matches!(detail, 7 | 8) => Failure::of(
+            End::Refused,
+            format!("The mail server doesn't take this address (SMTP {code}, 5.1.{detail})."),
+        ),
         (Some(code @ 500..), _) => {
-            Failure::not_now(format!("The mail server doesn't take this address (SMTP {code})."))
+            Failure::not_now("The mail server doesn't take this address.").numbered("SMTP", code)
         }
         _ => return before_the_mail(error),
     };
@@ -621,14 +623,15 @@ fn at_an_address(error: &Error) -> Failure {
 /// What a failure means while the mail's text is still here.
 fn before_the_mail(error: &Error) -> Failure {
     let failure = match error.status().map(u16::from) {
-        Some(530) => Failure::not_now("The mail server asks for a user name and a password (SMTP 530)."),
+        Some(530) => Failure::not_now("The mail server asks for a user name and a password.").numbered("SMTP", 530),
         // It is about this site, its address or what it may send today, and not about the mail, which the
         // server hasn't seen.
-        Some(code @ 500..) => Failure::not_now(format!("The mail server takes no mail from this site (SMTP {code}).")),
-        Some(code @ (421 | 432)) => Failure::busy(format!(
-            "The mail server has too many calls and can't take the mail right now (SMTP {code})."
-        )),
-        Some(code) => Failure::not_now(format!("The mail server can't take the mail right now (SMTP {code}).")),
+        Some(code @ 500..) => Failure::not_now("The mail server takes no mail from this site.").numbered("SMTP", code),
+        Some(code @ (421 | 432)) => {
+            Failure::busy("The mail server has too many calls and can't take the mail right now.")
+                .numbered("SMTP", code)
+        }
+        Some(code) => Failure::not_now("The mail server can't take the mail right now.").numbered("SMTP", code),
         None if is_about_encryption(error) => Failure::not_now(
             "No encrypted connection came about: the port and the encryption may not belong together, or the server's \
              certificate isn't valid for its name.",
@@ -656,12 +659,10 @@ fn causes(error: &Error) -> impl Iterator<Item = &(dyn std::error::Error + 'stat
 
 fn at_sign_in(error: &Error) -> Failure {
     let failure = match error.status().map(u16::from) {
-        Some(code @ 500..) => Failure::not_now(format!(
-            "The mail server didn't accept the user name and the password (SMTP {code})."
-        )),
-        Some(code) => Failure::not_now(format!(
-            "The mail server can't sign the site in right now (SMTP {code})."
-        )),
+        Some(code @ 500..) => {
+            Failure::not_now("The mail server didn't accept the user name and the password.").numbered("SMTP", code)
+        }
+        Some(code) => Failure::not_now("The mail server can't sign the site in right now.").numbered("SMTP", code),
         None if error.is_client() => {
             Failure::not_now("The mail server offers no way of signing in that this site knows (PLAIN and LOGIN).")
         }
@@ -676,7 +677,7 @@ fn after_the_mail(error: &Error) -> Failure {
     let failure = match (error.status().map(u16::from), about(error)) {
         // 5.4 is about the way there and what may be sent in a day, 5.7 about who may send.
         (Some(500..), Some((_, 4 | 7, _))) | (Some(..500), _) => return before_the_mail(error),
-        (Some(code), _) => Failure::refused(format!("The mail server refused the mail (SMTP {code}).")),
+        (Some(code), _) => Failure::refused("The mail server refused the mail.").numbered("SMTP", code),
         (None, _) => {
             Failure::not_known("The connection to the mail server broke before it answered, so the mail may have gone.")
         }

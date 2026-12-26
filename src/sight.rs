@@ -49,6 +49,8 @@ impl Sight {
     pub(crate) fn of_entry(self, mut entry: Logged) -> Logged {
         if !self.is_whole() {
             entry.subject = None;
+            // A service of another author may pass on what it was handed as its number for the mail.
+            entry.service_id = None;
         }
 
         entry
@@ -93,14 +95,16 @@ mod tests {
             more: 0,
             subject: Some("Say 4829 to enter".to_owned()),
             content: "kept".to_owned(),
-            service_id: None,
+            service_id: Some("482913-1".to_owned()),
             problem: None,
             repeats: None,
             created_at: laravel::time::Timestamp::UNIX_EPOCH,
             updated_at: laravel::time::Timestamp::UNIX_EPOCH,
         };
         for (sight, is_shown) in [(Sight::Envelope, false), (Sight::Asked, false), (Sight::Whole, true)] {
-            assert_eq!(sight.of_entry(entry.clone()).subject.is_some(), is_shown, "{sight:?}");
+            let entry = sight.of_entry(entry.clone());
+            assert_eq!(entry.subject.is_some(), is_shown, "{sight:?}");
+            assert_eq!(entry.service_id.is_some(), is_shown, "{sight:?}");
         }
         assert!(Sight::Envelope < Sight::Asked && Sight::Asked < Sight::Whole);
     }

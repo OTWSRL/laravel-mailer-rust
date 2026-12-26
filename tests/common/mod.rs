@@ -263,6 +263,11 @@ impl Pigeons {
     }
 }
 
+/// More than a person reads.
+const LONG_REASON: &str = "The pigeons are out. The pigeons are out. The pigeons are out. The pigeons are out. The pigeons \
+                           are out. The pigeons are out. The pigeons are out. The pigeons are out. The pigeons are \
+                           out. The pigeons are out. The pigeons are out. The pigeons are out. The pigeons are out. ";
+
 impl Service for Pigeons {
     fn id(&self) -> &str {
         "pigeons"
@@ -388,21 +393,17 @@ impl Service for Pigeons {
                     .first()
                     .map(laravel::mail::Address::email)
                     .unwrap_or_default();
-                let why = format!("no loft for {}, says {}", letter.subject(), settings.get("whistle"));
-                letter.left_out(first, &why);
+                let said = format!("no loft for {}, says {}", letter.subject(), settings.get("whistle"));
+                letter.left_out(first, &Failure::refused("no such loft").said(said));
                 return Ok(SentMessage::new(format!(
                     "id-{}",
                     settings.get("whistle").to_uppercase()
                 )));
             }
             Mood::Refuses => {
-                return Err(
-                    Failure::refused("The pigeons refused the mail (feather 5).").said(format!(
-                        "not {}, says {}",
-                        letter.subject(),
-                        settings.get("whistle")
-                    )),
-                );
+                return Err(Failure::refused("The pigeons refused the mail.")
+                    .numbered("feather", 5)
+                    .said(format!("not {}, says {}", letter.subject(), settings.get("whistle"))));
             }
             Mood::Tires => {
                 letter.handing_over();
@@ -421,11 +422,13 @@ impl Service for Pigeons {
                 return Err(Failure::busy("The pigeons have too many letters."));
             }
             Mood::Quotes => {
-                return Err(Failure::refused(format!("Pigeons that quote: “{}”.", letter.subject())));
+                let said = format!("Pigeons that quote: “{}”.", letter.subject());
+
+                return Err(Failure::refused("The pigeons quote.").said(said));
             }
-            Mood::Explains => return Err(Failure::not_now("The pigeons are out. ".repeat(20))),
+            Mood::Explains => return Err(Failure::not_now(LONG_REASON)),
             Mood::Later => return Err(Failure::not_now("The pigeons are asleep.")),
-            Mood::Rambles => return Err(Failure::refused("Coo ".repeat(5_000_000))),
+            Mood::Rambles => return Err(Failure::refused("They coo.").said("Coo ".repeat(5_000_000))),
             Mood::Unsure => return Err(Failure::not_known("The pigeon didn't come back.")),
             Mood::Hangs => std::future::pending().await,
             Mood::Panics => panic!("a cat with {}", settings.get("whistle")),

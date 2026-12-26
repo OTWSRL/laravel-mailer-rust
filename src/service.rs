@@ -213,43 +213,68 @@ pub struct Failure {
     is_busy: bool,
     is_repeatable: bool,
     why: String,
+    /// Whether the reason ends with a number in brackets.
+    is_numbered: bool,
     said: Option<String>,
 }
 
 impl Failure {
     /// This mail will never go through this connection.
     ///
-    /// `why` is written into the email log and the application's log. Say it in your own words,
-    /// with the service's number for it: "Postmark refused the mail (HTTP 422)." What a service
-    /// answers may repeat the mail or the key, so it goes into [`said`](Self::said) and nowhere
-    /// else.
+    /// `why` is written into the email log and the application's log, which people read who are shown neither the
+    /// mail nor the key. So it is a sentence that stands in your program, and what the service calls the reason goes
+    /// beside it as a [number](Self::numbered). What a service answers may repeat the mail or the key, in whatever
+    /// writing: it goes into [`said`](Self::said) and nowhere else.
+    ///
+    /// ```
+    /// use otwdesign_mailer::Failure;
+    ///
+    /// let failure = Failure::refused("Postmark refused the mail.").numbered("HTTP", 422);
+    /// assert_eq!(failure.why(), "Postmark refused the mail (HTTP 422).");
+    /// ```
+    ///
+    /// A reason that is put together while the mail is on its way isn't taken:
+    ///
+    /// ```compile_fail
+    /// # let answer = String::from("no such code: 482913");
+    /// otwdesign_mailer::Failure::refused(&format!("Postmark refused the mail: {answer}"));
+    /// ```
     #[must_use]
-    pub fn refused(why: impl AsRef<str>) -> Self {
-        Self::new(End::Refused, why.as_ref())
+    pub fn refused(why: &'static str) -> Self {
+        Self::of(End::Refused, why)
     }
 
     /// The service couldn't take the mail now. `why` as for [`refused`](Self::refused).
     #[must_use]
-    pub fn not_now(why: impl AsRef<str>) -> Self {
-        Self::new(End::NotNow, why.as_ref())
+    pub fn not_now(why: &'static str) -> Self {
+        Self::of(End::NotNow, why)
     }
 
     /// The service takes no more mails at this moment, and will in the next: it has too many calls, or
     /// was asked too often. It is [`not_now`](Self::not_now), and a private mail, which somebody waits
     /// for, is tried again while there is time. `why` as for [`refused`](Self::refused).
     #[must_use]
-    pub fn busy(why: impl AsRef<str>) -> Self {
-        Self {
-            is_busy: true,
-            ..Self::not_now(why)
-        }
+    pub fn busy(why: &'static str) -> Self {
+        Self::not_now(why).for_a_moment()
     }
 
     /// The mail was handed over and no answer came, so it may have gone. `why` as for
     /// [`refused`](Self::refused).
     #[must_use]
-    pub fn not_known(why: impl AsRef<str>) -> Self {
-        Self::new(End::NotKnown, why.as_ref())
+    pub fn not_known(why: &'static str) -> Self {
+        Self::of(End::NotKnown, why)
+    }
+
+    /// The same with the service's number for it behind the reason, and what kind of number that is: `"HTTP"` and
+    /// 422. One more goes beside the first.
+    #[must_use]
+    pub fn numbered(mut self, kind: &'static str, number: u16) -> Self {
+        let (end, before) = if self.is_numbered { (").", ", ") } else { (".", " (") };
+        let words = self.why.strip_suffix(end).unwrap_or(&self.why);
+        self.why = cleaned(&format!("{words}{before}{kind} {number})."));
+        self.is_numbered = true;
+
+        self
     }
 
     /// The service's own words. They are shown to the person who sends a test email, whose text
@@ -261,33 +286,34 @@ impl Failure {
         self
     }
 
-    /// The same without what the reason repeats of the mail: it is read by people who aren't shown one.
-    pub(crate) fn without(mut self, letter: &Letter<'_>) -> Self {
-        self.why = letter.not_repeated(&self.why);
-
-        self
-    }
-
-    fn new(end: End, why: &str) -> Self {
+    /// A reason of this package's own, which holds a name or a number that the program knows, and nothing that came
+    /// with a mail or an answer.
+    pub(crate) fn of(end: End, why: impl AsRef<str>) -> Self {
         Self {
             end,
             is_busy: false,
             is_repeatable: false,
-            why: cleaned(why),
+            why: cleaned(why.as_ref()),
+            is_numbered: false,
             said: None,
         }
     }
 
-    /// The same without the words that repeat one of `secrets`: whoever reads them may not be who typed
-    /// it.
-    pub(crate) fn without_secrets<'a>(mut self, secrets: impl Iterator<Item = &'a str>) -> Self {
-        let secrets: Vec<&str> = secrets.collect();
+    /// The same, for as long as the service has too much to do.
+    pub(crate) const fn for_a_moment(mut self) -> Self {
+        self.is_busy = true;
+
+        self
+    }
+
+    /// The same without the service's own words when they repeat one of `secrets`: whoever reads them may not be who
+    /// typed it.
+    pub(crate) fn without_secrets<'a>(mut self, mut secrets: impl Iterator<Item = &'a str>) -> Self {
         if let Some(said) = &self.said
-            && secrets.iter().any(|secret| secret::is_in(said, secret))
+            && secrets.any(|secret| secret::is_in(said, secret))
         {
             self.said = Some("words that repeat the password or key, so they aren't shown.".to_owned());
         }
-        self.why = not_repeating(self.why, secrets.into_iter());
 
         self
     }
@@ -357,7 +383,7 @@ pub(crate) fn in_a_line(text: &str) -> String {
 }
 
 /// The reason `why`, or a word in its place when it repeats one of `secrets`.
-pub(crate) fn not_repeating<'a>(why: String, mut secrets: impl Iterator<Item = &'a str>) -> String {
+fn not_repeating<'a>(why: String, mut secrets: impl Iterator<Item = &'a str>) -> String {
     if secrets.any(|secret| secret::is_telling(secret) && secret::is_in(&why, secret)) {
         return "It gave a reason that repeats the password or key, so it isn't shown.".to_owned();
     }
@@ -482,18 +508,21 @@ pub(crate) struct Offered {
     pub(crate) fields: Vec<Field>,
     pub(crate) free: Vec<String>,
     pub(crate) fetches_files: bool,
+    /// Whether this package brought it.
+    pub(crate) is_ours: bool,
     works: Box<dyn Works>,
     judges: Arc<Semaphore>,
 }
 
 impl Offered {
-    fn of(service: impl Service) -> Self {
+    fn of(service: impl Service, is_ours: bool) -> Self {
         Self {
             id: service.id().to_owned(),
             label: service.label().to_owned(),
             fields: service.fields(),
             free: service.free().iter().map(|key| (*key).to_owned()).collect(),
             fetches_files: service.fetches_files(),
+            is_ours,
             works: Box::new(service),
             judges: Arc::new(Semaphore::new(JUDGES)),
         }
@@ -547,8 +576,11 @@ impl Offered {
 
     /// How many mails it takes at once. It is another's code, too, and may panic: the mail hasn't left then.
     pub(crate) fn at_once(&self, settings: &Settings) -> Result<usize, Failure> {
-        std::panic::catch_unwind(AssertUnwindSafe(|| quietly(|| self.works.at_once(settings))))
-            .map_err(|_| Failure::not_now(format!("{} broke down before the mail was handed to it.", self.label)))
+        std::panic::catch_unwind(AssertUnwindSafe(|| quietly(|| self.works.at_once(settings)))).map_err(|_| {
+            let why = format!("{} broke down before the mail was handed to it.", self.label);
+
+            Failure::of(End::NotNow, why)
+        })
     }
 
     pub(crate) async fn send(&self, settings: &Settings, letter: &Letter<'_>) -> Result<SentMessage, Failure> {
@@ -644,7 +676,13 @@ impl Mailer {
     /// Adds a service. With two of one [id](Service::id) the application doesn't start, and says
     /// which two.
     pub fn service(&mut self, service: impl Service) -> &mut Self {
-        self.services.push(Arc::new(Offered::of(service)));
+        self.services.push(Arc::new(Offered::of(service, false)));
+        self
+    }
+
+    /// Adds one that this package brings. It is a service like any other, whose code is this package's own.
+    pub(crate) fn our(&mut self, service: impl Service) -> &mut Self {
+        self.services.push(Arc::new(Offered::of(service, true)));
         self
     }
 
@@ -912,11 +950,26 @@ mod tests {
         assert_eq!(settings.get("none"), "");
         assert_eq!(format!("{settings:?}"), r#"Settings {"host", "key"}"#);
 
-        let failure = Failure::refused("It refused the mail (HTTP 422).").said("no such key s3cret");
+        let failure = Failure::refused("It refused the mail.")
+            .numbered("HTTP", 422)
+            .said("no such key s3cret");
         assert_eq!(failure.words(), Some("no such key s3cret"));
         for printed in [format!("{failure}"), format!("{failure:?}"), format!("{failure:#?}")] {
             assert!(printed.contains("HTTP 422") && !printed.contains("s3cret"), "{printed}");
         }
+    }
+
+    #[test]
+    fn a_reason_has_the_services_numbers_behind_it() {
+        let failure = Failure::not_now("It takes no mail now.").numbered("HTTP", 422);
+        assert_eq!(failure.why(), "It takes no mail now (HTTP 422).");
+        let failure = failure.numbered("error", 300);
+        assert_eq!(failure.why(), "It takes no mail now (HTTP 422, error 300).");
+        assert_eq!(Failure::busy("Wait").numbered("SMTP", 421).why(), "Wait (SMTP 421).");
+        assert_eq!(
+            Failure::busy("Wait (a bit).").numbered("SMTP", 421).why(),
+            "Wait (a bit) (SMTP 421)."
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ const STREAM: &str = "outbound";
 
 /// The numbers of a no that isn't about the mail: the service is being worked on, the sender isn't
 /// confirmed, the account has no credit left, waits for its approval or may not send.
-const NOT_THIS_MAIL: [u64; 6] = [100, 400, 401, 405, 412, 413];
+const NOT_THIS_MAIL: [u16; 6] = [100, 400, 401, 405, 412, 413];
 
 pub(super) struct Postmark;
 
@@ -61,16 +61,19 @@ impl Service for Postmark {
         // It says every no with one status, and which it is with a number in the answer.
         let mut code = 0;
         let said = answer.accepted(|said| {
-            code = said["ErrorCode"].as_u64().unwrap_or_default();
+            code = said["ErrorCode"]
+                .as_u64()
+                .and_then(|code| u16::try_from(code).ok())
+                .unwrap_or_default();
             text_of(said, "Message")
         });
         let answer = match said {
             Err(failure) if failure.end() == End::Refused && NOT_THIS_MAIL.contains(&code) => {
                 let words = failure.words().unwrap_or_default().to_owned();
-                return Err(Failure::not_now(format!(
-                    "{LABEL} takes no mail from this account or this sender right now (HTTP {status}, error {code})."
-                ))
-                .said(words));
+                let why = "Postmark takes no mail from this account or this sender right now.";
+                let failure = Failure::not_now(why).numbered("HTTP", status);
+
+                return Err(failure.numbered("error", code).said(words));
             }
             said => said?,
         };
@@ -82,10 +85,8 @@ impl Service for Postmark {
             .collect();
         for address in letter.recipients().map(Address::email) {
             if named.contains(&address.to_lowercase().as_str()) {
-                letter.left_out(
-                    address,
-                    "Postmark delivers nothing to this address, which it has marked as inactive.",
-                );
+                let why = "Postmark delivers nothing to this address, which it has marked as inactive.";
+                letter.left_out(address, &Failure::not_now(why));
             }
         }
 

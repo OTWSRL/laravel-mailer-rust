@@ -11,11 +11,10 @@ use mail_builder::headers::address::Address as Written;
 use otwdesign_admin::mail::{Awaited, Private};
 use tokio::sync::{OnceCell, Semaphore};
 
-use crate::echo;
 use crate::engine::Test;
 use crate::http::{self, Kept};
 use crate::log::lowered;
-use crate::service::{Failure, cleaned, in_a_line};
+use crate::service::{End, Failure, in_a_line};
 
 /// The most the files of one mail may weigh together, in bytes. The framework's own limit for a
 /// mail it writes itself, which a service that is handed the files one by one is held to here.
@@ -167,17 +166,17 @@ impl<'a> Letter<'a> {
         self.says_when.load(Ordering::Acquire) && !self.is_out()
     }
 
-    /// Says that the service took the mail for the others and not for `address`, and `why`, in words as for
-    /// [`Failure::refused`]. The email log names it, when it is one of the [`recipients`](Self::recipients). When
+    /// Says that the service took the mail for the others and not for `address`, and `why`, as if the whole mail had
+    /// failed so. The email log names it, when it is one of the [`recipients`](Self::recipients). When
     /// nobody gets the mail, fail instead: with everyone left out it counts as a [`Failure::not_now`].
-    pub fn left_out(&self, address: &str, why: &str) {
+    pub fn left_out(&self, address: &str, why: &Failure) {
         // What stands in the log is the mail's own address and never the service's text.
         let all = || self.recipients().map(Address::email);
         let known = all().find(|known| *known == address).or_else(|| {
             let small = lowered(address);
             all().find(|known| lowered(known) == small)
         });
-        let one = (known.map(in_a_line), cleaned(why));
+        let one = (known.map(in_a_line), why.why().to_owned());
         self.left_out.lock().unwrap_or_else(PoisonError::into_inner).push(one);
     }
 
@@ -196,7 +195,7 @@ impl<'a> Letter<'a> {
         let has_it = |one: &Address| !without.contains(&lowered(one.email()));
         let (_, why) = left_out.first().filter(|_| !self.recipients().any(has_it))?;
 
-        Some(Failure::not_now(format!("Nobody got it. {why}")))
+        Some(Failure::of(End::NotNow, format!("Nobody got it. {why}")))
     }
 
     /// Whether the service that has its turn was handed the mail.
@@ -211,28 +210,6 @@ impl<'a> Letter<'a> {
         self.goes_once.store(false, Ordering::Release);
         self.whom_left_out();
         self.others();
-    }
-
-    /// `words` of a service without what they repeat of this mail.
-    pub(crate) fn not_repeated(&self, words: &str) -> String {
-        self.echoed(words, true)
-    }
-
-    /// Whether `id`, which the service gave the mail, repeats something of it. Every mail that goes has one, so
-    /// the text is only read for it when the mail is private, and those are short.
-    pub(crate) fn is_repeated_by(&self, id: &str) -> bool {
-        self.echoed(id, Private::marks(self.email)) != id
-    }
-
-    fn echoed(&self, words: &str, reads_text: bool) -> String {
-        let texts = [self.text(), self.html()].into_iter().flatten();
-        let mail = echo::Mail {
-            subject: self.subject(),
-            texts: &texts.filter(|_| reads_text).collect::<Vec<_>>(),
-            is_private: Private::marks(self.email),
-        };
-
-        echo::without(words, &mail)
     }
 
     /// The mail's own id. It is the same each time the queue tries this mail again, so a service
@@ -265,6 +242,11 @@ impl<'a> Letter<'a> {
         let all = [self.email.to(), self.email.cc(), self.email.bcc()];
 
         lowered(all.concat().first().map_or("", Address::email))
+    }
+
+    /// Whether what it says is for nobody but who it is for.
+    pub(crate) fn is_private(&self) -> bool {
+        Private::marks(self.email)
     }
 
     /// Whether somebody waits for it who has shown who they are: it has the mark, or is a test email.
@@ -338,7 +320,7 @@ impl<'a> Letter<'a> {
     pub fn option<T: TransportOption>(&self) -> Result<Option<T>, Failure> {
         self.email
             .option()
-            .map_err(|_| Failure::refused(format!("The mail's option `{}` can't be read.", T::NAME)))
+            .map_err(|_| Failure::of(End::Refused, format!("The mail's option `{}` can't be read.", T::NAME)))
     }
 
     /// The files that go with it, read. One the application named by an address on the web is

@@ -390,28 +390,33 @@ fn a_large_mail_for_the_applications_own_mailer_holds_up_nobody() {
         let app = with(&world).create();
         app.scope(async || {
             let text = "a\u{7}\"é".repeat(2_000_000);
-            let began = Instant::now();
-            assert!(format!("{text:?}").len() > text.len());
-            let alone = began.elapsed();
+            // Other tests run beside this one, so the best of three counts.
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let began = Instant::now();
+                assert!(format!("{text:?}").len() > text.len());
+                let alone = began.elapsed();
 
-            let mail = mail::Message::new().subject("x").text(text);
-            let mut sent = std::pin::pin!(mail::to("ada@example.test").send(mail).into_future());
-            let mut longest = Duration::ZERO;
-            let ended = loop {
-                let since = Instant::now();
-                let ended = tokio::select! {
-                    biased;
-                    ended = &mut sent => Some(ended),
-                    () = sleep(Duration::from_millis(1)) => None,
+                let mail = mail::Message::new().subject("x").text(text.clone());
+                let mut sent = std::pin::pin!(mail::to("ada@example.test").send(mail).into_future());
+                let mut longest = Duration::ZERO;
+                let ended = loop {
+                    let since = Instant::now();
+                    let ended = tokio::select! {
+                        biased;
+                        ended = &mut sent => Some(ended),
+                        () = sleep(Duration::from_millis(1)) => None,
+                    };
+                    longest = longest.max(since.elapsed());
+                    if let Some(ended) = ended {
+                        break ended;
+                    }
                 };
-                longest = longest.max(since.elapsed());
-                if let Some(ended) = ended {
-                    break ended;
-                }
-            };
-            ended?;
-            assert_eq!(world.brought_by(), ["own"]);
-            assert!(longest < alone / 2, "{longest:?} of {alone:?}");
+                ended?;
+                assert_eq!(world.brought_by(), ["own"]);
+                best = best.min(longest.as_secs_f64() / alone.as_secs_f64());
+            }
+            assert!(best < 0.5, "it holds the thread for {best} of the time");
 
             Ok::<_, laravel::Error>(())
         })

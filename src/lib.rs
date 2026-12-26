@@ -21,7 +21,6 @@
 mod check;
 mod config;
 mod console;
-mod echo;
 mod engine;
 mod gate;
 pub mod host;

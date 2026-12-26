@@ -18,7 +18,7 @@ use crate::log::{self, Before, Outcome, Status};
 use crate::notice;
 use crate::own;
 use crate::secret;
-use crate::service::{End, Failure, Mailer, Offered, Settings, in_a_line, not_repeating};
+use crate::service::{End, Failure, Mailer, Offered, Settings};
 use crate::store::{self, Choices, Connection, State};
 use crate::work::{self, Asker};
 
@@ -427,13 +427,14 @@ fn listed(left_out: &[(String, String)]) -> String {
 }
 
 /// One connection's turn. Its service is another's code: it may fail, take for ever or panic, and
-/// each of them is a failure to go on from. What it says of a mail is read by people who aren't shown the
-/// mail's subject or the connection's key, so neither stays in it.
+/// each of them is a failure to go on from.
 async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: Turn) -> Result<Taken, Failure> {
     let connection = named
         .connection
         .ok_or_else(|| Failure::not_now("The connection the mail settings name isn't there any more."))?;
-    let (service, settings) = connection.ready(mailer).map_err(|why| Failure::not_now(why.said()))?;
+    let (service, settings) = connection
+        .ready(mailer)
+        .map_err(|why| Failure::of(End::NotNow, why.said()))?;
     let now = tokio::time::Instant::now;
     let mut end = turn.last.min(now() + turn.patience);
     if !service.fetches_files {
@@ -452,10 +453,10 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
         };
         let place = mailer.gates().place(connection.id, places, asks, turn.in_line(end));
         let place = place.await.ok_or_else(|| {
-            Failure::busy(format!(
-                "{} sends as many emails as it takes at once, and this one waited in vain.",
-                service.label
-            ))
+            let label = &service.label;
+            let why = format!("{label} sends as many emails as it takes at once, and this one waited in vain.");
+
+            Failure::of(End::NotNow, why).for_a_moment()
         })?;
         end = turn.last.min(end.max(now() + turn.patience / 2));
 
@@ -484,7 +485,6 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
         if !is_tried_again {
             return Err(failure
                 .repeatable(letter.goes_only_once())
-                .without(letter)
                 .without_secrets(service.secrets_in(&settings)));
         }
         again += 1;
@@ -492,15 +492,16 @@ async fn attempt(mailer: &Mailer, named: &Named<'_>, letter: &Letter<'_>, turn: 
 }
 
 fn taken(sent: SentMessage, letter: &Letter<'_>, service: &Offered, settings: &Settings) -> Taken {
-    let is_clean = |text: &str| {
-        let text = in_a_line(text);
-        !letter.is_repeated_by(&text) && !service.secrets_in(settings).any(|secret| secret::is_in(&text, secret))
+    // The number a service gives a mail comes from its provider, and one of another author may pass on anything as
+    // that. So there is none for a mail that is for nobody else's eyes.
+    let is_kept = |id: &str| {
+        (service.is_ours || !letter.is_private())
+            && !service.secrets_in(settings).any(|secret| secret::is_in(id, secret))
     };
     let left_out = letter
         .whom_left_out()
         .into_iter()
         .map(|(address, why)| {
-            let why = not_repeating(letter.not_repeated(&why), service.secrets_in(settings));
             let address = address.unwrap_or_else(|| "an address it named in other words".to_owned());
 
             (address, why)
@@ -509,7 +510,7 @@ fn taken(sent: SentMessage, letter: &Letter<'_>, service: &Offered, settings: &S
 
     Taken {
         sent: match sent.id() {
-            Some(id) if !is_clean(id) => SentMessage::default(),
+            Some(id) if !is_kept(id) => SentMessage::default(),
             _ => sent,
         },
         left_out,
@@ -546,12 +547,11 @@ async fn once(
     };
     // Some have the mail, and whoever is given it next would bring it to them once more.
     if let Some(others) = letter.others() {
-        let why = failure.as_ref().map_or(
-            "There was no time left for this address, so it may not have got the mail.",
-            Failure::why,
-        );
+        let why = failure.unwrap_or_else(|| {
+            Failure::not_known("There was no time left for this address, so it may not have got the mail.")
+        });
         for address in others {
-            letter.left_out(&address, why);
+            letter.left_out(&address, &why);
         }
         return Ok(SentMessage::default());
     }
@@ -560,16 +560,22 @@ async fn once(
     }
 
     Err(match (is_over, letter.is_here()) {
-        (true, true) => Failure::not_now(format!(
-            "{label} didn't answer in {took} seconds, and the mail wasn't handed to it."
-        )),
-        (true, false) => Failure::not_known(format!(
-            "{label} didn't answer in {took} seconds, so the mail may have gone."
-        )),
-        (false, true) => Failure::not_now(format!("{label} broke down before the mail was handed to it.")),
-        (false, false) => Failure::not_known(format!(
-            "{label} broke down while it was sending, so the mail may have gone."
-        )),
+        (true, true) => Failure::of(
+            End::NotNow,
+            format!("{label} didn't answer in {took} seconds, and the mail wasn't handed to it."),
+        ),
+        (true, false) => Failure::of(
+            End::NotKnown,
+            format!("{label} didn't answer in {took} seconds, so the mail may have gone."),
+        ),
+        (false, true) => Failure::of(
+            End::NotNow,
+            format!("{label} broke down before the mail was handed to it."),
+        ),
+        (false, false) => Failure::of(
+            End::NotKnown,
+            format!("{label} broke down while it was sending, so the mail may have gone."),
+        ),
     })
 }
 
@@ -768,7 +774,9 @@ mod tests {
         let error = Unsent::of(
             vec![(
                 "Main".to_owned(),
-                Failure::refused("It refused the mail (HTTP 422).").said("the key s3cret is wrong"),
+                Failure::refused("It refused the mail.")
+                    .numbered("HTTP", 422)
+                    .said("the key s3cret is wrong"),
             )],
             false,
         );

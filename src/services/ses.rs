@@ -133,10 +133,9 @@ impl Service for Ses {
         let answer = match said {
             Err(failure) if is_about_the_account(&kind, failure.words().unwrap_or_default()) => {
                 let words = failure.words().unwrap_or_default().to_owned();
-                return Err(Failure::not_now(format!(
-                    "{LABEL} takes no mail from this account right now (HTTP {status})."
-                ))
-                .said(words));
+                let failure = Failure::not_now("Amazon SES takes no mail from this account right now.");
+
+                return Err(failure.numbered("HTTP", status).said(words));
             }
             said => said?,
         };

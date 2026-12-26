@@ -420,9 +420,12 @@ app.mailer().service(Pigeons);
 
 - **Say how a failure ended:** `Failure::refused` when it will never take this mail, `not_now` when it may later, and
   `not_known` when the mail was handed over and no answer came. `http::ask` and `accepted` say it for a service that is
-  asked over HTTP: only the answers 400, 413 and 422 are a no to the mail itself. Give the reason in words of your own:
-  it is written into the log. What the service answered goes into `said`, which only the person who sends a test email
-  is shown.
+  asked over HTTP: only the answers 400, 413 and 422 are a no to the mail itself. The reason is written into the log, so it is
+  a sentence that stands in your program, and nothing else is taken: `Failure::refused("Postmark refused the mail.")`. The
+  service's number for it goes behind it with `.numbered("HTTP", 422)`. What the service answered goes into `said`, which only
+  the person who sends a test email is shown.
+- **The number your service gives a mail,** the text of the `SentMessage`, stands on the mail's page in the log for people who
+  are shown its subject. For a private mail none is kept: it is whatever your service answered.
 - **`check` judges what was typed,** beyond what the fields ask for, and has five seconds. When it fails, hangs or panics,
   nothing is saved and the person is told so. They are shown 250 characters of what it answers.
 - **`at_once` says how many mails your service is given at once** by each copy of the application: ten unless you say another
@@ -432,8 +435,9 @@ app.mailer().service(Pigeons);
   earlier, so a mail that never got that far is known not to have gone.
 - **Say `letter.goes_once()`** when your service is given `letter.id()` as its key against sending twice: then a mail without
   an answer is tried again as often as any other.
-- **Not everybody:** say `letter.left_out(address, why)` for an address that your service didn't take while it took the
-  others, and `letter.went_to_all_but(others)` as it goes, when it takes the mail for a few at a time.
+- **Not everybody:** say `letter.left_out(address, &why)`, with a `Failure` as the reason, for an address that your service
+  didn't take while it took the others, and `letter.went_to_all_but(others)` as it goes, when it takes the mail for a few at a
+  time.
 - **Files** come from `letter.files()`, read, with those that are named by an address fetched by the rule above, or from
   `letter.attachments()` as they were named, for a service that fetches them itself.
 - **Don't block the thread:** a call that isn't `async` belongs into `tokio::task::spawn_blocking`.

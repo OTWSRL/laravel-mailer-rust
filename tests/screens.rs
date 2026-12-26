@@ -1221,7 +1221,7 @@ async fn whoever_manages_nobody_sees_who_was_sent_a_mail_and_not_what() -> larav
         role_with("postman", &[READ_MAIL_LOG, MANAGE_MAIL]).await?;
         some_mails(&world).await?;
         // What no reading of a mail finds: a link in plain words, a code of four, and a service that
-        // repeats the subject in its reason.
+        // repeats the subject in its words.
         laravel::mail::to("ada@example.test")
             .send(note("Your word is swordfish").html("<a href=\"https://example.test/hello/open-sesame\">Enter</a>"))
             .await?;
@@ -1254,8 +1254,17 @@ async fn whoever_manages_nobody_sees_who_was_sent_a_mail_and_not_what() -> larav
             for entry in &entries {
                 said.push_str(&browser.page(&format!("{LOG}/{}/card", entry.id)).await.to_string());
             }
-            assert!(said.contains("Pigeons that quote: “…”."), "the reason stays: {said}");
-            for secret in ["invoice", "reminder", "greeting", "swordfish", "sesame", "4829"] {
+            assert!(said.contains("The pigeons quote."), "the reason stays: {said}");
+            // The number a service gave a mail may be anything it was told.
+            for secret in [
+                "invoice",
+                "reminder",
+                "greeting",
+                "swordfish",
+                "sesame",
+                "4829",
+                "pigeon-",
+            ] {
                 assert!(!said.contains(secret), "{role} reads {secret}: {said}");
             }
 
@@ -1325,7 +1334,8 @@ async fn at_a_browser_that_was_left_open_no_email_is_read_without_the_password()
         let entry = format!("{LOG}/{id}/card");
         let mut browser = Browser::of(&app, &ada).await;
         assert!(browser.page(LOG).await.to_string().contains("4829"));
-        assert!(browser.page(&entry).await.to_string().contains("739164"));
+        let page = browser.page(&entry).await.to_string();
+        assert!(page.contains("739164") && page.contains("pigeon-"), "{page}");
 
         app.travel(16.minutes());
         // Edit User waits for the password in one tab. To look at the log in another doesn't change where that leads.

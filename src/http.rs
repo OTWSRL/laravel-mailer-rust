@@ -25,7 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config;
 use crate::host::{self, Inside, Names};
-use crate::service::Failure;
+use crate::service::{End, Failure};
 
 /// The most of an answer that is read, in bytes. A service answers with an id or a sentence.
 const MOST: usize = 64 * 1024;
@@ -117,7 +117,7 @@ fn client_for(url: &str, by: By) -> Result<Client, Failure> {
 
 /// What a service answered.
 pub struct Answer {
-    service: String,
+    service: &'static str,
     status: u16,
     headers: laravel::http::HeaderMap,
     body: Vec<u8>,
@@ -133,13 +133,13 @@ impl std::fmt::Debug for Answer {
     }
 }
 
-/// Asks `service`, named as people call it, and reads its answer.
+/// Asks `service`, named as people call it, and reads its answer. The name stands in the reasons of its failures.
 ///
 /// # Errors
 ///
 /// Fails when no connection was made, which is [`not_now`](Failure::not_now), and when the
 /// connection broke or ran out of time after that, which is [`not_known`](Failure::not_known).
-pub async fn ask(service: &str, request: PendingRequest) -> Result<Answer, Failure> {
+pub async fn ask(service: &'static str, request: PendingRequest) -> Result<Answer, Failure> {
     let answer = request
         .redact_url()
         .stream()
@@ -161,7 +161,7 @@ pub async fn ask(service: &str, request: PendingRequest) -> Result<Answer, Failu
     let _ = tokio::time::timeout(REST, read).await;
 
     Ok(Answer {
-        service: service.to_owned(),
+        service,
         status,
         headers,
         body,
@@ -176,17 +176,18 @@ fn unanswered(service: &str, error: &Error) -> Failure {
             .is_some_and(reqwest::Error::is_connect),
         // It wasn't written, so it wasn't sent: a key with a line break in it, say.
         _ => {
-            return Failure::not_now(format!(
-                "What is typed for this connection can't be sent to {service}. Type its key again."
-            ));
+            return Failure::of(
+                End::NotNow,
+                format!("What is typed for this connection can't be sent to {service}. Type its key again."),
+            );
         }
     };
     if connected {
-        Failure::not_known(format!(
-            "The connection to {service} broke before it answered, so the mail may have gone."
-        ))
+        let why = format!("The connection to {service} broke before it answered, so the mail may have gone.");
+
+        Failure::of(End::NotKnown, why)
     } else {
-        Failure::not_now(format!("{service} couldn't be reached."))
+        Failure::of(End::NotNow, format!("{service} couldn't be reached."))
     }
 }
 
@@ -218,26 +219,20 @@ impl Answer {
             return Ok(said);
         }
 
-        let (service, status) = (&self.service, self.status);
-        let failure = match status {
-            300..=399 => Failure::not_now(format!(
-                "{service} answered with another address, which isn't followed (HTTP {status})."
-            )),
-            401 | 403 => Failure::not_now(format!(
-                "{service} didn't accept the key, or the key may not send this mail (HTTP {status})."
-            )),
-            402 => Failure::not_now(format!(
-                "{service} takes no mail from this account until it is paid for (HTTP {status})."
-            )),
-            429 => Failure::busy(format!(
-                "{service} was asked too often and can't take the mail right now (HTTP {status})."
-            )),
-            400 | 413 | 422 => Failure::refused(format!("{service} refused the mail (HTTP {status}).")),
-            503 => Failure::not_now(format!("{service} can't take the mail right now (HTTP {status}).")),
-            500.. => Failure::not_known(format!(
-                "{service} failed, and the mail may have gone all the same (HTTP {status})."
-            )),
-            _ => Failure::not_now(format!("{service} can't take the mail right now (HTTP {status}).")),
+        let (end, why) = match self.status {
+            300..=399 => (End::NotNow, "answered with another address, which isn't followed."),
+            401 | 403 => (End::NotNow, "didn't accept the key, or the key may not send this mail."),
+            402 => (End::NotNow, "takes no mail from this account until it is paid for."),
+            429 => (End::NotNow, "was asked too often and can't take the mail right now."),
+            400 | 413 | 422 => (End::Refused, "refused the mail."),
+            500 | 501 | 502 | 504.. => (End::NotKnown, "failed, and the mail may have gone all the same."),
+            _ => (End::NotNow, "can't take the mail right now."),
+        };
+        let failure = Failure::of(end, format!("{} {why}", self.service)).numbered("HTTP", self.status);
+        let failure = if self.status == 429 {
+            failure.for_a_moment()
+        } else {
+            failure
         };
 
         Err(match words(&said) {
@@ -366,7 +361,7 @@ mod tests {
 
     fn answer(status: u16, body: &[u8]) -> Answer {
         Answer {
-            service: "Pigeon post".to_owned(),
+            service: "Pigeon post",
             status,
             headers: Default::default(),
             body: body.to_vec(),

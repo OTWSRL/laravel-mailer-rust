@@ -20,14 +20,14 @@ use crate::service::Mailer;
 /// Adds them, in the order the form offers them.
 pub(crate) fn add_to(mailer: &mut Mailer) {
     #[cfg(feature = "smtp")]
-    mailer.service(smtp::Smtp);
+    mailer.our(smtp::Smtp);
     mailer
-        .service(ses::Ses)
-        .service(resend::Resend)
-        .service(sendgrid::SendGrid)
-        .service(mailgun::Mailgun)
-        .service(postmark::Postmark)
-        .service(brevo::Brevo);
+        .our(ses::Ses)
+        .our(resend::Resend)
+        .our(sendgrid::SendGrid)
+        .our(mailgun::Mailgun)
+        .our(postmark::Postmark)
+        .our(brevo::Brevo);
 }
 
 /// Whether every certificate in `written` (PEM) is one that a connection can be set up with.
