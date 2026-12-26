@@ -1124,19 +1124,16 @@ mod tests {
     }
 
     /// A service that says it was asked too often isn't asked again by a private mail before it has rested.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn all_but_a_code_rest_before_they_are_tried_again() {
         let gates = Gates::default();
         for (asks, least) in [(an_order(), REST), (a_link("ada"), REST), (a_code(), PAUSE)] {
             let place = gates.place(1, 5, asks, REST * 2).await.unwrap();
-            place.rest();
             let begun = Instant::now();
+            place.rest();
             assert!(place.may_go_again(begun + Duration::from_secs(5)).await);
-            assert!(
-                begun.elapsed() >= least && begun.elapsed() < least + PAUSE,
-                "{:?}",
-                place.asks
-            );
+            let took = begun.elapsed();
+            assert!(took >= least && took < least + SOON, "{:?}: {took:?}", place.asks);
             assert!(
                 !place.may_go_again(Instant::now() + PAUSE).await,
                 "there is no time left for it"
