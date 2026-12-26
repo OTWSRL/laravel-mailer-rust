@@ -176,15 +176,23 @@ form without a name can keep an order without one from going. So name the lines 
 a booking. A page that is flooded still holds up its own mails, named or not. So a public form that sends mail needs a limit of
 its own on how often one visitor may ask, as the framework's `throttle` does.
 
-**The number is each copy's own.** With three copies of the application a server that takes six calls at once needs a "2" under
-"Emails at once". With more the server turns some away, and a flood in one copy takes the others' calls.
+**The number is each copy's own, so divide it by the copies.** With three copies of the application a server that takes six
+calls at once needs a "2" under "Emails at once". With more the server turns some away, and a flood in one copy takes the
+others' calls.
 
 Of several codes or private mails that wait the newest goes first, and one address never has all places. When more than 200
 wait, the page that has the most loses one.
 
 When a service says that it was asked too often, all but the codes rest for a second and are then tried again, an ordinary
 mail for up to five seconds. One other mail asks meanwhile, since a service may say so of a single address, and one more
-for each second that it hears nothing. When it goes, the rest is over.
+for each second that it hears nothing. When it goes, the rest is over. Two things are left that a name doesn't help against:
+
+- **A service that takes only one or two mails a second from an account** has too few for all beside a flood: some mails of
+  the other pages are lost then, too. Set a limit on the page that can be flooded, and choose a service that takes more.
+- **Whoever signs in again and again with a password that is right,** five times a second or more, when the codes go to an
+  address that the service says "too often" of: each code asks anew, and the others' mails wait meanwhile. Two-step sign-in
+  sends an address one code a minute, so there it takes many accounts. Put a rate limit on the sign-in page at the proxy, as
+  the admin's README says. The application's log names the accounts.
 
 A mail waits for a place for half of its time at most. Then it is the backup's turn, or the queue's. An ordinary one waits
 for up to fifteen seconds at its last connection. **What comes in bursts belongs into the queue:** `mail::to(..).queue(..)`.
