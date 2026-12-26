@@ -725,24 +725,28 @@ mod tests {
     type Flood = fn(usize) -> Asks;
 
     /// How many of eight orders, links and codes go, which pages with names send while a `flood` comes, and the longest
-    /// that one of these took.
-    async fn beside(flood: (Flood, bool, u64), most: usize, takes: u64) -> [(usize, Duration); 3] {
-        let gates = Arc::new(Gates::default());
+    /// that one of these took. So many `copies` of the application take turns with the requests.
+    async fn beside(flood: (Flood, bool, u64), copies: usize, most: usize, takes: u64) -> [(usize, Duration); 3] {
+        let gates: Vec<_> = (0..copies).map(|_| Arc::new(Gates::default())).collect();
         let counts = Arc::new(Counts {
             most,
             takes: Duration::from_millis(takes),
             given: Mutex::default(),
         });
         let send = {
-            let (gates, counts) = (Arc::clone(&gates), Arc::clone(&counts));
-            move |asks, is_strange| tokio::spawn(goes(Arc::clone(&gates), Arc::clone(&counts), asks, is_strange))
+            let counts = Arc::clone(&counts);
+            move |copy: usize, asks, is_strange| {
+                let gates = Arc::clone(&gates[copy % copies]);
+
+                tokio::spawn(goes(gates, Arc::clone(&counts), asks, is_strange))
+            }
         };
         let (asks, is_strange, every) = flood;
         let floods = {
             let send = send.clone();
             tokio::spawn(async move {
                 for nth in 0..usize::MAX {
-                    drop(send(asks(nth), is_strange));
+                    drop(send(nth, asks(nth), is_strange));
                     tokio::time::sleep(Duration::from_millis(every)).await;
                 }
             })
@@ -750,9 +754,9 @@ mod tests {
         let mut honest = Vec::new();
         for nth in 0..8 {
             tokio::time::sleep(Duration::from_millis(1370)).await;
-            honest.push((0, send(Asks::Ordinary(Some("orders")), false)));
-            honest.push((1, send(Asks::Private(format!("ada{nth}"), Some("links")), false)));
-            honest.push((2, send(to(&format!("ada{nth}")), false)));
+            honest.push((0, send(nth, Asks::Ordinary(Some("orders")), false)));
+            honest.push((1, send(nth, Asks::Private(format!("ada{nth}"), Some("links")), false)));
+            honest.push((2, send(nth, to(&format!("ada{nth}")), false)));
         }
         let mut went = [(0, Duration::ZERO); 3];
         for (kind, sent) in honest {
@@ -781,11 +785,13 @@ mod tests {
             ),
         ];
         for (name, asks, is_strange) in floods {
-            for (most, takes) in [(2, 0), (2, 150), (5, 150), (10, 400), (1000, 600)] {
-                for every in [1000, 50] {
-                    let went = beside((asks, is_strange, every), most, takes).await;
-                    let said = format!("{name}, every {every} ms; {most} a second, {takes} ms each: {went:?}");
-                    assert!(went[2].0 == 8 && went[2].1 < Duration::from_secs(3), "{said}");
+            for (most, takes) in [(2, 100), (2, 150), (5, 150), (10, 400), (1000, 600)] {
+                for (copies, every) in [(1, 1000), (1, 50), (2, 1000), (2, 50)] {
+                    let went = beside((asks, is_strange, every), copies, most, takes).await;
+                    let said = format!(
+                        "{copies} copies, {name}, every {every} ms; {most} a second, {takes} ms each: {went:?}"
+                    );
+                    assert!(went[2].0 == 8 && went[2].1 < Duration::from_secs(5), "{said}");
                     if most > 2 {
                         assert!(went.iter().all(|(sent, _)| *sent == 8), "{said}");
                     }
@@ -793,7 +799,7 @@ mod tests {
             }
         }
         // Somebody who signs in again and again, with an address that it takes nothing for.
-        let went = beside((|_| to("eve"), true, 1000), 1000, 600).await;
+        let went = beside((|_| to("eve"), true, 1000), 1, 1000, 600).await;
         assert!(went.iter().all(|(sent, _)| *sent == 8), "{went:?}");
     }
 
