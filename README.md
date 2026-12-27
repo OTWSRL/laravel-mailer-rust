@@ -53,15 +53,21 @@ cargo run -- admin:install    # the capabilities manage_mail and read_mail_log, 
   ```
 
 - **Until the migrations have run** the application's mail goes as it went before, and the log says so with each one.
+- **Every database the framework runs on is supported:** PostgreSQL, MySQL (the framework asks for 8.0.19), MariaDB (for 10.5)
+  and SQLite. On MariaDB the framework's `database` queue needs 10.6: on an older one its worker runs no job, so a queued
+  mail never goes out. Use Redis for the queue there.
 
 ## The first connection
 
 In the admin, somebody who manages users:
 
-1. opens **Email → Connections**, adds a connection, chooses its service and types what the form asks for;
-2. opens that connection again and presses **Send test email**. It goes through this connection, whatever is chosen;
-3. looks whether it arrived, among the junk email too;
-4. chooses it as **Main connection** under **Email → Settings**.
+1. types the **From address** and **From name** under **Email → Settings**, with an address the service lets this site send
+   from. Left empty, they are the application's own (`MAIL_FROM_ADDRESS` and `MAIL_FROM_NAME`): `hello@example.com` on a
+   fresh site, named after `APP_NAME`, which a mail service refuses, and so the test email would fail;
+2. opens **Email → Connections**, adds a connection, chooses its service and types what the form asks for;
+3. opens that connection again and presses **Send test email**. It goes through this connection, whatever is chosen;
+4. looks whether it arrived, among the junk email too;
+5. chooses it as **Main connection** under **Email → Settings**.
 
 From then on every mail goes through it: at once, in every copy of the application and in every queue worker, without a
 restart. Take the choice back, and mail goes through the application's own mailer again.
