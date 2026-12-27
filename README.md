@@ -53,9 +53,8 @@ cargo run -- admin:install    # the capabilities manage_mail and read_mail_log, 
   ```
 
 - **Until the migrations have run** the application's mail goes as it went before, and the log says so with each one.
-- **Every database the framework runs on is supported:** PostgreSQL, MySQL (the framework asks for 8.0.19), MariaDB (for 10.5)
-  and SQLite. On MariaDB the framework's `database` queue needs 10.6: on an older one its worker runs no job, so a queued
-  mail never goes out. Use Redis for the queue there.
+- **Every database the framework runs on is supported:** PostgreSQL, MySQL (the framework asks for 8.0.19), MariaDB (for 10.6:
+  its `upsert` fails on an earlier one) and SQLite.
 
 ## The first connection
 
