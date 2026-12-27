@@ -130,10 +130,11 @@ without an answer goes once more. A Resend connection has no such gap.
 - **A mail goes its way to the end,** and so does its entry in the log, when whoever sent it leaves, and past a transaction
   of the caller's that is undone. An orderly stop of the application waits for it. What stops takes no new work on, though:
   a mail that is sent while it stops ends when its sender leaves, and its entry says "Not known".
-- **A queued mail is tried again** by the queue, as often as the application's queue tries. It is given up at once only when
-  every connection refused this very mail, because an address doesn't exist, say. A wrong key, a quota that is used up, a
-  sender's address that the service doesn't know yet or a server that can't be reached is no such reason: somebody may mend
-  it meanwhile.
+- **A queued mail is tried again** by the queue, as often as `MAIL_TRIES` says and after the seconds in `MAIL_BACKOFF`, or
+  as the email says itself: three times unless they are set, ten seconds and a minute apart. It is given up at once only
+  when every connection refused this very mail, because an address doesn't exist, say. A wrong key, a quota that is used
+  up, a sender's address that the service doesn't know yet or a server that can't be reached is no such reason: somebody
+  may mend it meanwhile.
 - **An address that a mail server doesn't take is left out,** and the others get the mail. When none of them is taken, the
   mail is refused.
 - **When some have the mail and a connection fails for the others,** it goes on for the others alone: the same service is
@@ -150,10 +151,10 @@ without an answer goes once more. A Resend connection has no such gap.
   in which queue the email waits, names those of them with the reason whom it names among the first hundred (fewer when the
   addresses are long), and counts the rest. The queue doesn't try the first email again: it would go to all of them once more.
 - **An email of their own that nobody takes is over with its entry,** "Failed", when it is their address that every
-  connection says no to: a stranger may have typed that into a form, and the queue would keep the email and its files among
-  the failed jobs for good. It has the queue's three tries before, or one where the no is for good. In every other case it is
-  a failed job like any other: when a connection can't be reached or a server says no for a reason of its own, when somebody
-  had it tried again by hand, and where no log is kept, since nobody would hear of it.
+  connection says no to: a stranger may have typed that into a form, and the queue would keep the email and its files
+  among the failed jobs for good. It has all of the queue's tries before (`MAIL_TRIES`), or one where the no is for good.
+  In every other case it is a failed job like any other: when a connection can't be reached or a server says no for a
+  reason of its own, when somebody had it tried again by hand, and where no log is kept, since nobody would hear of it.
 - **A mail with an option that the connection's service doesn't read isn't sent through it.** A package tells its own mailer
   about a mail with a transport option, and it may be what keeps the mail from the person it is addressed to. Resend reads
   `Template` and `Topic`. Of one that is a mere note the application says so, with `app.mailer().ignores::<Campaign>()`.
@@ -214,8 +215,9 @@ four times at the very most. It knows from the log that there was a try: without
 written, the queue doesn't try such a mail again. A queued mail may also come twice when its worker is stopped right after
 the mail went and before the queue was told, as with everything a queue does.
 
-Resend is told a key with each mail, its own id, and sends it once, however often it is asked within a day, so the queue tries
-such a mail as often as any other. The other services take no such id. A newsletter that must not come twice needs a service that keeps
+Resend is told a key with each mail, its own id, and sends it once, however often it is asked within a day, so the queue
+tries such a mail as often as any other. With a `MAIL_BACKOFF` that goes on for more than a day, one that may have gone
+could come once more. The other services take no such id. A newsletter that must not come twice needs a service that keeps
 count itself.
 
 A mail server that takes the call and then says nothing at all was never handed the mail. That counts as one that can't be

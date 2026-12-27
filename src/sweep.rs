@@ -42,7 +42,8 @@ const BREATH: Duration = Duration::from_millis(5);
 const ADDRESSES: u64 = 20;
 
 /// How long a mail that was on its way when its reader was deleted may take to have its entry, in minutes. With
-/// the queue's three tries and an entry that waits for the database it is five at most.
+/// the three tries that a mail has where `MAIL_TRIES` says nothing else, and an entry that waits for the database, it
+/// is five at most. One that is tried for longer is known by its age: see [`came_too_late`].
 const ON_ITS_WAY: i64 = 10;
 
 /// How long a mail may wait in the queue and be known then as one to somebody who was deleted meanwhile, in days: one

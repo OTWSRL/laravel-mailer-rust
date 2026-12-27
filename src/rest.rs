@@ -23,9 +23,6 @@ const LATER: i64 = 15;
 /// How long the queue may take to accept it.
 pub(crate) const ACCEPTING: Duration = Duration::from_secs(2);
 
-/// Which try is the queue's last. One that somebody has it try again by hand has more, and stays a failed job.
-const LAST: i64 = 3;
-
 /// Marks such a mail.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RestOf {
@@ -49,9 +46,11 @@ impl RestOf {
     }
 
     /// Whether `email` is such a mail and this was its last try, or one of a mail that nobody will ever take:
-    /// `is_refused`.
+    /// `is_refused`. One that somebody has the queue try again by hand has had more, and stays a failed job.
     pub(crate) async fn is_over(email: &Email, is_refused: bool) -> bool {
-        Self::on(email).is_some() && log::tries(email).await.is_some_and(|tries| is_refused || tries == LAST)
+        let last = i64::from(laravel::config().mail.tries.max(1));
+
+        Self::on(email).is_some() && log::tries(email).await.is_some_and(|tries| is_refused || tries == last)
     }
 }
 

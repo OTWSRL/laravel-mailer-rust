@@ -470,6 +470,45 @@ async fn a_mail_for_an_address_that_nobody_takes_is_over_with_its_entry() -> lar
     Ok(())
 }
 
+/// The queue tries a mail as often as `MAIL_TRIES` says. The last of those is the one after which such a mail is over.
+#[laravel::test]
+async fn a_mail_that_nobody_takes_has_as_many_tries_as_the_application_gives_its_mails() -> laravel::Result<()> {
+    let _alone = alone().await;
+    for tries in [1, 2, 5] {
+        let world = World::default();
+        world.state().answer = Some(not_the_stranger);
+        let app = with(&world)
+            .with_env("QUEUE_CONNECTION", "database")
+            .with_env("MAIL_TRIES", tries.to_string())
+            .with_env("MAIL_BACKOFF", "20")
+            .create();
+        app.scope(async || {
+            choose(Some(loft("Coop").await?), None).await?;
+            carried().way = 0;
+            carried().to.clear();
+            mail::to("shop@example.test")
+                .cc("stranger@example.test")
+                .send(note("A question"))
+                .await
+                .map(drop)
+        })
+        .await?;
+        for _ in 0..7 {
+            app.travel(21.seconds());
+            app.command("queue:work --stop-when-empty").await;
+        }
+        app.scope(async || {
+            assert_eq!(brought().len(), 1 + tries, "of {tries}");
+            assert_eq!((rows("jobs").await?, rows("failed_jobs").await?), (0, 0), "of {tries}");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
 /// Whoever is without a mail that others have gets it later, as a mail that says the same and is for them alone.
 #[laravel::test]
 async fn whoever_is_left_gets_the_mail_later_as_one_of_their_own() -> laravel::Result<()> {
