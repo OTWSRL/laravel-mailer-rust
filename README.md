@@ -7,7 +7,7 @@ backup for when it fails, a test email, and a log of who was sent what and wheth
 The application goes on sending with `laravel::mail`, as it does now. No code of its own names this package, and nothing
 changes until somebody chooses a connection.
 
-It is early, and so is everything under it: Laravel Rust is in beta (0.5).
+It is early, and so is everything under it: Laravel Rust is in beta (0.7).
 
 - [Installing](#installing) and [the first connection](#the-first-connection)
 - [What goes through a connection](#what-goes-through-a-connection), [when a connection fails](#when-a-connection-fails)
