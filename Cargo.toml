@@ -35,9 +35,7 @@ futures-util = { version = "0.3.7", default-features = false, features = ["std"]
 hmac = "0.13"
 # The framework writes a mail's domains with it, so the log is searched for what it writes.
 idna = "1"
-laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = ["database"] }
-# The error that tells the framework's queue not to try a refused mail again.
-laravel-queue = { package = "laravel-rust-queue", version = "0.5", default-features = false }
+laravel = { package = "laravel-rust", version = "0.7", default-features = false, features = ["database"] }
 # SMTP, with the TLS the framework already builds. Not before 0.11.26: 0.11.24 ended four holes, one of
 # them lines slipped in before the encryption, and 0.11.26 one in the headers.
 lettre = { version = "0.11.26", optional = true, default-features = false, features = [
@@ -59,8 +57,10 @@ tokio = { version = "1.54.1", default-features = false, features = ["net", "rt",
 tracing = "0.1.40"
 
 [dev-dependencies]
+# Whether the framework's queue takes an error for one that no other try can change.
+laravel-queue = { package = "laravel-rust-queue", version = "0.7", default-features = false }
 # Every driver: the tests run on each database in turn.
-laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = [
+laravel = { package = "laravel-rust", version = "0.7", default-features = false, features = [
     "inertia",
     "minijinja",
     "database-sqlite",

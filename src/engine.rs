@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use laravel::mail::{Address, Email, SentMessage, Transport, TransportOption};
-use laravel_queue::queue::delivery::Refused;
+use laravel::queue::Refused;
 use otwdesign_admin::mail::{Awaited, Line, Private};
 use serde::{Deserialize, Serialize};
 
@@ -765,10 +765,10 @@ impl Unsent {
             Self {
                 tried,
                 refused: if refused {
-                    Some(Refused("no connection takes this mail".to_owned()))
+                    Some(Refused::new("no connection takes this mail"))
                 } else if is_enough {
-                    Some(Refused(
-                        "the mail may have gone, and another try could bring it once more".to_owned(),
+                    Some(Refused::new(
+                        "the mail may have gone, and another try could bring it once more",
                     ))
                 } else {
                     None
