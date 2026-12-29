@@ -759,13 +759,13 @@ pub async fn forget_the_migration() -> laravel::Result<()> {
 
 /// Waits until the application's background work ended with what `done` waits for.
 pub async fn until(mut done: impl AsyncFnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..2000 {
         if done().await {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    panic!("it didn't happen in two seconds");
+    panic!("it didn't happen in twenty seconds");
 }
 
 // ── The application's log ───────────────────────────────────────────────────────────────────

@@ -6,15 +6,42 @@ mod common;
 use common::*;
 use laravel::db::{self, col, values};
 use laravel::testing::prelude::*;
-use laravel::time::ToSpan;
+use laravel::time::{Span, ToSpan};
 use serde_json::json;
 use spatie_permission::HasRoles;
 
 const SETTINGS: &str = "/admin/settings/email";
 
-/// Sends what is owed, as the application's scheduler has it done every night and its own task before.
+/// Runs the clean-up, and waits until nobody has a word in hand: the application's own task may be at it already, and then
+/// the command leaves it to that one.
 async fn clean(app: &Application) {
     app.command("mailer:clean").await.assert_successful();
+    app.scope(async || until(async || !is_busy().await.unwrap()).await)
+        .await;
+}
+
+/// Moves the clock on, and not while somebody has a word in hand. Whoever has puts it off from the time it is by then,
+/// and that would be hours past the test's next look.
+async fn later(app: &Application, by: Span) {
+    app.scope(async || until(async || !is_busy().await.unwrap()).await)
+        .await;
+    app.travel(by);
+}
+
+/// Whether somebody's turn to be told is now, or somebody is being told: whoever does that has them for three minutes,
+/// and no try is put off by as many.
+async fn is_busy() -> laravel::Result<bool> {
+    let Some(newest) = newest().await? else {
+        return Ok(false);
+    };
+    let now = laravel::now().timestamp();
+    let is_in_hand = col("tries").gt(0) & col("next_at").gt(now + 2.minutes()) & col("next_at").le(now + 3.minutes());
+
+    db::table("mailer_managers")
+        .filter(col("told").lt(newest) & col("seen_at").gt(now - (30 * 24).hours()))
+        .filter(col("next_at").le(now) | is_in_hand)
+        .exists()
+        .await
 }
 
 /// The words that arrived since the last look: by whom, and to whom, in the order of the addresses.
@@ -30,24 +57,43 @@ fn words(world: &World) -> Vec<(String, String)> {
     words
 }
 
-/// Waits until something was asked to send since the last look and nobody asks any more, and says how often it was.
+/// Waits until something was asked to send since the last look and nobody has a word in hand, and says how often it was.
 async fn at_rest(world: &World) -> usize {
     let mut asked = 0;
-    for _ in 0..50 {
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let more = world.asked();
-        if more == 0 && asked > 0 {
-            return asked;
-        }
-        asked += more;
-    }
-    panic!("nobody was asked, or without an end");
+    until(async || {
+        let is_at_rest = !is_busy().await.unwrap();
+        asked += world.asked();
+
+        is_at_rest && asked > 0
+    })
+    .await;
+
+    asked
+}
+
+/// Has `mailer:forget` take `address` away until `is_gone`. One mail in a hundred begins a clean-up beside everything, and
+/// that writes down who manages users, so the command may come just before that. It does so once: `who` manages nobody
+/// any more.
+async fn forget(app: &Application, who: &Account, address: &str, mut is_gone: impl AsyncFnMut() -> bool) {
+    who.remove_role("administrator").await.unwrap();
+    until(async || {
+        app.command_args(["mailer:forget", address]).await.assert_successful();
+
+        is_gone().await
+    })
+    .await;
+}
+
+/// The newest change that somebody is owed a word of.
+async fn newest() -> laravel::Result<Option<i64>> {
+    let newest: Option<Option<i64>> = db::table("mailer_settings").value("owed").await?;
+
+    Ok(newest.flatten())
 }
 
 /// How many are still owed a word.
 async fn owed() -> laravel::Result<u64> {
-    let newest: Option<Option<i64>> = db::table("mailer_settings").value("owed").await?;
-    let Some(newest) = newest.flatten() else {
+    let Some(newest) = newest().await? else {
         return Ok(0);
     };
 
@@ -76,7 +122,7 @@ async fn whose_address_or_role_was_taken_first_is_told_all_the_same() -> laravel
         clean(&app).await;
         assert_eq!(rows("mailer_managers").await?, 4);
 
-        app.travel(1.hour());
+        later(&app, 1.hour()).await;
         let named = |id: i64| db::table("accounts").filter(col("id").eq(id));
         named(bo.id).update(values! { email: "nobody@example.test" }).await?;
         cy.sync_roles(["subscriber"]).await?;
@@ -108,7 +154,7 @@ async fn whose_address_or_role_was_taken_first_is_told_all_the_same() -> laravel
         until(async || owed().await.unwrap() == 0).await;
 
         // A month later they are strangers.
-        app.travel(31.days());
+        later(&app, 31.days()).await;
         clean(&app).await;
         let known: Vec<String> = db::table("mailer_managers")
             .order_by(col("address").asc())
@@ -161,11 +207,11 @@ async fn a_word_that_does_not_go_is_brought_later_by_the_way_before() -> laravel
             .delete()
             .await?;
         world.loft("Coop", Mood::Well);
-        app.travel(61.seconds());
+        later(&app, 61.seconds()).await;
         clean(&app).await;
         assert_eq!(words(&world), both("Coop"));
         assert_eq!(owed().await?, 0);
-        app.travel(1.day());
+        later(&app, 1.day()).await;
         clean(&app).await;
         assert_eq!(words(&world), [], "once");
 
@@ -190,12 +236,12 @@ async fn a_word_goes_todays_way_too_and_is_given_up_after_three_days() -> larave
         assert_eq!(at_rest(&world).await, 2);
         assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
         for minutes in [2, 6, 16, 61] {
-            app.travel(minutes.minutes());
+            later(&app, minutes.minutes()).await;
             clean(&app).await;
             assert_eq!((words(&world), owed().await?), (vec![], 1), "once by today's");
             assert!(world.asked() > 0, "and tried on by the other");
         }
-        app.travel(3.days());
+        later(&app, 3.days()).await;
         clean(&app).await;
         assert_eq!((owed().await?, words(&world)), (0, vec![]));
 
@@ -224,14 +270,14 @@ async fn mail_that_is_turned_away_and_back_and_away_again_keeps_nobody_from_hear
         assert_eq!(words(&world), [("Coop".to_owned(), "ada@example.test".to_owned())]);
         turn(coop).await;
         turn(barn).await;
-        app.travel(6.minutes());
+        later(&app, 6.minutes()).await;
         clean(&app).await;
         let by: Vec<String> = words(&world).into_iter().map(|(by, _)| by).collect();
         assert!(by.contains(&"Coop".to_owned()), "{by:?}");
         assert_eq!(owed().await?, 0);
 
         // A day later the way it goes is the one that counts.
-        app.travel(25.hours());
+        later(&app, 25.hours()).await;
         clean(&app).await;
         assert_eq!(rows("mailer_changes").await?, 0, "nothing is kept any longer");
         turn(coop).await;
@@ -258,9 +304,9 @@ async fn a_way_that_is_gone_for_good_hides_no_later_change() -> laravel::Result<
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
         until(async || !world.state().arrived.is_empty()).await;
         assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
-        app.travel(2.minutes());
+        later(&app, 2.minutes()).await;
         clean(&app).await;
-        app.travel(5.hours());
+        later(&app, 5.hours()).await;
         clean(&app).await;
         assert_eq!((words(&world), owed().await?), (vec![], 1), "once by that way");
 
@@ -268,7 +314,7 @@ async fn a_way_that_is_gone_for_good_hides_no_later_change() -> laravel::Result<
         let mut browser = Browser::of(&app, &ada).await;
         browser.save(SETTINGS, PASSWORD, &[("main", &nest.to_string())]).await;
         browser.save(SETTINGS, PASSWORD, &[("backup", &coop.to_string())]).await;
-        app.travel(6.minutes());
+        later(&app, 6.minutes()).await;
         clean(&app).await;
         let arrived = world.arrived();
         let by: Vec<&str> = arrived.iter().map(|one| one.by.as_str()).collect();
@@ -305,7 +351,7 @@ async fn what_everybody_heard_of_is_let_go_while_somebody_is_owed_the_next_word(
             assert_eq!(said(browser.last()), "");
             for _ in 0..3 {
                 clean(&app).await;
-                app.travel(8.hours());
+                later(&app, 8.hours()).await;
             }
             assert_eq!(owed().await?, 1);
         }
@@ -317,13 +363,13 @@ async fn what_everybody_heard_of_is_let_go_while_somebody_is_owed_the_next_word(
         for name in ["Coop", "Barn"] {
             world.loft(name, Mood::Well);
         }
-        app.travel(8.hours());
+        later(&app, 8.hours()).await;
         world.arrived();
         clean(&app).await;
         // The application's own task may be at it already: then the command leaves it to that one.
         until(async || owed().await.is_ok_and(|owed| owed == 0)).await;
         assert!(!words(&world).is_empty());
-        app.travel(25.hours());
+        later(&app, 25.hours()).await;
         clean(&app).await;
         assert_eq!(rows("mailer_changes").await?, 0);
 
@@ -354,7 +400,7 @@ async fn whoever_changes_the_way_all_day_leaves_fifty_of_them_behind() -> larave
         assert_eq!((ways.count().await?, rows("mailer_changes").await?), (50, 53));
 
         world.loft("Coop", Mood::Well);
-        app.travel(6.minutes());
+        later(&app, 6.minutes()).await;
         world.arrived();
         clean(&app).await;
         assert!(words(&world).contains(&("Coop".to_owned(), "bo@example.test".to_owned())));
@@ -380,25 +426,23 @@ async fn a_forgotten_address_stands_at_no_change() -> laravel::Result<()> {
         let mut browser = Browser::of(&app, &ada).await;
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
         assert_eq!(at_rest(&world).await, 4);
-        app.command("mailer:forget ADA@example.test").await.assert_successful();
-        for table in ["mailer_changes", "mailer_managers"] {
-            let named = if table == "mailer_changes" {
-                "by_address"
-            } else {
-                "address"
-            };
-            let kept: Vec<String> = db::table(table).pluck(named).await?;
-            assert!(
-                !kept.is_empty() && kept.iter().all(|one| !one.to_lowercase().contains("ada@")),
-                "{table}: {kept:?}"
-            );
-        }
+        forget(&app, &ada, "ADA@example.test", async || {
+            let mut is_gone = true;
+            for (table, named) in [("mailer_changes", "by_address"), ("mailer_managers", "address")] {
+                let kept: Vec<String> = db::table(table).pluck(named).await.unwrap();
+                assert!(!kept.is_empty(), "{table} holds the others' still");
+                is_gone &= kept.iter().all(|one| !one.to_lowercase().contains("ada@"));
+            }
+
+            is_gone
+        })
+        .await;
 
         // The others hear of the change none the less.
         for name in ["Coop", "Barn"] {
             world.loft(name, Mood::Well);
         }
-        app.travel(2.minutes());
+        later(&app, 2.minutes()).await;
         world.arrived();
         clean(&app).await;
         let arrived = world.arrived();
@@ -454,8 +498,8 @@ async fn two_copies_bring_a_word_once() -> laravel::Result<()> {
         another(&world, "one_word", with_the_key),
         another(&world, "one_word", with_the_key),
     );
-    one.travel(2.minutes());
-    other.travel(2.minutes());
+    later(&one, 2.minutes()).await;
+    later(&other, 2.minutes()).await;
     tokio::join!(clean(&one), clean(&other));
     let told: Vec<String> = words(&world).into_iter().map(|(_, to)| to).collect();
     assert_eq!(told, ["ada@example.test", "bo@example.test", "cy@example.test"]);
@@ -487,7 +531,7 @@ async fn a_word_outlives_the_copy_that_owed_it() -> laravel::Result<()> {
 
     world.loft("Coop", Mood::Well);
     let app = another(&world, "word", with_the_key);
-    app.travel(2.minutes());
+    later(&app, 2.minutes()).await;
     app.scope(async || {
         assert_eq!((words(&world), owed().await?), (vec![], 1));
         // The first mail that goes sees that a word is owed, whoever sends it.
@@ -618,7 +662,7 @@ async fn a_word_that_goes_the_new_way_waits_behind_no_flood_either() -> laravel:
         let one = || async { laravel::mail::to("office@example.test").send(note("Contact")).await };
         let crowd: Vec<_> = (0..24).map(|_| laravel::task::spawn(one())).collect();
         until(async || world.state().out.0 == 2).await;
-        app.travel(2.minutes());
+        later(&app, 2.minutes()).await;
         clean(&app).await;
         let arrived = world.arrived();
         let word = arrived.iter().position(|one| one.text.contains("How Acme Site"));
@@ -701,7 +745,7 @@ async fn the_changes_of_five_minutes_come_in_one_mail() -> laravel::Result<()> {
         assert_eq!(first.len(), 1);
         clean(&app).await;
         assert_eq!(world.arrived().len(), 0);
-        app.travel(6.minutes());
+        later(&app, 6.minutes()).await;
         clean(&app).await;
         let second = world.arrived();
         assert_eq!(second.len(), 1);
@@ -755,10 +799,11 @@ async fn a_change_by_an_address_that_looks_like_ones_own_was_somebody_elses() ->
                 .await
         };
         assert_eq!(known().await?, 1);
-        app.command_args(["mailer:forget", r"\u{200b}ada@example.test"])
-            .await
-            .assert_successful();
-        assert_eq!((known().await?, rows("mailer_managers").await?), (0, 1));
+        forget(&app, &eve, r"\u{200b}ada@example.test", async || {
+            known().await.unwrap() == 0
+        })
+        .await;
+        assert_eq!(rows("mailer_managers").await?, 1, "Ada's own stays");
 
         Ok(())
     })
@@ -784,13 +829,13 @@ async fn a_sender_nobody_takes_mail_from_keeps_no_word_back() -> laravel::Result
         assert_eq!(world.arrived()[0].from, "The site <known@example.test>");
         assert_eq!(at_rest(&world).await, 1);
         // So long ago that the way of a day ago has the address nobody knows.
-        app.travel(25.hours());
+        later(&app, 25.hours()).await;
         let mut browser = Browser::of(&app, &ada).await;
         world.state().unwanted = Some("stranger@example.test".to_owned());
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
         assert!(at_rest(&world).await >= 1);
         assert_eq!(words(&world), []);
-        app.travel(2.minutes());
+        later(&app, 2.minutes()).await;
         clean(&app).await;
         let arrived = world.arrived();
         assert_eq!(arrived.len(), 1);
