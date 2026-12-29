@@ -2889,6 +2889,7 @@ dependencies = [
  "hmac",
  "http-body-util",
  "laravel-rust",
+ "laravel-rust-core",
  "laravel-rust-http",
  "percent-encoding",
  "serde",
