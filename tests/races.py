@@ -160,10 +160,16 @@ def at_once(works):
         return list(crowd.map(after_the_gate, works))
 
 
-def outbox(subject):
-    lines = [json.loads(line) for line in OUTBOX.read_text().splitlines()] if OUTBOX.exists() else []
+def every_mail():
+    """What the site and its postboxes sent, the newest last."""
+    # Whole lines only: what stands behind the last newline is still being written, and may end inside a letter.
+    whole = OUTBOX.read_bytes().rpartition(b"\n")[0] if OUTBOX.exists() else b""
 
-    return [line for line in lines if line["subject"] == subject]
+    return [json.loads(line) for line in whole.splitlines()]
+
+
+def outbox(subject):
+    return [mail for mail in every_mail() if mail["subject"] == subject]
 
 
 def write_to_us(browser, name):
@@ -317,7 +323,7 @@ def the_right_is_taken_while_the_request_arrives(rounds):
     ]
     left = lambda: (one("select count(*) from mailer_log"), sql("select cleared_to from mailer_settings where not stopped"),  # noqa: E731
                     one("select count(*) from mailer_connections"),
-                    len(OUTBOX.read_text().splitlines()))
+                    len(every_mail()))
     for _ in range(rounds):
         for what, path, kind, body in requests + [("saving the settings", SETTINGS, form, None)]:
             sql("delete from cache")
