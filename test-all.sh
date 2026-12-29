@@ -7,6 +7,12 @@
 # SQLite, and what the crate would publish. It is the check before a push; the whole script is the
 # check before a release.
 #
+# ./test-all.sh --part <part> runs one of the parts the whole is in, for where a run may take only so
+# long: rust, postgres, mysql, mariadb and browsers. The three in the middle are the Rust tests and the
+# races on that server, and rust is what else isn't a browser's. It is the whole only when every one has
+# passed on one commit, which is what the last line of each names. `parts_of` below says which step is in
+# which, and `servers_of` which servers a part asks for. On GitHub each is a job of its own.
+#
 # The whole script then runs the Rust tests and the races on PostgreSQL, MySQL and MariaDB, and the
 # browser tests in Chromium, Firefox and WebKit.
 #
@@ -26,17 +32,77 @@ unset CDPATH
 # Nothing a shell exported under these names plays a part.
 unset E2E_DATABASE E2E_DATABASE_URL MAILER_TEST_DATABASE_URL
 cd "$(dirname "$0")"
+# Each of them is run with --part, and together they are the whole.
+PARTS='rust postgres mysql mariadb browsers'
+usage() {
+    echo "usage: ./test-all.sh [--quick | --part $(printf '%s' "$PARTS" | tr ' ' '|')]" >&2
+    exit 2
+}
 quick=
+part=
 case "${1:-}" in
     '') ;;
     --quick) quick=1 ;;
-    *)
-        echo "usage: ./test-all.sh [--quick]" >&2
-        exit 2
+    --part)
+        [ "$#" -eq 2 ] || usage
+        for known in $PARTS; do
+            if [ "$2" = "$known" ]; then part=$2; fi
+        done
+        [ -n "$part" ] || usage
         ;;
+    *) usage ;;
 esac
 
-step() { printf '\n== %s\n' "$1"; }
+# The parts a step is run in, by its name. A step that isn't here would be missed by every part, so
+# it stops the script, whichever way it is run: tests/parts.sh.
+parts_of() {
+    case "$1" in
+        "The start script takes a server's name and no address" | \
+            "The lock file holds one version of the framework") echo "$PARTS" ;;
+        "The servers: PostgreSQL, MySQL and MariaDB") echo "postgres mysql mariadb" ;;
+        "Rust tests on postgres" | "Two copies at the same moment, on postgres") echo postgres ;;
+        "Rust tests on mysql" | "Two copies at the same moment, on mysql") echo mysql ;;
+        "Rust tests on mariadb" | "Two copies at the same moment, on mariadb") echo mariadb ;;
+        # On SQLite.
+        "Rust: format, lint" | \
+            "Rust tests on "* | \
+            "Two copies at the same moment, on "* | \
+            "What the crate would publish") echo rust ;;
+        "Browser tests in Chromium, Firefox and WebKit") echo browsers ;;
+    esac
+}
+# The servers of tests/databases.yml that a part asks for. The whole asks for all of them.
+servers_of() {
+    case "$1" in
+        postgres | mysql | mariadb) echo "$1" ;;
+        # They run on SQLite.
+        rust | browsers) ;;
+        '') echo "postgres mysql mariadb" ;;
+    esac
+}
+in_a_part() {
+    if [ -z "$(parts_of "$1")" ]; then
+        echo "The step \"$1\" is in no part, so ./test-all.sh --part would never run it. Say in parts_of, in test-all.sh, which part runs it." >&2
+        exit 1
+    fi
+}
+# Begins a step. What it runs stands behind `here`, which says whether the step is run this time.
+step() {
+    in_a_part "$1"
+    now=
+    for its in $(parts_of "$1"); do
+        if [ "${part:-$its}" = "$its" ]; then now=1; fi
+    done
+    if [ -n "$now" ]; then printf '\n== %s\n' "$1"; fi
+}
+here() { [ -n "$now" ]; }
+
+# Asked of every step before the first, and not of the last one after most of an hour.
+sed -n 's/^ *step "\(.*\)"$/\1/p' test-all.sh | while IFS= read -r name; do in_a_part "$name"; done
+
+# What is tested, for a part's word: the commit it began on.
+commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then commit="$commit and what isn't committed"; fi
 
 step "The start script takes a server's name and no address"
 for asked in 'postgres://postgres@127.0.0.1:54991/mailer_e2e' 'sqlite ' 'POSTGRES' '/mailer_e2e'; do
@@ -62,60 +128,77 @@ if [ "$versions" != 'version = "0.7.0"' ]; then
     echo "It has to hold 0.7.0 and no other: cargo update -p laravel-rust@<the other> --precise 0.7.0" >&2
     exit 1
 fi
+./tests/parts.sh
 
 step "Rust: format, lint"
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-# Without SMTP the rest of the package stands by itself.
-cargo clippy --lib --no-default-features --features laravel/database-sqlite --locked -- -D warnings
+if here; then
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    # Without SMTP the rest of the package stands by itself.
+    cargo clippy --lib --no-default-features --features laravel/database-sqlite --locked -- -D warnings
+fi
 
 step "Rust tests on SQLite"
-cargo test --workspace --locked
+if here; then cargo test --workspace --locked; fi
 
 mkdir -p target
 step "Two copies at the same moment, on SQLite"
-./tests/races.sh sqlite
+if here; then ./tests/races.sh sqlite; fi
 
-step "What the crate would publish"
-# `--offline`: the list needs nothing from a registry, and asking one would tell it this crate's
-# name before it is published.
-packed=$(cargo package --list --allow-dirty --offline)
-# Only what git keeps is published. Cargo writes the first three itself.
-while IFS= read -r file; do
-    case "$file" in .cargo_vcs_info.json | Cargo.toml.orig | Cargo.lock) continue ;; esac
-    if ! git ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
-        echo "The crate would publish $file, which git doesn't keep." >&2
-        exit 1
-    fi
-done <<LIST
+# The crate as it would be published.
+packed_crate() {
+    step "What the crate would publish"
+    here || return 0
+    # `--offline`: the list needs nothing from a registry, and asking one would tell it this crate's
+    # name before it is published.
+    packed=$(cargo package --list --allow-dirty --offline)
+    # Only what git keeps is published. Cargo writes the first three itself.
+    while IFS= read -r file; do
+        case "$file" in .cargo_vcs_info.json | Cargo.toml.orig | Cargo.lock) continue ;; esac
+        if ! git ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
+            echo "The crate would publish $file, which git doesn't keep." >&2
+            exit 1
+        fi
+    done <<LIST
 $packed
 LIST
-# Everything the build reads goes out: the sources, and the migration the crate carries.
-git ls-files -- src database/migrations build.rs | while IFS= read -r file; do
-    if ! printf '%s\n' "$packed" | grep -qxF -- "$file"; then
-        echo "The crate would be published without $file." >&2
-        exit 1
-    fi
-done
-# Cargo packs and builds the crate alone only once the admin it names is on a registry at the
-# version it names. Until then the two checks above stand for it.
+    # Everything the build reads goes out: the sources, and the migration the crate carries.
+    git ls-files -- src database/migrations build.rs | while IFS= read -r file; do
+        if ! printf '%s\n' "$packed" | grep -qxF -- "$file"; then
+            echo "The crate would be published without $file." >&2
+            exit 1
+        fi
+    done
+    # Cargo packs and builds the crate alone only once the admin it names is on a registry at the
+    # version it names. Until then the two checks above stand for it.
+}
+packed_crate
 
 if [ -n "$quick" ]; then
     printf '\nQuick: the three database servers and the browser tests were not run.\n'
     exit 0
 fi
+servers=$(servers_of "$part")
 
 step "The servers: PostgreSQL, MySQL and MariaDB"
-if ! docker info >/dev/null 2>&1; then
+if here && ! docker info >/dev/null 2>&1; then
     echo "Docker isn't running, and the rest needs it. Start Docker and run this again." >&2
     exit 1
 fi
-for server in "postgres 5432 54991" "mysql 3306 33991" "mariadb 3306 33992"; do
-    set -- $server
+# Where a server listens in its container, and where on this machine: tests/databases.yml.
+ports_of() {
+    case "$1" in
+        postgres) echo "5432 54991" ;;
+        mysql) echo "3306 33991" ;;
+        mariadb) echo "3306 33992" ;;
+    esac
+}
+for server in $servers; do
+    set -- "$server" $(ports_of "$server")
     state=$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "mailer-tests-$1-1" 2>/dev/null || true)
     if [ "$state" != "running healthy" ]; then
         echo "The test database mailer-tests-$1-1 isn't running and healthy (it is: ${state:-not there})." >&2
-        echo "Start the three with:  docker compose -p mailer-tests -f tests/databases.yml up -d --wait" >&2
+        echo "Start them with:  docker compose -p mailer-tests -f tests/databases.yml up -d --wait $servers" >&2
         echo "and remove them when you are done with:  docker compose -p mailer-tests -f tests/databases.yml down --volumes" >&2
         exit 1
     fi
@@ -131,13 +214,16 @@ mysql() { docker exec mailer-tests-mysql-1 mysql -uroot "$@"; }
 mariadb() { docker exec mailer-tests-mariadb-1 mariadb -uroot "$@"; }
 # The copies of the tests' database that the framework makes, by the names it gives them.
 drop_copies() {
-    for copy in $(postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'mailer\_tests\_unit\_%'" 2>/dev/null); do
-        postgres -qc "DROP DATABASE IF EXISTS \"$copy\" WITH (FORCE)" >/dev/null 2>&1 || true
-    done
-    for server in mysql mariadb; do
-        for copy in $($server -N -B -e "SHOW DATABASES LIKE 'mailer\_tests\_unit\_%'" 2>/dev/null); do
-            $server -e "DROP DATABASE IF EXISTS \`$copy\`" >/dev/null 2>&1 || true
-        done
+    for server in $servers; do
+        if [ "$server" = postgres ]; then
+            for copy in $(postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'mailer\_tests\_unit\_%'" 2>/dev/null); do
+                postgres -qc "DROP DATABASE IF EXISTS \"$copy\" WITH (FORCE)" >/dev/null 2>&1 || true
+            done
+        else
+            for copy in $($server -N -B -e "SHOW DATABASES LIKE 'mailer\_tests\_unit\_%'" 2>/dev/null); do
+                $server -e "DROP DATABASE IF EXISTS \`$copy\`" >/dev/null 2>&1 || true
+            done
+        fi
     done
 }
 trap drop_copies EXIT
@@ -145,17 +231,20 @@ trap 'exit 130' INT TERM
 drop_copies
 # The tests' `apart` (tests/common/mod.rs) names them.
 apart="mailer_second_look mailer_waiting_entries mailer_locked_inside mailer_behind mailer_behind_copy mailer_beside mailer_held mailer_locked mailer_locked_log mailer_readers mailer_snapshot mailer_tabs mailer_late mailer_crossed mailer_transaction mailer_version mailer_word mailer_one_word mailer_no_roles mailer_patient mailer_ended"
-for database in mailer_tests mailer_e2e $apart; do
-    postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database"
-    mysql -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
-    mariadb -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database"
+for server in $servers; do
+    for database in mailer_tests mailer_e2e $apart; do
+        case "$server" in
+            postgres) postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database" ;;
+            *) $server -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database" ;;
+        esac
+    done
 done
 
 while IFS='|' read -r name url <&3; do
     step "Rust tests on $name"
-    MAILER_TEST_DATABASE_URL="$url/mailer_tests" cargo test --locked
+    if here; then MAILER_TEST_DATABASE_URL="$url/mailer_tests" cargo test --locked; fi
     step "Two copies at the same moment, on $name"
-    ./tests/races.sh "$name"
+    if here; then ./tests/races.sh "$name"; fi
 done 3<<LIST
 postgres|postgres://postgres@127.0.0.1:54991
 mysql|mysql://root@127.0.0.1:33991
@@ -163,8 +252,14 @@ mariadb|mariadb://root@127.0.0.1:33992
 LIST
 
 step "Browser tests in Chromium, Firefox and WebKit"
-npm ci --no-audit --no-fund
-npx tsc --noEmit
-E2E_ENGINES=all npx playwright test
+if here; then
+    npm ci --no-audit --no-fund
+    npx tsc --noEmit
+    E2E_ENGINES=all npx playwright test
+fi
 
-printf '\nAll checks passed.\n'
+if [ -n "$part" ]; then
+    printf '\nPart %s of test-all.sh passed, on commit %s.\n' "$part" "$commit"
+else
+    printf '\nAll checks passed.\n'
+fi
