@@ -64,15 +64,26 @@ impl Queries {
 /// The pages the README's table is about, and how many bytes of data the package may add to each.
 /// It is the four items of its menu.
 const PAGES: [(&str, usize); 6] = [
-    ("/admin", 330),
-    ("/admin/packages", 330),
-    ("/admin/roles", 330),
-    ("/admin/users", 330),
-    ("/admin/users/new", 330),
-    ("/admin/profile", 330),
+    ("/admin", 326),
+    ("/admin/packages", 326),
+    ("/admin/roles", 326),
+    ("/admin/users", 326),
+    ("/admin/users/new", 326),
+    ("/admin/profile", 326),
 ];
 
-/// What a sign-in runs, and each page after it with the length of its data.
+/// The bytes of `page`, each number counted as one. A server goes on counting rows where the test before stopped, and
+/// "10" is longer than "9".
+fn weight(page: &str) -> usize {
+    let next = page.bytes().skip(1).chain(*b" ");
+
+    page.bytes()
+        .zip(next)
+        .filter(|(one, next)| !(one.is_ascii_digit() && next.is_ascii_digit()))
+        .count()
+}
+
+/// What a sign-in runs, and each page after it with the weight of its data.
 async fn cost(app: &laravel::Application) -> laravel::Result<(Vec<String>, Vec<(Vec<String>, usize)>)> {
     let ada = account("Ada", "administrator").await?;
     let queries = Queries::listen();
@@ -87,7 +98,7 @@ async fn cost(app: &laravel::Application) -> laravel::Result<(Vec<String>, Vec<(
     for (path, _) in PAGES {
         queries.take();
         let page = browser.page(path).await;
-        pages.push((queries.take(), page.to_string().len()));
+        pages.push((queries.take(), weight(&page.to_string())));
     }
 
     Ok((sign_in, pages))
@@ -187,6 +198,10 @@ async fn the_screens_run_what_is_written_here() -> laravel::Result<()> {
         for nth in 0..30 {
             send(&format!("Mail {nth}")).await?;
         }
+        let entry: i64 = db::table("mailer_log")
+            .max("id")
+            .await?
+            .expect("thirty mails were sent");
         let mut browser = Browser::of(&app, &ada).await;
         let queries = Queries::listen();
         for (path, most) in [
@@ -198,7 +213,7 @@ async fn the_screens_run_what_is_written_here() -> laravel::Result<()> {
             // How mail stands twice, a page of entries, the names of their connections, their
             // number, and whether there is anything to delete.
             ("/admin/email-log".to_owned(), 6),
-            ("/admin/email-log/1/card".to_owned(), 4),
+            (format!("/admin/email-log/{entry}/card"), 4),
         ] {
             let (page, own) = queries.of(async || Ok(browser.page(&path).await)).await?;
             let own: Vec<_> = own.iter().filter(|sql| sql.contains("mailer_")).collect();
