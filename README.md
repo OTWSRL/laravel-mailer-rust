@@ -600,8 +600,9 @@ The repository is cloned beside `laravel-admin-rust`, which `Cargo.toml` names b
 ```
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests and the races on PostgreSQL, MySQL and
-MariaDB, and the browser tests (`e2e/`) in Chromium, Firefox and WebKit. It needs Node, the three browsers
-(`npm ci && npx playwright install chromium firefox webkit`) and three servers, which it never starts or removes:
+MariaDB, the tests of the log, its clean-up and the word to the managers on PostgreSQL 11 too, the oldest version the
+crate was run on, and the browser tests (`e2e/`) in Chromium, Firefox and WebKit. It needs Node, the three browsers
+(`npm ci && npx playwright install chromium firefox webkit`) and four servers, which it never starts or removes:
 
 ```sh
 docker compose -p mailer-tests -f tests/databases.yml up -d --wait

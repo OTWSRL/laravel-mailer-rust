@@ -13,12 +13,12 @@
 # passed on one commit, which is what the last line of each names. `parts_of` below says which step is in
 # which, and `servers_of` which servers a part asks for. On GitHub each is a job of its own.
 #
-# The whole script then runs the Rust tests and the races on PostgreSQL, MySQL and MariaDB, and the
-# browser tests in Chromium, Firefox and WebKit.
+# The whole script then runs the Rust tests and the races on PostgreSQL, MySQL and MariaDB, those Rust tests
+# on PostgreSQL 11 too that go by what the server does, and the browser tests in Chromium, Firefox and WebKit.
 #
 # What it uses, and what it starts and removes:
-# - The three servers of tests/databases.yml, the Compose project `mailer-tests`: PostgreSQL on 54991,
-#   MySQL on 33991 and MariaDB on 33992, on this machine's own address. They have to be running: this
+# - The four servers of tests/databases.yml, the Compose project `mailer-tests`: PostgreSQL on 54991 and its
+#   version 11 on 54992, MySQL on 33991 and MariaDB on 33992, on this machine's own address. They have to be running: this
 #   script says how to start them, and never starts, stops or removes one. On them it makes and drops
 #   only its own databases: mailer_tests, mailer_e2e, one more for each test that needs several connections
 #   at once (their names are in `apart` below), and the copies of the first that the framework makes for
@@ -62,14 +62,15 @@ parts_of() {
     case "$1" in
         "The start script takes a server's name and no address" | \
             "The lock file holds one version of the framework") echo "$PARTS" ;;
-        "The servers: PostgreSQL, MySQL and MariaDB") echo "postgres mysql mariadb" ;;
+        "The servers: PostgreSQL, MySQL and MariaDB") echo "rust postgres mysql mariadb" ;;
         "Rust tests on postgres" | "Two copies at the same moment, on postgres") echo postgres ;;
         "Rust tests on mysql" | "Two copies at the same moment, on mysql") echo mysql ;;
         "Rust tests on mariadb" | "Two copies at the same moment, on mariadb") echo mariadb ;;
-        # On SQLite.
+        # On SQLite, and on a server that has no part of its own.
         "Rust: format, lint" | \
             "Rust tests on "* | \
             "Two copies at the same moment, on "* | \
+            "The log, its clean-up and the word to the managers, on PostgreSQL 11" | \
             "What the crate would publish") echo rust ;;
         "Browser tests in Chromium, Firefox and WebKit") echo browsers ;;
     esac
@@ -78,9 +79,10 @@ parts_of() {
 servers_of() {
     case "$1" in
         postgres | mysql | mariadb) echo "$1" ;;
+        rust) echo postgres11 ;;
         # They run on SQLite.
-        rust | browsers) ;;
-        '') echo "postgres mysql mariadb" ;;
+        browsers) ;;
+        '') echo "postgres postgres11 mysql mariadb" ;;
     esac
 }
 in_a_part() {
@@ -178,7 +180,7 @@ LIST
 packed_crate
 
 if [ -n "$quick" ]; then
-    printf '\nQuick: the three database servers and the browser tests were not run.\n'
+    printf '\nQuick: the database servers and the browser tests were not run.\n'
     exit 0
 fi
 servers=$(servers_of "$part")
@@ -192,6 +194,7 @@ fi
 ports_of() {
     case "$1" in
         postgres) echo "5432 54991" ;;
+        postgres11) echo "5432 54992" ;;
         mysql) echo "3306 33991" ;;
         mariadb) echo "3306 33992" ;;
     esac
@@ -213,20 +216,27 @@ for server in $servers; do
     fi
 done
 postgres() { docker exec mailer-tests-postgres-1 psql -U postgres "$@"; }
+postgres11() { docker exec mailer-tests-postgres11-1 psql -U postgres "$@"; }
 mysql() { docker exec mailer-tests-mysql-1 mysql -uroot "$@"; }
 mariadb() { docker exec mailer-tests-mariadb-1 mariadb -uroot "$@"; }
 # The copies of the tests' database that the framework makes, by the names it gives them.
 drop_copies() {
     for server in $servers; do
-        if [ "$server" = postgres ]; then
-            for copy in $(postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'mailer\_tests\_unit\_%'" 2>/dev/null); do
-                postgres -qc "DROP DATABASE IF EXISTS \"$copy\" WITH (FORCE)" >/dev/null 2>&1 || true
-            done
-        else
-            for copy in $($server -N -B -e "SHOW DATABASES LIKE 'mailer\_tests\_unit\_%'" 2>/dev/null); do
-                $server -e "DROP DATABASE IF EXISTS \`$copy\`" >/dev/null 2>&1 || true
-            done
-        fi
+        case "$server" in
+            postgres | postgres11)
+                # 11 has no words for dropping a database that somebody is connected to. Nobody is, once the tests are through.
+                force='WITH (FORCE)'
+                [ "$server" = postgres ] || force=
+                for copy in $($server -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'mailer\_tests\_unit\_%'" 2>/dev/null); do
+                    $server -qc "DROP DATABASE IF EXISTS \"$copy\" $force" >/dev/null 2>&1 || true
+                done
+                ;;
+            *)
+                for copy in $($server -N -B -e "SHOW DATABASES LIKE 'mailer\_tests\_unit\_%'" 2>/dev/null); do
+                    $server -e "DROP DATABASE IF EXISTS \`$copy\`" >/dev/null 2>&1 || true
+                done
+                ;;
+        esac
     done
 }
 trap drop_copies EXIT
@@ -238,6 +248,7 @@ for server in $servers; do
     for database in mailer_tests mailer_e2e $apart; do
         case "$server" in
             postgres) postgres -qc "DROP DATABASE IF EXISTS $database WITH (FORCE)" -c "CREATE DATABASE $database" ;;
+            postgres11) postgres11 -qc "DROP DATABASE IF EXISTS $database" -c "CREATE DATABASE $database" ;;
             *) $server -e "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database" ;;
         esac
     done
@@ -253,6 +264,13 @@ postgres|postgres://postgres@127.0.0.1:54991
 mysql|mysql://root@127.0.0.1:33991
 mariadb|mariadb://root@127.0.0.1:33992
 LIST
+
+# With --workspace they are the programs that the tests on SQLite were built as.
+step "The log, its clean-up and the word to the managers, on PostgreSQL 11"
+if here; then
+    MAILER_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54992/mailer_tests \
+        cargo test --workspace --locked --test alone --test log --test notices --test promises --test queries
+fi
 
 step "Browser tests in Chromium, Firefox and WebKit"
 if here; then
