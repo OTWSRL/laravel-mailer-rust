@@ -54,23 +54,28 @@ otwdesign_admin::admin_user!(Account, new { staff: false });
 
 /// Says that this test leaves something out on the database it runs on, and why.
 pub fn left_out(why: &str) {
-    says(&format!("Left out on {}", database().0), why);
+    lists(&format!("Left out on {}", database().0), why);
 }
 
 /// Says that this test leaves something out for want of something on this machine.
 pub fn missing(why: &str) {
-    says("Missing here", why);
+    lists("Missing here", why);
 }
 
-/// Says it on the error stream, and in the list that `./test-all.sh` shows at its end.
-fn says(what: &str, why: &str) {
+/// Says a line in the run's log, also when the test passes: then nothing is seen of what `eprintln!` says.
+pub fn says(line: &str) {
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// Says it, and puts it into the list that `./test-all.sh` shows at its end.
+fn lists(what: &str, why: &str) {
     let test = std::thread::current();
-    let line = format!("{what}: {}: {why}\n", test.name().unwrap_or("a test"));
-    // Not by `eprintln!`, of which nothing is seen when the test passes.
-    let _ = std::io::stderr().write_all(line.as_bytes());
+    let line = format!("{what}: {}: {why}", test.name().unwrap_or("a test"));
+    says(&line);
     if let Some(list) = std::env::var_os("MAILER_TEST_LEFT_OUT") {
         let list = OpenOptions::new().create(true).append(true).open(list);
-        list.and_then(|mut list| list.write_all(line.as_bytes())).unwrap();
+        list.and_then(|mut list| list.write_all(format!("{line}\n").as_bytes()))
+            .unwrap();
     }
 }
 
