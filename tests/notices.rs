@@ -122,7 +122,7 @@ async fn while_it_is_held_by<T>(
         db::transaction(async |_| {
             change().await?;
             let _ = made.send(());
-            until(async || is_waited_for().await.unwrap()).await;
+            until(async || is_waited_for_by(1).await.unwrap()).await;
             let _ = waits.send(());
             let _ = is_free.await;
 
@@ -141,11 +141,11 @@ async fn while_it_is_held_by<T>(
     Ok(other)
 }
 
-/// Whether another transaction waits for the one this is asked in. SQLite doesn't tell: there one waits before its first
-/// statement, and is given half a second to come to it.
-async fn is_waited_for() -> laravel::Result<bool> {
+/// Whether as many other transactions wait for the one this is asked in. SQLite doesn't tell: there one waits before its
+/// first statement, and is given half a second to come to it.
+async fn is_waited_for_by(many: i64) -> laravel::Result<bool> {
     let (after, waiting) = match database().0.as_str() {
-        "sqlite" => (500, "select 1"),
+        "sqlite" => (500, "select 99"),
         "postgres" => (
             0,
             "select count(*) from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))",
@@ -160,7 +160,7 @@ async fn is_waited_for() -> laravel::Result<bool> {
     tokio::time::sleep(std::time::Duration::from_millis(after)).await;
     let waiting: Option<i64> = db::default_connection()?.query(waiting).scalar().await?;
 
-    Ok(waiting.unwrap_or(0) > 0)
+    Ok(waiting.unwrap_or(0) >= many)
 }
 
 /// The newest change that somebody is owed a word of.
@@ -1143,6 +1143,44 @@ async fn two_commands_at_once_put_the_row_back_once() -> laravel::Result<()> {
     }
 
     Ok(())
+}
+
+/// Both wait behind somebody who had begun to put the row back and gives it up. On MySQL and MariaDB they have the row's
+/// place together then, and neither can write there while the other has it: the database ends one of them, which begins
+/// again.
+#[laravel::test]
+async fn a_command_that_another_one_was_in_the_way_of_begins_again() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "own_again", with_the_key).await;
+    app.scope(async || db::table("mailer_settings").delete().await).await?;
+    let (begun, has_begun) = oneshot::channel();
+    let gives_up = app.scope(async || {
+        db::transaction(async |_| {
+            let row = values! { id: 1, set_up: true };
+            assert_eq!(db::table("mailer_settings").insert_or_ignore(row).await?, 1);
+            let _ = begun.send(());
+            until(async || is_waited_for_by(2).await.unwrap()).await;
+
+            Err::<(), _>(laravel::Error::msg("it is given up"))
+        })
+        .await
+    });
+    let twice = async {
+        has_begun.await.expect("it has begun");
+
+        tokio::join!(app.command("mailer:own"), app.command("mailer:own"))
+    };
+    let (given_up, (one, other)) = tokio::join!(gives_up, twice);
+    assert_eq!(given_up.unwrap_err().to_string(), "it is given up");
+    one.assert_successful();
+    other.assert_successful();
+    app.scope(async || {
+        // One of them put it back, which the managers hear of once, and the other found it.
+        assert_eq!((rows("mailer_settings").await?, rows("mailer_changes").await?), (1, 1));
+
+        Ok(())
+    })
+    .await
 }
 
 /// The managers are told up to a number. A change that had to wait for another gets its own after that one, or whoever

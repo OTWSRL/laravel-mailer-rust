@@ -8,7 +8,7 @@ use laravel::console::{Command, Console, clap};
 use laravel::db::values;
 use laravel::validation::{Rule, Rules};
 use otwdesign_admin::mail::{Reach, mailer_reaches_people};
-use otwdesign_admin::{AdminUser, transaction_within};
+use otwdesign_admin::{AdminUser, tried_within};
 use serde_json::Map;
 
 use crate::config::{self, Behind};
@@ -98,8 +98,14 @@ const TELLS: u64 = 20;
 impl<U: AdminUser> Command for Own<U> {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let is_there = store::settings_row().exists().await?;
-        let set_up = transaction_within(HOLDS, async |_| put_back::<U>(is_there).await).await?;
-        tracing::info!("Email: the application's own mailer was put back from the console");
+        let set_up = tried_within(HOLDS, async |_| put_back::<U>(is_there).await)
+            .await?
+            .said(|_, kept| {
+                tracing::info!(
+                    kept,
+                    "Email: the application's own mailer was put back from the console"
+                )
+            })?;
         match tokio::time::timeout(Duration::from_secs(TELLS), notice::tell_all()).await {
             Ok(Ok(_)) | Err(_) => {}
             Ok(Err(error)) => tracing::error!(
