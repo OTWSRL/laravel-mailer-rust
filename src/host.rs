@@ -20,7 +20,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use laravel::http::client::reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::config;
 
@@ -172,47 +172,78 @@ static STRANGE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::
 /// The addresses `host` stands for, or none when it couldn't be looked up in time. Of `places`, when
 /// there are any, one is held for as long as the look-up takes.
 async fn found(host: &str, places: Option<&Arc<Semaphore>>) -> Vec<IpAddr> {
-    let asked = {
-        let mut under_way = UNDER_WAY.lock().unwrap_or_else(PoisonError::into_inner);
-        match under_way.get(host) {
-            Some(told) => told.clone(),
-            None => {
-                let place = match places.map(|places| Arc::clone(places).try_acquire_owned()) {
-                    Some(Err(_)) => return Vec::new(),
-                    place => place,
-                };
-                let (tell, told) = watch::channel(None);
-                let name = host.to_owned();
-                under_way.insert(name.clone(), told.clone());
-                tokio::spawn(async move {
-                    let _place = place;
-                    let _ended = Ended(name.clone());
-                    let found = tokio::net::lookup_host((name, 0)).await;
-                    let found = found.map(|found| found.take(MOST_ADDRESSES + 1).map(|one| one.ip()).collect());
-                    let _ = tell.send(Some(found.unwrap_or_default()));
-                });
-                told
+    let answer = async {
+        // A look-up ends without an answer when the runtime does that it began on, and that may be another than this
+        // one: each test has its own. Whoever waited for it looks anew, once.
+        for _ in 0..2 {
+            let mut told = under_way(host, places)?;
+            if let Ok(found) = told.wait_for(Option::is_some).await {
+                return found.clone();
             }
         }
+
+        None
     };
 
-    told_in_time(asked).await
+    tokio::time::timeout(LOOKUP, answer)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
-async fn told_in_time(mut told: Told) -> Vec<IpAddr> {
-    match tokio::time::timeout(LOOKUP, told.wait_for(Option::is_some)).await {
-        Ok(Ok(found)) => found.clone().unwrap_or_default(),
-        // Too late, or the look-up broke down.
-        _ => Vec::new(),
+/// The look-up of `host` that is under way, or one that begins now. `None` when there is no place for it.
+fn under_way(host: &str, places: Option<&Arc<Semaphore>>) -> Option<Told> {
+    let (looks, told) = {
+        let mut under_way = UNDER_WAY.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(told) = under_way.get(host) {
+            return Some(told.clone());
+        }
+        let place = match places {
+            Some(places) => Some(Arc::clone(places).try_acquire_owned().ok()?),
+            None => None,
+        };
+
+        LookUp::begin(host, place, &mut under_way)
+    };
+    // Not under the lock: a runtime that is ending drops it at once, and it takes itself out.
+    tokio::spawn(async move {
+        let found = tokio::net::lookup_host((&*looks.name, 0)).await;
+        let found = found.map(|found| found.take(MOST_ADDRESSES + 1).map(|one| one.ip()).collect());
+        let _ = looks.tell.send(Some(found.unwrap_or_default()));
+    });
+
+    Some(told)
+}
+
+/// A look-up under way. It takes itself out of the list when it ends in any way, one that never began too, and only
+/// then do those hear of it who wait for it: the next one who asks looks anew.
+pub(crate) struct LookUp {
+    name: String,
+    tell: watch::Sender<Option<Vec<IpAddr>>>,
+    _place: Option<OwnedSemaphorePermit>,
+}
+
+impl LookUp {
+    fn begin(host: &str, place: Option<OwnedSemaphorePermit>, under_way: &mut HashMap<String, Told>) -> (Self, Told) {
+        let (tell, told) = watch::channel(None);
+        under_way.insert(host.to_owned(), told.clone());
+        let looks = Self {
+            name: host.to_owned(),
+            tell,
+            _place: place,
+        };
+
+        (looks, told)
     }
 }
 
-/// Takes a look-up out of those under way when it ends in any way: the next one who asks looks anew.
-struct Ended(String);
-
-impl Drop for Ended {
+impl Drop for LookUp {
     fn drop(&mut self) {
-        UNDER_WAY.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+        UNDER_WAY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.name);
     }
 }
 
@@ -350,18 +381,60 @@ fn public_v6(address: Ipv6Addr) -> bool {
     given_out && !set_aside
 }
 
-/// Has every look-up of `name` wait until the sender it gives is dropped.
+/// Has every look-up of `name` wait until the one it gives is dropped.
 #[cfg(test)]
-pub(crate) fn never_found(name: &str) -> watch::Sender<Option<Vec<IpAddr>>> {
-    let (tell, told) = watch::channel(None);
-    UNDER_WAY.lock().unwrap().insert(name.to_owned(), told);
-
-    tell
+pub(crate) fn never_found(name: &str) -> LookUp {
+    LookUp::begin(name, None, &mut UNDER_WAY.lock().unwrap()).0
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use std::task::Poll;
+
     use super::*;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Asks for `host` and goes away before there is an answer.
+    fn asks_and_ends(host: &str) -> tokio::runtime::Runtime {
+        let first = runtime();
+        let mut asked = Box::pin(found(host, None));
+        first.block_on(async { assert!(is_waiting(asked.as_mut()).await) });
+
+        first
+    }
+
+    async fn is_waiting(mut asked: Pin<&mut impl Future<Output = Vec<IpAddr>>>) -> bool {
+        poll_fn(|context| Poll::Ready(asked.as_mut().poll(context).is_pending())).await
+    }
+
+    /// Each test of an application has a runtime of its own, and the look-ups under way are all of one program.
+    #[test]
+    fn who_waits_for_a_look_up_that_ended_with_its_runtime_looks_anew() {
+        let host = "127.0.0.2";
+        let first = asks_and_ends(host);
+        let second = runtime();
+        let mut asked = Box::pin(found(host, None));
+        second.block_on(async { assert!(is_waiting(asked.as_mut()).await) });
+        drop(first);
+
+        assert_eq!(second.block_on(asked), [host.parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn a_look_up_that_never_began_is_waited_for_by_nobody() {
+        let host = "127.0.0.3";
+        drop(asks_and_ends(host));
+
+        assert_eq!(runtime().block_on(found(host, None)), [host.parse::<IpAddr>().unwrap()]);
+    }
 
     #[test]
     fn a_server_is_named_by_a_name_of_the_internet() {
@@ -553,16 +626,16 @@ mod tests {
     #[tokio::test]
     async fn a_name_is_looked_up_once_at_a_time_and_everybody_is_told() {
         let name = "slow.example.test";
-        let tell = never_found(name);
+        let looks = never_found(name);
         let asked: Vec<_> = (0..500).map(|_| tokio::spawn(found(name, None))).collect();
         tokio::task::yield_now().await;
         assert_eq!(UNDER_WAY.lock().unwrap().keys().filter(|one| *one == name).count(), 1);
         let address: IpAddr = "1.1.1.1".parse().unwrap();
-        tell.send(Some(vec![address])).unwrap();
+        looks.tell.send(Some(vec![address])).unwrap();
         for one in asked {
             assert_eq!(one.await.unwrap(), [address]);
         }
-        drop(Ended(name.to_owned()));
+        drop(looks);
         assert!(!UNDER_WAY.lock().unwrap().contains_key(name));
     }
 
@@ -585,9 +658,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_http_client_is_told_only_addresses_that_may_be_asked() {
-        let (_tell, told) = watch::channel(Some(vec!["127.0.0.1".parse().unwrap()]));
         let name = "leads-inside.example.test";
-        UNDER_WAY.lock().unwrap().insert(name.to_owned(), told);
+        let looks = never_found(name);
+        looks.tell.send(Some(vec!["127.0.0.1".parse().unwrap()])).unwrap();
         let resolve = async |names: Names| names.resolve(name.parse().unwrap()).await.map(|found| found.count());
 
         assert!(resolve(Names::Named(Inside::default())).await.is_err());
@@ -610,7 +683,6 @@ mod tests {
                 .is_err(),
             "it was named for other ports"
         );
-        drop(Ended(name.to_owned()));
     }
 
     #[tokio::test]
