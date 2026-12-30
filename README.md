@@ -166,8 +166,8 @@ each copy of the application: three for SMTP unless its form says another number
 service that is asked over HTTP. Who can cause a mail says how it gets one:
 
 - **A sign-in code goes first**, and one place is kept for these alone. Only somebody who gave the right password has one
-  sent, so no flood stands in its way. The mark `otwdesign_admin::mail::Awaited` says so on a mail, and a test email counts as
-  one. Never put it on a mail that a page sends for a stranger.
+  sent, so within one copy of the application no flood takes its place. The mark `otwdesign_admin::mail::Awaited` says so on a
+  mail, and a test email counts as one. Never put it on a mail that a page sends for a stranger.
 - **A private mail**, such as a link to a new password, goes before the ordinary ones. When some of these wait too, they
   take turns. So neither a contact form nor a page that sends a link to whoever types an address stops the other's mails.
 - **All others** go in the order they came.
@@ -184,7 +184,8 @@ its own on how often one visitor may ask, as the framework's `throttle` does.
 
 **The number is each copy's own, so divide it by the copies.** With three copies of the application a server that takes six
 calls at once needs a "2" under "Emails at once". With more the server turns some away, and a flood in one copy takes the
-others' calls.
+others' calls. A queue worker counts as a copy when it sends several at once (`--concurrency`). Only SMTP has this field: a
+service that is asked over HTTP gets up to ten at once from every copy.
 
 Of several codes or private mails that wait the newest goes first, and one address never has all places. When more than 200
 wait, the page that has the most loses one.
@@ -193,8 +194,11 @@ When a service says that it was asked too often, all but the codes rest for a se
 mail for up to five seconds. One other mail asks meanwhile, since a service may say so of a single address, and one more
 for each second that it hears nothing. When it goes, the rest is over. Two things are left that a name doesn't help against:
 
-- **A service that takes only one or two mails a second from an account** has too few for all beside a flood: some mails of
-  the other pages are lost then, too. Set a limit on the page that can be flooded, and choose a service that takes more.
+- **A service that takes fewer mails a second than all copies together send at once** has too few beside a flood. With one
+  copy some mails of the other pages are lost then, too. With several copies many of them are, and some sign-in codes come
+  late or not at all. Choose a service that takes five a second or more, since one or two are too few in any case, and limit
+  the page that can be flooded, as a whole, to half of what the service takes in a second. Whoever floods it then closes
+  that page for everybody else for as long, and keeps nobody from signing in.
 - **Whoever signs in again and again with a password that is right,** five times a second or more, when the codes go to an
   address that the service says "too often" of: each code asks anew, and the others' mails wait meanwhile. Two-step sign-in
   sends an address one code a minute, so there it takes many accounts. Put a rate limit on the sign-in page at the proxy, as
