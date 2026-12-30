@@ -199,9 +199,9 @@ async fn whose_address_or_role_was_taken_first_is_told_all_the_same() -> laravel
         named(bo.id).update(values! { email: "nobody@example.test" }).await?;
         cy.sync_roles(["subscriber"]).await?;
         dee.delete().await?;
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
-        assert_eq!(said(browser.last()), "");
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        let saved = browser.saves(SETTINGS, &[("main", &barn.to_string())]).await;
+        assert_eq!(said(&saved), "");
         until(async || world.state().arrived.len() >= 5).await;
         let arrived = world.arrived();
         let to = |address: &str| {
@@ -254,9 +254,9 @@ async fn a_word_that_does_not_go_is_brought_later_by_the_way_before() -> laravel
         let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
         choose(Some(coop), None).await?;
         world.loft("Coop", Mood::Later);
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
-        assert_eq!(said(browser.last()), "");
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        let saved = browser.saves(SETTINGS, &[("main", &barn.to_string())]).await;
+        assert_eq!(said(&saved), "");
         assert!(
             at_rest(&world).await >= 4,
             "one for each of them, and one by today's way"
@@ -273,7 +273,7 @@ async fn a_word_that_does_not_go_is_brought_later_by_the_way_before() -> laravel
         assert_eq!(world.asked(), 0, "not again at once");
 
         // Its connection may be gone by then.
-        browser.save(SETTINGS, PASSWORD, &[("backup", "")]).await;
+        browser.saves(SETTINGS, &[("backup", "")]).await;
         db::table("mailer_connections")
             .filter(col("id").eq(coop))
             .delete()
@@ -303,8 +303,8 @@ async fn a_word_goes_todays_way_too_and_is_given_up_after_three_days() -> larave
         let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
         choose(Some(coop), None).await?;
         world.loft("Coop", Mood::Refuses);
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        browser.saves(SETTINGS, &[("main", &barn.to_string())]).await;
         assert_eq!(at_rest(&world).await, 2);
         assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
         for minutes in [2, 6, 16, 61] {
@@ -333,9 +333,9 @@ async fn mail_that_is_turned_away_and_back_and_away_again_keeps_nobody_from_hear
         let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
         choose(Some(coop), None).await?;
         let turn = async |main: i64| {
-            let mut browser = Browser::of(&app, &ada).await;
-            browser.save(SETTINGS, PASSWORD, &[("main", &main.to_string())]).await;
-            assert_eq!(said(browser.last()), "");
+            let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+            let saved = browser.saves(SETTINGS, &[("main", &main.to_string())]).await;
+            assert_eq!(said(&saved), "");
         };
         turn(barn).await;
         until(async || !world.state().arrived.is_empty()).await;
@@ -372,8 +372,8 @@ async fn a_way_that_is_gone_for_good_hides_no_later_change() -> laravel::Result<
         let (coop, barn, nest) = (loft("Coop").await?, loft("Barn").await?, loft("Nest").await?);
         choose(Some(coop), None).await?;
         world.loft("Coop", Mood::Refuses);
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        browser.saves(SETTINGS, &[("main", &barn.to_string())]).await;
         until(async || !world.state().arrived.is_empty()).await;
         assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
         later(&app, 2.minutes()).await;
@@ -383,9 +383,9 @@ async fn a_way_that_is_gone_for_good_hides_no_later_change() -> laravel::Result<
         assert_eq!((words(&world), owed().await?), (vec![], 1), "once by that way");
 
         // Two at one moment, so that the way before the last one is somebody else's already.
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("main", &nest.to_string())]).await;
-        browser.save(SETTINGS, PASSWORD, &[("backup", &coop.to_string())]).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        browser.saves(SETTINGS, &[("main", &nest.to_string())]).await;
+        browser.saves(SETTINGS, &[("backup", &coop.to_string())]).await;
         later(&app, 6.minutes()).await;
         clean(&app).await;
         let arrived = world.arrived();
@@ -418,9 +418,9 @@ async fn what_everybody_heard_of_is_let_go_while_somebody_is_owed_the_next_word(
         }
         for day in 0..12 {
             let to = if day % 2 == 0 { barn } else { coop };
-            let mut browser = Browser::of(&app, &ada).await;
-            browser.save(SETTINGS, PASSWORD, &[("main", &to.to_string())]).await;
-            assert_eq!(said(browser.last()), "");
+            let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+            let saved = browser.saves(SETTINGS, &[("main", &to.to_string())]).await;
+            assert_eq!(said(&saved), "");
             for _ in 0..3 {
                 clean(&app).await;
                 later(&app, 8.hours()).await;
@@ -462,11 +462,11 @@ async fn whoever_changes_the_way_all_day_leaves_fifty_of_them_behind() -> larave
         let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
         choose(Some(coop), None).await?;
         world.loft("Coop", Mood::Later);
-        let mut browser = Browser::of(&app, &ada).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
         for nth in 0..53 {
             let to = if nth % 2 == 0 { barn } else { coop };
-            browser.save(SETTINGS, PASSWORD, &[("main", &to.to_string())]).await;
-            assert_eq!(said(browser.last()), "");
+            let saved = browser.saves(SETTINGS, &[("main", &to.to_string())]).await;
+            assert_eq!(said(&saved), "");
         }
         let ways = db::table("mailer_changes").filter(col("before").is_not_null());
         assert_eq!((ways.count().await?, rows("mailer_changes").await?), (50, 53));
@@ -495,8 +495,8 @@ async fn a_forgotten_address_stands_at_no_change() -> laravel::Result<()> {
         for name in ["Coop", "Barn"] {
             world.loft(name, Mood::Later);
         }
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        browser.saves(SETTINGS, &[("main", &barn.to_string())]).await;
         assert_eq!(at_rest(&world).await, 4);
         forget(&app, &ada, "ADA@example.test").await?;
         for (table, named) in [("mailer_changes", "by_address"), ("mailer_managers", "address")] {
@@ -549,8 +549,8 @@ async fn two_copies_bring_a_word_once() -> laravel::Result<()> {
         for name in ["Coop", "Barn"] {
             world.loft(name, Mood::Later);
         }
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        browser.saves(SETTINGS, &[("main", &barn.to_string())]).await;
         assert_eq!(at_rest(&world).await, 6);
 
         Ok::<_, laravel::Error>(())
@@ -585,9 +585,9 @@ async fn a_word_outlives_the_copy_that_owed_it() -> laravel::Result<()> {
             let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
             choose(Some(coop), None).await?;
             world.loft("Coop", Mood::Later);
-            let mut browser = Browser::of(&app, &ada).await;
-            browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
-            assert_eq!(said(browser.last()), "");
+            let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+            let saved = browser.saves(SETTINGS, &[("main", &barn.to_string())]).await;
+            assert_eq!(said(&saved), "");
             assert_eq!(at_rest(&world).await, 2);
             assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
 
@@ -623,7 +623,7 @@ async fn a_word_waits_for_no_place() -> laravel::Result<()> {
         let (coop, _void) = (loft("Coop").await?, world.loft("Void", Mood::Hangs));
         choose(Some(coop), None).await?;
         world.state().room = Some(1);
-        let mut browser = Browser::of(&app, &ada).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
         // Two that take every place there is, the one for codes too.
         world.loft("Coop", Mood::Hangs);
         let held: Vec<_> = [note("Order"), a_code()]
@@ -632,14 +632,13 @@ async fn a_word_waits_for_no_place() -> laravel::Result<()> {
             .collect();
         until(async || world.state().asked == 2).await;
         world.loft("Coop", Mood::Well);
-        browser
-            .save(
+        let saved = browser
+            .saves(
                 &format!("/admin/email-connections/{coop}/edit"),
-                PASSWORD,
                 &[("pigeons_loft", "Void"), ("pigeons_whistle", "whistle of Void")],
             )
             .await;
-        assert_eq!(said(browser.last()), "");
+        assert_eq!(said(&saved), "");
         until(async || !world.state().arrived.is_empty()).await;
         assert_eq!(words(&world), [("Coop".to_owned(), "ada@example.test".to_owned())]);
         for one in held {
@@ -663,9 +662,9 @@ async fn a_copy_sends_one_word_at_a_time() -> laravel::Result<()> {
         account("Cy", "administrator").await?;
         choose(Some(loft("Coop").await?), None).await?;
         world.loft("Coop", Mood::Crowded);
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("from_name", "Somebody")]).await;
-        assert_eq!(said(browser.last()), "");
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        let saved = browser.saves(SETTINGS, &[("from_name", "Somebody")]).await;
+        assert_eq!(said(&saved), "");
         until(async || world.state().out.0 == 1).await;
         clean(&app).await;
         until(async || world.state().arrived.len() >= 3).await;
@@ -689,9 +688,9 @@ async fn an_own_mailer_that_never_answers_holds_nobody_elses_word() -> laravel::
         account("Bo", "administrator").await?;
         let coop = loft("Coop").await?;
         world.state().own = Mood::Hangs;
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("main", &coop.to_string())]).await;
-        assert_eq!(said(browser.last()), "");
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        let saved = browser.saves(SETTINGS, &[("main", &coop.to_string())]).await;
+        assert_eq!(said(&saved), "");
         until(async || world.state().asked == 1).await;
         world.state().own = Mood::Well;
         tokio::time::pause();
@@ -719,9 +718,9 @@ async fn a_word_that_goes_the_new_way_waits_behind_no_flood_either() -> laravel:
         choose(Some(coop), None).await?;
         world.loft("Coop", Mood::Later);
         world.loft("Barn", Mood::Later);
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
-        assert_eq!(said(browser.last()), "");
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        let saved = browser.saves(SETTINGS, &[("main", &barn.to_string())]).await;
+        assert_eq!(said(&saved), "");
         assert_eq!(at_rest(&world).await, 2, "it was tried both ways");
 
         world.loft("Barn", Mood::Crowded);
@@ -764,15 +763,14 @@ async fn a_word_holds_nobody_elses_words() -> laravel::Result<()> {
         )
         .await?;
         choose(Some(coop), None).await?;
-        let mut browser = Browser::of(&app, &ada).await;
-        browser
-            .save(
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        let saved = browser
+            .saves(
                 &format!("/admin/email-connections/{coop}/edit"),
-                PASSWORD,
                 &[("pigeons_loft", "Eves"), ("pigeons_whistle", "whistle of Eves")],
             )
             .await;
-        assert_eq!(said(browser.last()), "");
+        assert_eq!(said(&saved), "");
         until(async || world.state().arrived.len() == 2).await;
         for one in world.arrived() {
             assert!(one.text.contains("Pigeon post"), "{}", one.text);
@@ -799,13 +797,13 @@ async fn the_changes_of_five_minutes_come_in_one_mail() -> laravel::Result<()> {
         let ada = account("Ada", "administrator").await?;
         let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
         choose(Some(coop), None).await?;
-        let mut browser = Browser::of(&app, &ada).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
         for nth in 0..25 {
             let name = format!("Name {nth}");
-            browser.save(SETTINGS, PASSWORD, &[("from_name", &name)]).await;
-            assert_eq!(said(browser.last()), "");
+            let saved = browser.saves(SETTINGS, &[("from_name", &name)]).await;
+            assert_eq!(said(&saved), "");
         }
-        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        browser.saves(SETTINGS, &[("main", &barn.to_string())]).await;
         until(async || !world.state().arrived.is_empty()).await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let first = world.arrived();
@@ -836,7 +834,7 @@ async fn a_change_by_an_address_that_looks_like_ones_own_was_somebody_elses() ->
         account("Ada", "administrator").await?;
         let eve = account("Eve", "administrator").await?;
         choose(Some(loft("Coop").await?), None).await?;
-        let mut browser = Browser::of(&app, &eve).await;
+        let mut browser = Browser::of(&app, &eve).await.with_password(PASSWORD);
         // The admin's own forms take no such address. An application's may.
         let another = db::table("accounts")
             .filter(col("id").eq(eve.id))
@@ -847,8 +845,8 @@ async fn a_change_by_an_address_that_looks_like_ones_own_was_somebody_elses() ->
             return Ok(());
         }
         another?;
-        browser.save(SETTINGS, PASSWORD, &[("from_name", "Eve's")]).await;
-        assert_eq!(said(browser.last()), "");
+        let saved = browser.saves(SETTINGS, &[("from_name", "Eve's")]).await;
+        assert_eq!(said(&saved), "");
         until(async || world.state().arrived.len() >= 2).await;
         let told = world.arrived();
         let to_ada = told
@@ -886,18 +884,18 @@ async fn a_sender_nobody_takes_mail_from_keeps_no_word_back() -> laravel::Result
         let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
         choose(Some(coop), None).await?;
         settings(values! { from_address: "known@example.test" }).await?;
-        let mut browser = Browser::of(&app, &ada).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
         browser
-            .save(SETTINGS, PASSWORD, &[("from_address", "stranger@example.test")])
+            .saves(SETTINGS, &[("from_address", "stranger@example.test")])
             .await;
         until(async || !world.state().arrived.is_empty()).await;
         assert_eq!(world.arrived()[0].from, "The site <known@example.test>");
         assert_eq!(at_rest(&world).await, 1);
         // So long ago that the way of a day ago has the address nobody knows.
         later(&app, 25.hours()).await;
-        let mut browser = Browser::of(&app, &ada).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
         world.state().unwanted = Some("stranger@example.test".to_owned());
-        browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
+        browser.saves(SETTINGS, &[("main", &barn.to_string())]).await;
         assert!(at_rest(&world).await >= 1);
         assert_eq!(words(&world), []);
         later(&app, 2.minutes()).await;
@@ -924,9 +922,9 @@ async fn the_first_choice_is_told_by_the_applications_own_mailer() -> laravel::R
         app.scope(async || {
             let ada = account("Ada", "administrator").await?;
             let coop = loft("Coop").await?;
-            let mut browser = Browser::of(&app, &ada).await;
-            browser.save(SETTINGS, PASSWORD, &[("main", &coop.to_string())]).await;
-            assert_eq!(said(browser.last()), "");
+            let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+            let saved = browser.saves(SETTINGS, &[("main", &coop.to_string())]).await;
+            assert_eq!(said(&saved), "");
             until(async || !world.state().arrived.is_empty()).await;
             assert_eq!(
                 words(&world),
@@ -950,8 +948,8 @@ async fn on_a_site_that_sent_no_mail_the_word_goes_todays_way() -> laravel::Resu
     app.scope(async || {
         let ada = account("Ada", "administrator").await?;
         let coop = loft("Coop").await?;
-        let mut browser = Browser::of(&app, &ada).await;
-        browser.save(SETTINGS, PASSWORD, &[("main", &coop.to_string())]).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        browser.saves(SETTINGS, &[("main", &coop.to_string())]).await;
         until(async || !world.state().arrived.is_empty()).await;
         assert_eq!(words(&world), [("Coop".to_owned(), "ada@example.test".to_owned())]);
         until(async || owed().await.unwrap() == 0).await;
@@ -969,19 +967,12 @@ async fn settings_that_have_no_row_are_written_anew_and_said() -> laravel::Resul
     app.scope(async || {
         let ada = account("Ada", "administrator").await?;
         let coop = loft("Coop").await?;
-        let mut browser = Browser::of(&app, &ada).await;
-        let page = browser.page(SETTINGS).await;
-        let seen = page["props"]["options"]["seen"].as_str().unwrap().to_owned();
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        let form = browser.form(SETTINGS).await;
         db::table("mailer_settings").delete().await?;
-        browser
-            .save_as_seen(
-                SETTINGS,
-                PASSWORD,
-                &seen,
-                &[("main", &coop.to_string()), ("days", "30")],
-            )
-            .await;
-        assert_eq!(said(browser.last()), "");
+        let changed = [("main", &*coop.to_string()), ("days", "30")];
+        let saved = browser.sends(&form, &changed).await;
+        assert_eq!(said(&saved), "");
         let chosen: Option<i64> = db::table("mailer_settings").value("main_id").await?;
         assert_eq!(chosen, Some(coop));
         until(async || !world.state().arrived.is_empty()).await;
@@ -1092,7 +1083,7 @@ async fn a_form_that_waited_for_the_command_is_out_of_date() -> laravel::Result<
     let (coop, barn) = app
         .scope(async || Ok::<_, laravel::Error>((loft("Coop").await?, loft("Barn").await?)))
         .await?;
-    let mut browser = Browser::of(&app, &ada).await;
+    let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
     // What the command finds is of three kinds, and it changes each.
     for chosen in [
         values! { main_id: coop, backup_id: None::<i64>, stopped: false },
@@ -1101,8 +1092,9 @@ async fn a_form_that_waited_for_the_command_is_out_of_date() -> laravel::Result<
     ] {
         app.scope(async || settings(chosen).await).await?;
         let command = async || settings(values! { main_id: None::<i64>, backup_id: None::<i64>, stopped: false }).await;
+        let mut said = String::new();
         while_it_is_held(&app, command, async || {
-            browser.save(SETTINGS, PASSWORD, &[("days", "40")]).await;
+            said = browser.saves(SETTINGS, &[("days", "40")]).await.notice();
         })
         .await?;
         app.scope(async || {
@@ -1115,7 +1107,6 @@ async fn a_form_that_waited_for_the_command_is_out_of_date() -> laravel::Result<
             Ok::<_, laravel::Error>(())
         })
         .await?;
-        let said = browser.notice(SETTINGS).await;
         assert!(said.contains("changed after this form was opened"), "{said}");
     }
 
@@ -1159,7 +1150,7 @@ async fn a_change_that_waited_for_another_is_the_newer_one() -> laravel::Result<
     let ada = app.scope(async || account("Ada", "administrator").await).await?;
     let coop = app.scope(async || loft("Coop").await).await?;
     app.scope(async || choose(Some(coop), None).await).await?;
-    let mut browser = Browser::of(&app, &ada).await;
+    let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
     let path = format!("/admin/email-connections/{coop}/edit");
     let attic = [("pigeons_loft", "Attic"), ("pigeons_whistle", "whistle of Attic")];
 
@@ -1174,10 +1165,9 @@ async fn a_change_that_waited_for_another_is_the_newer_one() -> laravel::Result<
     };
     while_it_is_held_by(&app, holds, writes, async |_, free| {
         drop(free);
-        browser.save(&path, PASSWORD, &attic).await;
+        assert_eq!(said(&browser.saves(&path, &attic).await), "");
     })
     .await?;
-    assert_eq!(said(browser.last()), "");
     app.scope(async || {
         let by: Vec<String> = db::table("mailer_changes")
             .order_by(col("id").asc())
@@ -1250,18 +1240,15 @@ async fn an_address_that_was_deleted_is_not_written_down_again() -> laravel::Res
     app.scope(async || cy.assign_role("administrator").await).await?;
     clean(&app).await;
     assert_eq!(known(&app).await?.len(), 2);
-    let mut browser = Browser::of(&app, &ada).await;
+    let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
     let path = format!("/admin/email-connections/{coop}/edit");
     let attic = [("pigeons_loft", "Attic"), ("pigeons_whistle", "whistle of Attic")];
     while_it_is_held(
         &app,
         async || leaves(&cy).await,
-        async || {
-            browser.save(&path, PASSWORD, &attic).await;
-        },
+        async || assert_eq!(said(&browser.saves(&path, &attic).await), ""),
     )
     .await?;
-    assert_eq!(said(browser.last()), "");
     app.scope(async || {
         assert_eq!(rows("mailer_changes").await?, 1);
 

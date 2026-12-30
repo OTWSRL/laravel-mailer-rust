@@ -16,7 +16,6 @@ use laravel::hash::PasswordHash;
 use laravel::mail::{Email, Message, SentMessage, Transport};
 use laravel::model::{self, create, model};
 use laravel::testing::prelude::*;
-use laravel::testing::{TestRequest, TestResponse};
 use otwdesign_admin::Field;
 use otwdesign_admin::mail::{Awaited, Private};
 use otwdesign_mailer::{Failure, Letter, Problem, RegistersMailer, Service, Settings};
@@ -25,9 +24,9 @@ use spatie_permission::{HasRoles, PermissionRegistrar};
 
 use post_office::PostOffice;
 
-laravel::db::migrations!(fn migrations = "tests/migrations");
+pub use otwdesign_admin::testing::*;
 
-pub const PASSWORD: &str = "correct-horse-battery";
+laravel::db::migrations!(fn migrations = "tests/migrations");
 
 #[model(table = "accounts")]
 #[derive(Authenticatable)]
@@ -709,29 +708,9 @@ pub async fn send(subject: &str) -> laravel::Result<SentMessage> {
     laravel::mail::to("ada@example.test").send(note(subject)).await
 }
 
-/// A form as the page sends it.
-fn form(password: &str, seen: Option<&str>, values: &[(&str, &str)]) -> Vec<(String, String)> {
-    let quoted = |text: &str| serde_json::to_string(text).unwrap();
-    let is_secret = |key: &str| ["pigeons_whistle", "smtp_password", "ses_secret"].contains(&key);
-
-    values
-        .iter()
-        .map(|(key, value)| {
-            let value = if is_secret(key) && !value.is_empty() {
-                quoted(value)
-            } else {
-                (*value).to_owned()
-            };
-            (format!("values[{key}]"), value)
-        })
-        .chain((!password.is_empty()).then(|| ("password".to_owned(), quoted(password))))
-        .chain(seen.map(|seen| ("seen".to_owned(), seen.to_owned())))
-        .collect()
-}
-
 /// What a form was refused for.
-pub fn said(response: &TestResponse) -> String {
-    response.session("errors").map(ToString::to_string).unwrap_or_default()
+pub fn said(reply: &Reply) -> String {
+    reply.session("errors").map(ToString::to_string).unwrap_or_default()
 }
 
 /// A role that holds `capabilities` and what it takes to enter the admin.
@@ -831,141 +810,4 @@ pub fn logged(what: &str) -> Vec<String> {
     let lines = LINES.lock().unwrap();
 
     lines.iter().filter(|line| line.contains(what)).cloned().collect()
-}
-
-// ── A browser ───────────────────────────────────────────────────────────────────────────────
-
-/// A browser: it keeps the cookies it was sent.
-pub struct Browser<'a> {
-    app: &'a Application,
-    seen: Vec<TestResponse>,
-}
-
-impl<'a> Browser<'a> {
-    pub const fn new(app: &'a Application) -> Self {
-        Self { app, seen: Vec::new() }
-    }
-
-    /// One that `account` signed in with.
-    pub async fn of(app: &'a Application, account: &Account) -> Self {
-        let mut browser = Self::new(app);
-        let email = account.email.clone();
-        browser
-            .post("/admin/login", &[("email", email.as_str()), ("password", PASSWORD)])
-            .await
-            .assert_redirect();
-
-        browser
-    }
-
-    pub fn cookies(&self, mut request: TestRequest) -> TestRequest {
-        for response in &self.seen {
-            request = request.with_cookies_from(response);
-        }
-
-        request
-    }
-
-    pub async fn send(&mut self, request: TestRequest) -> &TestResponse {
-        let response = self.cookies(request).await;
-        self.seen.push(response);
-
-        self.last()
-    }
-
-    pub fn last(&self) -> &TestResponse {
-        self.seen.last().expect("an answer")
-    }
-
-    pub async fn get(&mut self, path: &str) -> &TestResponse {
-        self.send(self.app.get(path)).await
-    }
-
-    pub async fn post(&mut self, path: &str, form: &[(&str, &str)]) -> &TestResponse {
-        self.send(self.app.post(path).form(form.to_vec())).await
-    }
-
-    pub async fn put(&mut self, path: &str, form: &[(&str, &str)]) -> &TestResponse {
-        self.send(self.app.put(path).form(form.to_vec())).await
-    }
-
-    /// Presses a button of the card at `path`, as the page does.
-    pub async fn press(&mut self, path: &str, action: &str, values: Value) -> &TestResponse {
-        self.send(self.app.post(path).json(json!({ "action": action, "values": values })))
-            .await
-    }
-
-    /// Sends the form at `path` with the person's own password, as the page does: a new record's, or
-    /// one that is there, with what it shows wherever `values` says nothing else.
-    pub async fn save(&mut self, path: &str, password: &str, values: &[(&str, &str)]) -> &TestResponse {
-        if path.ends_with("/new") {
-            let request = self.app.post(path.trim_end_matches("/new"));
-
-            return self.send(request.form(form(password, None, values))).await;
-        }
-        let page = self.page(path).await;
-        let drawn = if page["props"]["seen"].is_null() {
-            &page["props"]["options"]
-        } else {
-            &page["props"]
-        };
-        let shown = drawn["values"].as_object().expect("the form says what it holds");
-        let whole: Vec<(&str, &str)> = shown
-            .iter()
-            .filter(|(key, _)| !values.iter().any(|(given, _)| given == key))
-            .map(|(key, value)| (key.as_str(), value.as_str().unwrap_or_default()))
-            .chain(values.iter().copied())
-            .collect();
-        let seen = drawn["seen"].as_str().expect("the form says what it showed");
-
-        self.save_as_seen(path, password, seen, &whole).await
-    }
-
-    /// The same for a form that was drawn at another time.
-    pub async fn save_as_seen(
-        &mut self,
-        path: &str,
-        password: &str,
-        seen: &str,
-        values: &[(&str, &str)],
-    ) -> &TestResponse {
-        self.send(self.app.put(path).form(form(password, Some(seen), values)))
-            .await
-    }
-
-    /// Runs an action on the rows `ids` of the list at `path`.
-    pub async fn bulk(&mut self, path: &str, password: &str, action: &str, ids: &[i64]) -> &TestResponse {
-        let mut sent = form(password, None, &[]);
-        sent.push(("action".to_owned(), action.to_owned()));
-        sent.extend(ids.iter().map(|id| ("ids[]".to_owned(), id.to_string())));
-
-        self.send(self.app.post(format!("{path}/bulk")).form(sent)).await
-    }
-
-    /// The message at the top of the page at `path`.
-    pub async fn notice(&mut self, path: &str) -> String {
-        self.page(path).await["props"]["admin"]["notice"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    }
-
-    /// What the page says, as the Inertia client gets it.
-    pub async fn page(&mut self, path: &str) -> Value {
-        let first = self.app.get("/admin/login").await;
-        first.assert_ok();
-        let html = first.text();
-        let start = html.find("\"version\":\"").expect("the page object carries a version") + 11;
-        let end = html[start..].find('"').unwrap() + start;
-        let version = html[start..end].replace("\\/", "/");
-        let request = self
-            .app
-            .get(path)
-            .header("x-inertia", "true")
-            .header("x-inertia-version", &version);
-        let response = self.send(request).await;
-        response.assert_ok();
-
-        response.json()
-    }
 }

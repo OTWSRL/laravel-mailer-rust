@@ -57,6 +57,9 @@ tokio = { version = "1.54.1", default-features = false, features = ["net", "rt",
 tracing = "0.1.40"
 
 [dev-dependencies]
+# The browser that signs in, saves forms and presses buttons as the admin's pages do. No version stands here, so Cargo leaves
+# the line out of the published crate, as the tests are left out of it.
+otwdesign-laravel-admin = { path = "../laravel-admin-rust", features = ["testing"] }
 # Whether the framework's queue takes an error for one that no other try can change.
 laravel-queue = { package = "laravel-rust-queue", version = "0.7", default-features = false }
 # Every driver: the tests run on each database in turn.

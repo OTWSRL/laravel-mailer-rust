@@ -1162,9 +1162,9 @@ async fn a_deletion_and_the_clean_up_never_wait_for_each_other() -> laravel::Res
             sleep(Duration::from_millis(500)).await;
             drop(free);
         };
-        let (answer, ()) = tokio::join!(browser.bulk("/admin/email-log", "", "delete", &[2]), freeing);
+        let (answer, ()) = tokio::join!(browser.bulk("/admin/email-log", "delete", &[2]), freeing);
         answer.assert_redirect();
-        let said = browser.notice("/admin/email-log").await;
+        let said = answer.notice();
         assert!(said.contains("deleted from the log"), "{said}");
 
         Ok::<_, laravel::Error>(())

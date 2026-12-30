@@ -84,15 +84,14 @@ async fn breaks_down() -> laravel::Result<()> {
         world.state().cant_count = false;
 
         world.state().judging = Mood::Panics;
-        let mut browser = Browser::of(&app, &ada).await;
-        browser
-            .save(
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+        let saved = browser
+            .saves(
                 &format!("/admin/email-connections/{coop}/edit"),
-                PASSWORD,
                 &[("pigeons_loft", "Barn"), ("pigeons_whistle", "whistle of Barn")],
             )
             .await;
-        assert!(said(browser.last()).contains("couldn't be checked now"));
+        assert!(said(&saved).contains("couldn't be checked now"));
         std::thread::spawn(|| panic!("somebody else's last words"))
             .join()
             .unwrap_err();

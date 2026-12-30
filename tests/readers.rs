@@ -59,20 +59,20 @@ async fn the_log_in_everybodys_tabs_leaves_the_database_to_everybody_else() -> l
     app.scope(async || {
         role_with("reader", &[READ_MAIL_LOG]).await?;
         let eve = account("Eve", "").await?;
-        let mut browsers = Vec::new();
+        let mut tabs = Vec::new();
         for name in ["Bob", "Cy", "Di", "Ed", "Flo", "Gus"] {
-            browsers.push(Browser::of(&app, &account(name, "reader").await?).await);
-        }
-        let (is_locked, free) = hold(lock)?;
-        is_locked.await.expect("it is locked");
-        let tabs = join_all(browsers.iter().flat_map(|browser| {
-            [
+            let browser = Browser::of(&app, &account(name, "reader").await?).await;
+            for path in [
                 "/admin/email-log",
                 "/admin/email-log?view=sent",
                 "/admin/email-log?paged=2",
-            ]
-            .map(|path| browser.cookies(app.get(path)).into_future())
-        }));
+            ] {
+                tabs.push((browser.clone(), path));
+            }
+        }
+        let (is_locked, free) = hold(lock)?;
+        is_locked.await.expect("it is locked");
+        let tabs = join_all(tabs.iter_mut().map(|(tab, path)| tab.get(path)));
         let others = async {
             sleep(Duration::from_millis(500)).await;
             let began = Instant::now();
@@ -110,15 +110,16 @@ async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> lara
     app.scope(async || {
         role_with("reader", &[READ_MAIL_LOG]).await?;
         let (bob, eve) = (account("Bob", "reader").await?, account("Eve", "reader").await?);
-        let (bobs, eves) = (Browser::of(&app, &bob).await, Browser::of(&app, &eve).await);
+        let (mut bobs, mut eves) = (Browser::of(&app, &bob).await, Browser::of(&app, &eve).await);
         let (is_locked, free) = hold(lock)?;
         is_locked.await.expect("it is locked");
 
         // Sixteen tabs of one browser, which are closed again after a second: that stops no statement.
+        let opened = bobs.clone();
         let tabs = || {
             join_all((0..16).map(|nth| {
-                bobs.cookies(app.get(if nth % 2 == 0 { SEARCH } else { FAR }))
-                    .into_future()
+                let mut tab = opened.clone();
+                async move { tab.get(if nth % 2 == 0 { SEARCH } else { FAR }).await }
             }))
         };
         assert!(tokio::time::timeout(Duration::from_secs(1), tabs()).await.is_err());
@@ -133,7 +134,7 @@ async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> lara
             began.elapsed()
         };
         let hers = async {
-            let search = eves.cookies(app.get(SEARCH)).await;
+            let search = eves.get(SEARCH).await;
 
             (search, began.elapsed())
         };
@@ -158,8 +159,8 @@ async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> lara
         );
 
         // Once it is free, he searches again.
-        bobs.cookies(app.get(SEARCH)).await.assert_ok();
-        bobs.cookies(app.get(FAR)).await.assert_redirect();
+        bobs.get(SEARCH).await.assert_ok();
+        bobs.get(FAR).await.assert_redirect();
 
         Ok(())
     })
@@ -186,11 +187,11 @@ async fn an_answer_that_took_long_is_for_who_may_have_it_then() -> laravel::Resu
         let (adas, eves) = (Browser::of(&app, &ada).await, Browser::of(&app, &eve).await);
         let (is_locked, free) = hold(lock)?;
         is_locked.await.expect("it is locked");
-        let asked = |browser: &Browser<'_>| {
-            join_all(
-                ["/admin/email-log", "/admin/email-log/1/card"]
-                    .map(|path| browser.cookies(app.get(path)).into_future()),
-            )
+        let asked = async |browser: Browser<'_>| {
+            let (mut list, mut entry) = (browser.clone(), browser);
+            let (list, entry) = tokio::join!(list.get("/admin/email-log"), entry.get("/admin/email-log/1/card"));
+
+            [list, entry]
         };
         let dismissing = async {
             sleep(Duration::from_millis(600)).await;
@@ -200,7 +201,7 @@ async fn an_answer_that_took_long_is_for_who_may_have_it_then() -> laravel::Resu
 
             Ok::<_, laravel::Error>(())
         };
-        let (still, gone, dismissed) = tokio::join!(asked(&adas), asked(&eves), dismissing);
+        let (still, gone, dismissed) = tokio::join!(asked(adas), asked(eves), dismissing);
         dismissed?;
         for answer in &still {
             answer.assert_ok();

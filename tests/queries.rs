@@ -75,10 +75,7 @@ async fn cost(app: &laravel::Application) -> laravel::Result<(Vec<String>, Vec<(
     let mut browser = Browser::new(app);
     browser.get("/admin/login").await;
     queries.quiet().await;
-    browser
-        .post("/admin/login", &[("email", ada.email.as_str()), ("password", PASSWORD)])
-        .await
-        .assert_redirect();
+    browser.signs_in(&ada.email, PASSWORD).await.assert_redirect();
     let sign_in = queries.take();
     // The first answer after a sign-in carries what only that one does.
     browser.page("/admin").await;

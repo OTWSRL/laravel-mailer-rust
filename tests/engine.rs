@@ -184,7 +184,7 @@ async fn settings_that_lost_their_row_are_not_those_of_a_new_site() -> laravel::
         status.assert_error_output_contains("have no row in the database");
 
         // The screens open, say so, and write it anew.
-        let mut browser = Browser::of(&app, &ada).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
         for path in ["/admin/email-connections", "/admin/settings/email"] {
             let page = browser.page(path).await.to_string();
             assert!(
@@ -192,11 +192,11 @@ async fn settings_that_lost_their_row_are_not_those_of_a_new_site() -> laravel::
                 "{path}: {page}"
             );
         }
-        browser.save("/admin/settings/email", PASSWORD, &[]).await;
-        assert_eq!(said_by(&browser), "");
+        let saved = browser.saves("/admin/settings/email", &[]).await;
+        assert!(saved.problems().is_empty());
         assert_eq!(reaches_people().await, Reach::CantTell, "it is no new site either");
         browser
-            .save("/admin/settings/email", PASSWORD, &[("main", &coop.to_string())])
+            .saves("/admin/settings/email", &[("main", &coop.to_string())])
             .await;
         assert_eq!(reaches_people().await, Reach::People);
 
@@ -209,10 +209,6 @@ async fn settings_that_lost_their_row_are_not_those_of_a_new_site() -> laravel::
         Ok(())
     })
     .await
-}
-
-fn said_by(browser: &Browser<'_>) -> String {
-    said(browser.last())
 }
 
 #[laravel::test]
@@ -503,13 +499,13 @@ async fn a_connection_that_is_taken_away_again_opens_no_door() -> laravel::Resul
         let ada = account("Ada", "administrator").await?;
         let coop = loft("Coop").await?;
         assert_eq!(reaches_people().await, Reach::Nobody, "a connection nobody chose");
-        let mut browser = Browser::of(&app, &ada).await;
+        let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
         let settings = "/admin/settings/email";
-        browser.save(settings, PASSWORD, &[("main", &coop.to_string())]).await;
-        assert_eq!(said(browser.last()), "");
+        let saved = browser.saves(settings, &[("main", &coop.to_string())]).await;
+        assert_eq!(said(&saved), "");
         assert_eq!(reaches_people().await, Reach::People);
-        browser.save(settings, PASSWORD, &[("main", "")]).await;
-        assert_eq!(said(browser.last()), "");
+        let saved = browser.saves(settings, &[("main", "")]).await;
+        assert_eq!(said(&saved), "");
         assert_eq!(reaches_people().await, Reach::CantTell, "chosen no more");
 
         choose(Some(coop), None).await?;
@@ -942,9 +938,9 @@ async fn a_connection_outlives_a_new_version_of_its_service() -> laravel::Result
     let edit = app
         .scope(async || {
             let ada = account("Ada", "administrator").await?;
-            let mut browser = Browser::of(&app, &ada).await;
-            browser.save("/admin/email-connections/new", PASSWORD, &COOP).await;
-            assert_eq!(said(browser.last()), "");
+            let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
+            let saved = browser.saves("/admin/email-connections/new", &COOP).await;
+            assert_eq!(said(&saved), "");
             choose(Some(1), None).await?;
 
             Ok::<_, laravel::Error>("/admin/email-connections/1/edit")
@@ -970,10 +966,10 @@ async fn a_connection_outlives_a_new_version_of_its_service() -> laravel::Result
         let app = another(&world, "version", with_the_key);
         app.scope(async || {
             let ada: Account = Account::query().first().await?.expect("Ada is there");
-            let mut browser = Browser::of(&app, &ada).await;
+            let mut browser = Browser::of(&app, &ada).await.with_password(PASSWORD);
             if let Some(note) = note {
-                browser.save(edit, PASSWORD, &[("pigeons_note", note)]).await;
-                assert_eq!(said(browser.last()), "", "a field that is free changes alone");
+                let saved = browser.saves(edit, &[("pigeons_note", note)]).await;
+                assert_eq!(said(&saved), "", "a field that is free changes alone");
             }
             let is = status(&mut browser).await;
             assert!(is.contains(says), "{version:?}: {is}");
@@ -983,8 +979,8 @@ async fn a_connection_outlives_a_new_version_of_its_service() -> laravel::Result
             assert_eq!(arrived, usize::from(is_ready));
             if !is_ready {
                 assert_eq!(reaches_people().await, Reach::CantTell);
-                browser.save(edit, PASSWORD, &[]).await;
-                let why = said(browser.last());
+                let saved = browser.saves(edit, &[]).await;
+                let why = said(&saved);
                 let asks = if version == Version::WithABell {
                     "This is needed"
                 } else {
@@ -1011,11 +1007,15 @@ async fn a_check_that_blocks_takes_four_threads_and_no_more() -> laravel::Result
         world.state().judging = Mood::Blocks;
         let mut browsers = Vec::new();
         for name in ["Ada", "Bo", "Cy", "Dee", "Eve", "Flo"] {
-            browsers.push(Browser::of(&app, &account(name, "administrator").await?).await);
+            browsers.push(
+                Browser::of(&app, &account(name, "administrator").await?)
+                    .await
+                    .with_password(PASSWORD),
+            );
         }
         let saves = browsers.iter_mut().map(|browser| async {
-            browser.save("/admin/email-connections/new", PASSWORD, &COOP).await;
-            said(browser.last())
+            let saved = browser.saves("/admin/email-connections/new", &COOP).await;
+            said(&saved)
         });
         for why in futures_util::future::join_all(saves).await {
             assert!(why.contains("couldn't be checked now"), "{why}");
