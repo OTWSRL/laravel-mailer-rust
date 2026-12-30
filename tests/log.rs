@@ -10,6 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use common::*;
 use laravel::auth::{Passwords, ResetPasswordEmail, VerificationEmail};
 use laravel::db::{self, col, values};
+use laravel::foundation::ApplicationBuilder;
 use laravel::mail::{self, Attachment, Message, SentMessage};
 use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
@@ -769,6 +770,157 @@ async fn what_is_kept_has_a_bound_and_the_oldest_goes_first() -> laravel::Result
         Ok(())
     })
     .await
+}
+
+/// What some mails said, each with its entry's id and its weight.
+async fn weighed(letters: &[(i64, i64)]) -> laravel::Result<()> {
+    for some in letters.chunks(200) {
+        let rows = some
+            .iter()
+            .map(|(id, weight)| values! { log_id: *id, shown: "{}", weight: *weight });
+        db::table("mailer_contents").insert(rows.collect::<Vec<_>>()).await?;
+    }
+
+    Ok(())
+}
+
+/// The entries of which it is still kept what their mails said.
+async fn still_kept() -> laravel::Result<Vec<i64>> {
+    db::table("mailer_contents")
+        .use_write_connection()
+        .order_by(col("log_id").asc())
+        .pluck("log_id")
+        .await
+}
+
+#[laravel::test]
+async fn the_newest_that_fit_stay_and_no_other() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).with_env("MAILER_CONTENTS_MB", "1").create();
+    app.scope(async || settings(values! { keeps_content: true }).await)
+        .await?;
+    let light = |ids: std::ops::Range<i64>| ids.map(|nth| (nth * 3, 1_000)).collect::<Vec<_>>();
+    // What it is, what is kept, and how many of the newest stay.
+    let cases = [
+        ("nothing", vec![], 0),
+        (
+            "exactly the bound",
+            vec![(1, 250_000), (2, 250_000), (3, 250_000), (4, 250_000)],
+            4,
+        ),
+        ("a byte over", vec![(1, 1), (2, 500_000), (3, 500_000)], 2),
+        (
+            "a byte over, in a large one",
+            vec![(1, 500_001), (2, 250_000), (3, 250_000)],
+            2,
+        ),
+        ("the newest alone is the bound", vec![(1, 5), (2, 1_000_000)], 1),
+        ("the newest alone is over it", vec![(1, 5), (2, 5), (3, 1_000_001)], 0),
+        (
+            "an older one alone is over it",
+            vec![(1, 5), (2, 1_000_001), (3, 500_000), (4, 500_000)],
+            2,
+        ),
+        (
+            "some weigh nothing",
+            vec![(1, 1), (2, 0), (3, 500_000), (4, 0), (5, 500_000), (6, 0)],
+            5,
+        ),
+        (
+            "ids that are gone",
+            vec![
+                (3, 400_000),
+                (5_000, 400_000),
+                (70_000, 400_000),
+                (8_000_000_000_000, 400_000),
+            ],
+            2,
+        ),
+        ("many", light(1..1_501), 1_000),
+        (
+            "the oldest weighs nothing",
+            vec![(1, 0), (2, 1), (3, 0), (4, 1_000_000)],
+            2,
+        ),
+    ];
+    for (what, letters, stay) in cases {
+        app.scope(async || weighed(&letters).await).await?;
+        app.command("mailer:clean").await.assert_successful();
+        app.scope(async || {
+            let newest: Vec<i64> = letters[letters.len() - stay..].iter().map(|(id, _)| *id).collect();
+            assert_eq!(still_kept().await?, newest, "{what}");
+
+            db::table("mailer_contents").delete().await.map(drop)
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Each copy of the application cleans up by itself, at the same time every night, and behind a mail now and then. Whatever
+/// the one has weighed, the other may delete before the first does. Here the other goes through from its beginning to its end
+/// before each statement in turn that the one has about what mails said.
+#[laravel::test]
+async fn two_clean_ups_at_once_leave_all_that_fits() -> laravel::Result<()> {
+    let world = World::default();
+    let build = |site: ApplicationBuilder| site.with_env("MAILER_CONTENTS_MB", "1");
+    let app = apart(&world, "twice", build).await;
+    let before = Arc::new(AtomicUsize::new(usize::MAX));
+    let left = before.clone();
+    app.scope(async || {
+        settings(values! { keeps_content: true }).await?;
+        db::manager().before_executing(move |query| {
+            if !query.sql.contains("mailer_contents") || left.fetch_sub(1, Ordering::Relaxed) != 0 {
+                return Ok(());
+            }
+            let world = world.clone();
+            let whole = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let other = another(&world, "twice", build);
+                    other.command("mailer:clean").await.assert_successful();
+                    // And a mail is sent meanwhile.
+                    other.scope(async || weighed(&[(601, 5_000)]).await).await.unwrap();
+                });
+            });
+            whole.join().unwrap();
+
+            Ok(())
+        });
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    let letters: Vec<(i64, i64)> = (1..=600).map(|id| (id, 5_000)).collect();
+    let mut met = 0;
+    loop {
+        app.scope(async || {
+            db::table("mailer_contents").delete().await?;
+            weighed(&letters).await
+        })
+        .await?;
+        before.store(met, Ordering::Relaxed);
+        app.command("mailer:clean").await.assert_successful();
+        // Past nothing, it goes round to the highest number there is.
+        let is_through = before.swap(usize::MAX, Ordering::Relaxed) < usize::MAX / 2;
+        let kept = app.scope(async || still_kept().await).await?;
+        if is_through {
+            break;
+        }
+        let newest: Vec<i64> = (402..=601).collect();
+        assert!(
+            kept.ends_with(&newest) && kept.len() <= 201,
+            "two hundred of 5 kB fit into one megabyte, and with the other before statement {met} these stay: {kept:?}"
+        );
+        met += 1;
+    }
+    assert!(met >= 6, "the two met {met} times: once more for each statement");
+
+    Ok(())
 }
 
 /// A form that writes "Dear {name}" lets a stranger choose the name.
@@ -1612,6 +1764,7 @@ async fn what_is_deleted_is_looked_for_where_it_is_written() -> laravel::Result<
     let app = apart(&world, "behind", |site| {
         site.with_env("DB_READ_HOSTS", database_called("behind_copy"))
             .with_env("DB_STICKY", "false")
+            .with_env("MAILER_CONTENTS_MB", "1")
     })
     .await;
     let copied = async || app.scope(async || rows("mailer_log").await).await;
@@ -1641,6 +1794,15 @@ async fn what_is_deleted_is_looked_for_where_it_is_written() -> laravel::Result<
     .await?;
     app.command("mailer:clean").await.assert_successful();
     assert_eq!(written().await?, 0, "an old entry goes, too");
+
+    app.scope(async || {
+        settings(values! { keeps_content: true }).await?;
+        weighed(&[(7, 600_000), (8, 600_000)]).await
+    })
+    .await?;
+    app.command("mailer:clean").await.assert_successful();
+    let kept = app.scope(async || still_kept().await).await?;
+    assert_eq!(kept, [8], "and what is over the bound");
 
     Ok(())
 }

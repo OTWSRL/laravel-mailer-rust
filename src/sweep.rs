@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use laravel::db::{self, Builder, Condition, col, values};
+use laravel::db::{self, Builder, Condition, IntoExpr, col, values};
 use laravel::event::Event;
 use laravel::model::Deleted;
 use laravel::time::{Timestamp, ToSpan};
@@ -236,29 +236,37 @@ async fn forget_contents(end: i64) -> laravel::Result<()> {
 
 /// Deletes what the oldest mails said until all that is kept weighs `most` bytes or less. Whoever can
 /// make the application send a mail can make it keep one, and the disk is everybody's.
+///
+/// It goes by what stays, counted from the newest back: a mail goes when it and all after it are over `most`. How much there
+/// is before them says nothing, so two clean-ups at once delete no more than one. For that, one statement reads the oldest
+/// and what everything weighs at that moment. Two statements would leave room between them for the other clean-up.
 async fn lighten(most: i64) -> laravel::Result<()> {
     #[derive(db::FromRow)]
     struct Weighed {
         log_id: i64,
         weight: i64,
+        everything: i64,
     }
 
     let contents = || db::table(CONTENTS).use_write_connection();
-    let weight: Option<i64> = contents().sum("weight").await?;
-    let mut over = weight.unwrap_or(0).saturating_sub(most);
-    while over > 0 {
+    // By the index of the weights alone, and for nearly every clean-up this is all.
+    let everything: Option<i64> = contents().sum("weight").await?;
+    let mut stays = everything.unwrap_or(0);
+    while stays > most {
+        let everything = db::table(CONTENTS).select([col("weight").sum()]).into_expr();
         let oldest: Vec<Weighed> = contents()
-            .select(["log_id", "weight"])
+            .select(("log_id", "weight", everything.alias("everything")))
             .order_by(col("log_id").asc())
             .limit(HEAVY)
             .get()
             .await?;
+        stays = oldest.first().map_or(0, |one| one.everything);
         let mut end = None;
         for one in &oldest {
-            if over <= 0 {
+            if stays <= most {
                 break;
             }
-            over -= one.weight.max(1);
+            stays -= one.weight;
             end = Some(one.log_id);
         }
         let Some(end) = end else {
