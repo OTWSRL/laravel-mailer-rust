@@ -53,6 +53,10 @@ const MAY_WAIT: i64 = 366;
 /// How far the clocks of two copies of the application may be apart, in seconds.
 const CLOCKS: i64 = 5;
 
+/// How much older than the entry before it one can be: it has the time at which it began to wait for the database, by the
+/// clock of the copy that wrote it.
+const LATE: Duration = Duration::from_secs(log::WRITING_BEHIND.as_secs() + CLOCKS.unsigned_abs());
+
 /// Whether this copy of the application is at it. Two copies at it do no harm, only the same work.
 #[derive(Debug, Default)]
 pub(crate) struct Turns(AtomicU8);
@@ -131,16 +135,7 @@ pub(crate) async fn sweep() -> laravel::Result<u64> {
     let forgotten = forget_all().await?;
     let choices = store::state(None).await?.choices;
     let old = now() - (choices.days.clamp(1, store::MOST_DAYS) * 24).hours();
-    // The newest of the old ones. Ids and times grow together, so nothing past it is looked at.
-    let newest: Option<i64> = db::table(LOG)
-        .use_write_connection()
-        .filter(col("created_at").lt(old))
-        .order_by(col("created_at").desc())
-        .select(["id"])
-        .limit(1)
-        .value("id")
-        .await?;
-    let end = newest.unwrap_or(0).max(choices.cleared_to);
+    let end = newest_before(old).await?.unwrap_or(0).max(choices.cleared_to);
     let gone = stretches(end, col("id").le(choices.cleared_to) | col("created_at").lt(old)).await?;
     // Whoever switched the keeping off meant what was there, too, and whoever switches it on meanwhile not what comes.
     let up_to = if choices.keeps_content {
@@ -157,6 +152,31 @@ pub(crate) async fn sweep() -> laravel::Result<u64> {
     beside?;
 
     Ok(forgotten + gone)
+}
+
+/// The highest id of an entry from before `old`: nothing past it is looked at.
+///
+/// Ids and times grow together, but for two things. Many mails have the time of one second, and a database that is asked
+/// for the newest of them names any. And an entry that came [`LATE`] has a higher id than younger ones. So it is the
+/// highest id among those of the time in which that can be.
+async fn newest_before(old: Timestamp) -> laravel::Result<Option<i64>> {
+    let entries = || db::table(LOG).use_write_connection();
+    let newest: Option<Timestamp> = entries()
+        .filter(col("created_at").lt(old))
+        .order_by(col("created_at").desc())
+        .limit(1)
+        .value("created_at")
+        .await?;
+    let Some(newest) = newest else {
+        return Ok(None);
+    };
+
+    entries()
+        .filter(col("created_at").between(newest - LATE, newest))
+        // Asked for the highest id itself, PostgreSQL may go through all the younger entries by their ids. For a sum it
+        // reads these few by the index on `created_at`, as every other server does.
+        .max(db::raw!("id + 0"))
+        .await
 }
 
 /// Deletes the entries up to `end` that `which` holds for, and what their mails said.

@@ -12,7 +12,7 @@ use laravel::auth::{Passwords, ResetPasswordEmail, VerificationEmail};
 use laravel::db::{self, col, values};
 use laravel::mail::{self, Attachment, Message, SentMessage};
 use laravel::testing::prelude::*;
-use laravel::time::ToSpan;
+use laravel::time::{Timestamp, ToSpan};
 use otwdesign_admin::mail::Private;
 use otwdesign_mailer::{Failure, Letter, Settings};
 use serde_json::{Value, json};
@@ -519,19 +519,7 @@ async fn a_log_that_cannot_be_written_fails_no_mail() -> laravel::Result<()> {
 async fn aged(count: i64, days: i64, content: bool) -> laravel::Result<()> {
     let at = laravel::now().timestamp() - (days * 24).hours();
     for nth in 0..count {
-        let id: i64 = db::table("mailer_log")
-            .insert_get_id(
-                values! {
-                    mail: format!("old-{days}-{nth}"),
-                    status: "sent",
-                    to_address: "ada@example.test",
-                    content: "kept",
-                    created_at: at,
-                    updated_at: at,
-                },
-                "id",
-            )
-            .await?;
+        let id = entry_of(&format!("old-{days}-{nth}"), at).await?;
         if content {
             db::table("mailer_contents")
                 .insert(values! { log_id: id, shown: "{}", letter: "x" })
@@ -540,6 +528,23 @@ async fn aged(count: i64, days: i64, content: bool) -> laravel::Result<()> {
     }
 
     Ok(())
+}
+
+/// The entry of a mail that was sent `at` that time.
+async fn entry_of(mail: &str, at: Timestamp) -> laravel::Result<i64> {
+    db::table("mailer_log")
+        .insert_get_id(
+            values! {
+                mail: mail,
+                status: "sent",
+                to_address: "ada@example.test",
+                content: "kept",
+                created_at: at,
+                updated_at: at,
+            },
+            "id",
+        )
+        .await
 }
 
 #[laravel::test]
@@ -568,6 +573,70 @@ async fn old_entries_end_with_what_their_mails_said() -> laravel::Result<()> {
         Ok(())
     })
     .await
+}
+
+/// A newsletter is many mails in one second, and a database that is asked for the newest entry may name any of them:
+/// PostgreSQL names the first, once it was written again.
+#[laravel::test]
+async fn old_entries_of_one_second_end_together() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        settings(values! { days: 7 }).await?;
+        aged(100, 8, false).await?;
+        aged(1, 6, false).await?;
+        let tried_again = db::table("mailer_log").filter(col("mail").eq("old-8-0"));
+        tried_again
+            .update(values! { status: "failed", tries: 2 })
+            .await
+            .map(drop)
+    })
+    .await?;
+    let ran = app.command("mailer:clean").await;
+    ran.assert_successful();
+    ran.assert_error_output_contains("Deleted 100 entries");
+    app.scope(async || {
+        assert_eq!(mails().await?, ["old-6-0"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// An entry has the time at which it began to wait for the database, which may take a minute, by the clock of the copy that
+/// wrote it. So one can have a higher number than younger ones.
+#[laravel::test]
+async fn an_old_entry_that_was_written_late_ends_with_those_before_it() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        settings(values! { days: 7 }).await?;
+        let old = laravel::now().timestamp() - (8 * 24).hours();
+        // A mail in each second of the minute, and in a second of them more than one.
+        for nth in 0..66 {
+            entry_of(&format!("in-time-{nth}"), old + nth.seconds()).await?;
+        }
+        entry_of("in-time-too", old + 65.seconds()).await?;
+        entry_of("late", old).await?;
+        entry_of("young", laravel::now().timestamp() - (6 * 24).hours())
+            .await
+            .map(drop)
+    })
+    .await?;
+    let ran = app.command("mailer:clean").await;
+    ran.assert_successful();
+    ran.assert_error_output_contains("Deleted 68 entries");
+    app.scope(async || {
+        assert_eq!(mails().await?, ["young"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The mails that have an entry.
+async fn mails() -> laravel::Result<Vec<String>> {
+    db::table("mailer_log").order_by("id").pluck("mail").await
 }
 
 /// The clean-up does other things beside. One of them that fails is said, and keeps nothing that has to go.
