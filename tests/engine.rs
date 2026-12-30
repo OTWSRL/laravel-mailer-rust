@@ -1047,7 +1047,7 @@ async fn a_setting_that_can_not_be_true_stops_the_start() {
     let here = env!("CARGO_MANIFEST_DIR");
     let (folder, no_certificate) = (format!("{here}/tests"), format!("{here}/Cargo.toml"));
     let good = std::fs::read_to_string(&PostOffice::open().await.authority).unwrap();
-    let broken = std::env::temp_dir().join(format!("mailer-{}-broken.pem", std::process::id()));
+    let broken = world.file("broken.pem");
     let written = format!("{good}\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
     std::fs::write(&broken, written).unwrap();
     let broken = broken.display().to_string();

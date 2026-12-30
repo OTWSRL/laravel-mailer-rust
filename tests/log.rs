@@ -1864,7 +1864,7 @@ async fn what_is_deleted_is_looked_for_where_it_is_written() -> laravel::Result<
     let world = World::default();
     apart(&world, "behind_copy", |site| site).await;
     let app = apart(&world, "behind", |site| {
-        site.with_env("DB_READ_HOSTS", database_called("behind_copy"))
+        site.with_env("DB_READ_HOSTS", database_called(&world, "behind_copy"))
             .with_env("DB_STICKY", "false")
             .with_env("MAILER_CONTENTS_MB", "1")
     })

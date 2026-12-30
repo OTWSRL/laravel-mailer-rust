@@ -7,6 +7,7 @@ pub mod post_office;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -200,6 +201,25 @@ pub struct Outside {
     pub judges: (usize, usize),
     /// Which version of the pigeons an application is made with.
     pub version: Version,
+    files: Files,
+}
+
+/// The files a test has for itself. They go with it, passed or failed: every application on them holds the world too, so
+/// none is left when the world goes.
+#[derive(Default)]
+struct Files(Vec<PathBuf>);
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            // SQLite keeps two more beside a database that is open.
+            for beside in ["", "-wal", "-shm"] {
+                let mut file = file.clone().into_os_string();
+                file.push(beside);
+                let _ = std::fs::remove_file(file);
+            }
+        }
+    }
 }
 
 /// The versions of the pigeons.
@@ -237,6 +257,14 @@ impl World {
 
     pub fn loft(&self, name: &str, mood: Mood) {
         self.state().lofts.insert(name.to_owned(), mood);
+    }
+
+    /// Where a file called `name` has its place that is this test's alone, and goes with it.
+    pub fn file(&self, name: &str) -> PathBuf {
+        let file = std::env::temp_dir().join(format!("mailer-{}-{name}", std::process::id()));
+        self.state().files.0.push(file.clone());
+
+        file
     }
 
     /// How many times something was asked to send since the last look.
@@ -534,7 +562,7 @@ pub fn without(world: &World) -> ApplicationBuilder {
 }
 
 /// The same with this package, in a database called `name` that is this test's alone and that many
-/// connections can use at once. It stays there afterwards, and is emptied when the test runs again.
+/// connections can use at once. On a server it stays there afterwards, and is emptied when the test runs again.
 pub async fn apart(world: &World, name: &str, build: impl Fn(ApplicationBuilder) -> ApplicationBuilder) -> Application {
     let app = another(world, name, build);
     app.command("migrate:fresh --force").await.assert_successful();
@@ -544,18 +572,14 @@ pub async fn apart(world: &World, name: &str, build: impl Fn(ApplicationBuilder)
 
 /// Another copy of the application of [`apart`], beside it or after it.
 pub fn another(world: &World, name: &str, build: impl Fn(ApplicationBuilder) -> ApplicationBuilder) -> Application {
-    build(installed(host(world, &database_called(name)), world)).create()
+    build(installed(host(world, &database_called(world, name)), world)).create()
 }
 
-/// The address of another database on the server the tests run on, or of another file.
-pub fn database_called(name: &str) -> String {
+/// The address of another database on the server the tests run on, or of a file of the test's own.
+pub fn database_called(world: &World, name: &str) -> String {
     match database().1.rsplit_once('/') {
         Some((server, _)) => format!("{server}/mailer_{name}"),
-        None => {
-            let file = std::env::temp_dir().join(format!("mailer-{}-{name}.db", std::process::id()));
-
-            format!("sqlite://{}?mode=rwc", file.display())
-        }
+        None => format!("sqlite://{}?mode=rwc", world.file(&format!("{name}.db")).display()),
     }
 }
 
