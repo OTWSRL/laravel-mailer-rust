@@ -14,13 +14,20 @@ use otwdesign_admin::mail::{Leaving, Reach, leaves_site, reaches_people};
 const LOST: &str = "/admin/login/lost-password";
 const NO_MAIL: &str = "send email at the moment, so no link can be sent";
 
-/// Asks for a link for `email`, waits for whatever goes out beside the answer, and gives what the page says.
+/// Asks for a link for `email`, gives a mail that shouldn't go the time to go, and says what the page says.
 async fn asks(app: &Application, email: &str) -> String {
     let answer = app.post(LOST).form([("email", email)]).await;
     answer.assert_redirect_to(LOST);
     laravel::task::sleep(300.milliseconds()).await;
 
     app.get(LOST).with_cookies_from(&answer).await.text()
+}
+
+/// Waits until a mail was brought, and says by whom: the link goes out beside the answer.
+async fn brought(world: &World) -> Vec<String> {
+    until(async || !world.state().arrived.is_empty()).await;
+
+    world.brought_by()
 }
 
 /// "Do not send any email" is no moment's trouble: nothing leaves until somebody takes the tick out. So the page
@@ -50,7 +57,7 @@ async fn no_link_is_promised_while_the_settings_keep_every_mail_back() -> larave
         // The tick is taken out: the link goes at once.
         settings(values! { stopped: false }).await?;
         assert!(asks(&app, "ada@example.test").await.contains("is on its way"));
-        assert_eq!(world.brought_by(), ["Coop"]);
+        assert_eq!(brought(&world).await, ["Coop"]);
 
         Ok(())
     })
@@ -142,7 +149,7 @@ async fn in_a_failover_the_next_member_sends_what_the_connections_refuse() -> la
             settings(values! { stopped: false }).await?;
             assert_eq!(leaves_site().await, Leaving::MayArrive, "{in_front}");
             assert!(asks(&app, "ada@example.test").await.contains("is on its way"));
-            assert_eq!(world.brought_by(), ["own"], "{in_front}");
+            assert_eq!(brought(&world).await, ["own"], "{in_front}");
 
             Ok::<_, laravel::Error>(())
         })

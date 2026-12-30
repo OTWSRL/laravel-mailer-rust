@@ -31,26 +31,30 @@ impl Queries {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Waits until nothing is run any more: a mail that was sent earlier may have work of its own behind it.
-    async fn quiet(&self) {
+    /// Waits until nothing is run any more, and says what was: a mail that was sent earlier may have work of its own
+    /// behind it.
+    async fn quiet(&self) -> Vec<String> {
+        let mut ran = self.take();
         loop {
-            self.take();
             tokio::time::sleep(Duration::from_millis(300)).await;
-            if self.take().is_empty() {
-                return;
+            let more = self.take();
+            if more.is_empty() {
+                return ran;
             }
+            ran.extend(more);
         }
     }
 
     /// What `work` comes to, and the statements it runs. Behind one mail in a hundred the log is cleaned up, which is
     /// none of the mail's own: then it is counted once more. The clean-up begins with the presses of people, and by the time
-    /// the mail is through it may have come no further.
+    /// the mail is through it may have come no further, or not have begun.
     async fn of<T>(&self, mut work: impl AsyncFnMut() -> laravel::Result<T>) -> laravel::Result<(T, Vec<String>)> {
+        self.quiet().await;
         loop {
-            self.quiet().await;
             let done = work().await?;
             let ran = self.take();
-            if !ran.iter().any(|sql| sql.contains("mailer_presses")) {
+            let behind = self.quiet().await;
+            if !ran.iter().chain(&behind).any(|sql| sql.contains("mailer_presses")) {
                 return Ok((done, ran));
             }
         }
