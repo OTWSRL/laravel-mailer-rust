@@ -697,6 +697,42 @@ async fn an_address_that_somebody_named_leads_to_nothing_inside() -> laravel::Re
     .await
 }
 
+/// The client for one address, given another.
+#[laravel::test]
+async fn a_client_asks_nothing_that_its_rule_would_not_take() -> laravel::Result<()> {
+    let named = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{}/", port(&named));
+    let app = with(&World::default())
+        .with_env("MAILER_HOSTS_INSIDE", format!("127.0.0.1:{}", port(&named)))
+        .create();
+    app.scope(async || {
+        let client = http::client_to(&url)?;
+        tokio::select! {
+            asked = async { client.get(&url).stream().await.is_ok() } => panic!("it ended: {asked}"),
+            called = named.accept() => assert!(called.is_ok(), "the one it is for is called"),
+        }
+        let port = port(&other);
+        for elsewhere in [
+            format!("http://localhost:{port}/"),
+            format!("http://127.0.0.1:{port}/"),
+            format!("http://2130706433:{port}/"),
+            format!("http://0x7f.1:{port}/"),
+            format!("http://[::1]:{port}/"),
+            format!("http://[::ffff:127.0.0.1]:{port}/"),
+        ] {
+            tokio::select! {
+                asked = async { client.get(&elsewhere).stream().await.is_ok() } => assert!(!asked, "{elsewhere}"),
+                _ = other.accept() => panic!("{elsewhere} was called"),
+            }
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// A name of the internet's own form may lead inside. Whoever runs the application names it with a port, and its
 /// other ports stay out of reach.
 #[laravel::test]

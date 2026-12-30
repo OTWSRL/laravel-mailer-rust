@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use laravel::config::mail::MailerConfig as Definition;
 use laravel::config::{Config, Section};
+use otwdesign_admin::outside;
 
-use crate::host::Inside;
 use crate::names::MAILER;
 use crate::{services, when};
 
@@ -270,8 +270,13 @@ pub(crate) fn passed_by(config: &Config) -> Option<String> {
 
 /// The mail servers whoever runs the application named as their own. The list was read when the
 /// application started, and stopped it if it couldn't be.
-pub(crate) fn inside() -> Inside {
-    Inside::read(&laravel::config().section::<MailerConfig>().hosts_inside).unwrap_or_default()
+pub(crate) fn inside() -> outside::Own {
+    servers(&laravel::config().section::<MailerConfig>().hosts_inside).unwrap_or_default()
+}
+
+/// The same of `list`, or which entry of it can't be read.
+pub(crate) fn servers(list: &str) -> Result<outside::Own, String> {
+    outside::Own::hosts("MAILER_HOSTS_INSIDE", list)
 }
 
 /// The most that all kept contents weigh, in bytes.
@@ -325,7 +330,7 @@ pub(crate) fn problem(config: &Config) -> Option<String> {
              `otwdesign_mailer::take_over(config)` in `with_config`, after the mailer"
         ));
     }
-    if let Err(problem) = Inside::read(&settings.hosts_inside) {
+    if let Err(problem) = servers(&settings.hosts_inside) {
         return Some(problem);
     }
     if when::zone(&settings.timezone).is_none() {

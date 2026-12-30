@@ -245,6 +245,8 @@ certificates. So send a test email before you choose one, and look whether it ar
   refused, so nobody can use the form to look around there. Whoever runs the application names servers of their own in the
   environment: `MAILER_HOSTS_INSIDE=mail.corp:587,127.0.0.1:1025`. A public address that this machine has itself counts as
   its own. One that only the network round it knows as this machine's, as in most clouds, can't be told from here.
+  Networks that are your own though their addresses are in public space are named for every package at once, in the admin's
+  `ADMIN_NETWORKS_INSIDE`.
 - **A file that a mail names by its address** (`Attachment::from_url`) is fetched from the public internet alone, not even
   from a server in `MAILER_HOSTS_INSIDE`, and through no proxy. Resend is given the address and fetches it itself. Files
   from the web stay in memory until their mail has gone. Those of all mails take 100 MB together in each copy of the
@@ -529,8 +531,9 @@ app.mailer().service(Pigeons);
 - **Don't send with the application's mail from within a service:** `mail::to(..)` comes back to the same connection, and can
   wait for the very place its own mail holds.
 - **A server that a person types** is asked with `http::client_to(url)`, which connects to nothing but the addresses that the
-  rule about the application's own network allows. It uses no proxy, which would look the name up again, and follows no
-  redirect. For anything but HTTP, `otwdesign_mailer::host::addresses` gives the addresses to connect to.
+  rule about the application's own network allows, and asks nothing that the rule wouldn't take: get one for each address. It
+  uses no proxy, which would look the name up again, and follows no redirect. For anything but HTTP,
+  `otwdesign_mailer::host::addresses` gives the addresses to connect to.
 - **Two services with one id,** or with fields the form can't draw, stop the application when it starts, and it says which.
 
 The example site adds one (`site/src/postbox.rs`).

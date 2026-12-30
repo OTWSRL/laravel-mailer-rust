@@ -14,16 +14,14 @@
 //! Ok(SentMessage::new(answer["bird"].as_str().unwrap_or_default()))
 //! ```
 
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use laravel::http::client::{Client, Error, PendingRequest, reqwest};
-use laravel::time::ToSpan;
+use otwdesign_admin::outside::{self, Outside};
 use serde_json::Value;
 
 use crate::config;
-use crate::host::{self, Inside, Names};
 use crate::room::Kept;
 use crate::service::{End, Failure};
 
@@ -34,85 +32,35 @@ const MOST: usize = 64 * 1024;
 /// mail was taken, and a service that lets its sentence drip must not bring the mail a second time.
 const REST: Duration = Duration::from_secs(2);
 
-static CLIENT: LazyLock<Client> = LazyLock::new(|| of(Names::Known));
-
-/// Who named an address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum By {
-    /// Whoever runs the site, in a connection.
-    Person,
-    /// Whoever wrote the mail.
-    Mail,
-}
-
-/// The client for addresses that somebody names, for each list of servers that are one's own. An
-/// application has one list for as long as it runs, and that list without one of its servers.
-static TO_NAMED: Mutex<Vec<(Inside, By, Client)>> = Mutex::new(Vec::new());
-
-fn of(names: Names) -> Client {
-    let names = Arc::new(names);
-
-    Client::for_provider()
-        .connect_timeout(4.seconds())
-        .configure_transport(move |transport| transport.dns_resolver(Arc::clone(&names)))
-}
-
-/// Without the proxy an application may have in its environment: that one would look the name up itself,
-/// and might be led elsewhere than where this side looked.
-fn to_named(inside: Inside, by: By) -> Client {
-    let mut clients = TO_NAMED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((.., client)) = clients.iter().find(|(of, whose, _)| *of == inside && *whose == by) {
-        return client.clone();
-    }
-    let names = match by {
-        By::Person => Names::Named(inside.clone()),
-        By::Mail => Names::Strange,
-    };
-    let client = of(names).configure_transport(reqwest::ClientBuilder::no_proxy);
-    clients.push((inside, by, client.clone()));
-
-    client
-}
-
 /// The client to ask a service with: it follows no redirect and tries nothing again.
 ///
 /// It is for a service whose address you wrote into your code. For one that a person types see
 /// [`client_to`].
 #[must_use]
 pub fn client() -> &'static Client {
-    &CLIENT
+    outside::client()
 }
 
 /// The client to ask `url` with, when a person or a mail named it.
 ///
 /// Whoever may name an address could aim this server at its own machine and at the network behind it.
 /// So this one connects only to the public internet, at exactly the addresses the name was judged by,
-/// and to the servers that whoever runs the application named in `MAILER_HOSTS_INSIDE`. It follows no
-/// redirect: judge the address it leads to by asking here again.
+/// and to the servers that whoever runs the application named in `MAILER_HOSTS_INSIDE`. It asks nothing that
+/// this rule wouldn't take, whatever address it is given, and follows no redirect: get a client for each
+/// address by asking here again.
 ///
 /// # Errors
 ///
 /// Fails when `url` isn't an address on the web, or names a server that may not be asked. Which names
 /// lead where inside is said in the application's log and not in the failure.
 pub fn client_to(url: &str) -> Result<Client, Failure> {
-    client_for(url, By::Person)
+    client_for(url, &Outside::any().or(config::inside()))
 }
 
-fn client_for(url: &str, by: By) -> Result<Client, Failure> {
-    // The servers inside were named for the site's own mail, by who runs it. A stranger may have written the mail.
-    let inside = match by {
-        By::Person => config::inside(),
-        By::Mail => Inside::default(),
-    };
-    let called = reqwest::Url::parse(url)
-        .ok()
-        .filter(|url| matches!(url.scheme(), "http" | "https"))
-        .and_then(|url| Some((url.host_str()?.to_owned(), url.port_or_known_default()?)))
-        .filter(|(host, port)| host::may_be_asked(host, *port, &inside));
-
-    called
-        .map(|(host, port)| to_named(inside.at(&host, port), by))
-        .ok_or_else(|| Failure::not_now("The address that is to be asked leads nowhere this site may go."))
+fn client_for(url: &str, rule: &Outside) -> Result<Client, Failure> {
+    rule.read(url)
+        .map(|address| address.client())
+        .map_err(|_| Failure::not_now("The address that is to be asked leads nowhere this site may go."))
 }
 
 /// What a service answered.
@@ -250,10 +198,15 @@ const MOST_MOVES: usize = 3;
 /// Whoever wrote the mail may have let a stranger name the address. So each address it leads to is
 /// judged like one that a person types, and none inside is reached, whatever the environment names.
 pub(crate) async fn file(url: &str, most: usize, kept: &mut Kept) -> Result<Option<Vec<u8>>, Failure> {
+    #[cfg(test)]
+    if url == NEVER {
+        return std::future::pending().await;
+    }
     let unread = || Failure::not_now("A file that goes with the mail couldn't be fetched from its address.");
     let mut url = reqwest::Url::parse(url).map_err(|_| unread())?;
+    let whoever_wrote = Outside::any().from_strangers();
     for _ in 0..=MOST_MOVES {
-        let answer = client_for(url.as_str(), By::Mail)?
+        let answer = client_for(url.as_str(), &whoever_wrote)?
             .get(url.as_str())
             .redact_url()
             .stream()
@@ -289,6 +242,10 @@ pub(crate) async fn file(url: &str, most: usize, kept: &mut Kept) -> Result<Opti
     Err(unread())
 }
 
+/// The address of a file that never comes.
+#[cfg(test)]
+pub(crate) const NEVER: &str = "https://never.example.test/a.pdf";
+
 /// The text under `key` of a service's answer.
 pub(crate) fn text_of(answer: &Value, key: &str) -> Option<String> {
     answer.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
@@ -296,6 +253,8 @@ pub(crate) fn text_of(answer: &Value, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::json;
 
     use super::*;

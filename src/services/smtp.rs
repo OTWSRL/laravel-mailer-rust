@@ -12,12 +12,13 @@ use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
 use lettre::transport::smtp::response::Response;
 use otwdesign_admin::Field;
+use otwdesign_admin::outside::Own;
 use tracing::instrument::WithSubscriber;
 use tracing::subscriber::NoSubscriber;
 
 use crate::config::{self, MailerConfig};
 use crate::gate::MOST_PLACES;
-use crate::host::{self, Inside};
+use crate::host;
 use crate::letter::Letter;
 use crate::service::{End, Failure, Problem, Service, Settings};
 
@@ -187,7 +188,7 @@ impl fmt::Debug for Server {
 
 impl Server {
     /// Reads what was typed, or names the field that is wrong and why.
-    fn read(settings: &Settings, inside: &Inside) -> Result<Self, (&'static str, String)> {
+    fn read(settings: &Settings, inside: &Own) -> Result<Self, (&'static str, String)> {
         let host = settings.get("host").trim().to_ascii_lowercase();
         let encryption = match settings.get("encryption") {
             "starttls" => Encryption::StartTls,
@@ -203,7 +204,7 @@ impl Server {
                 .filter(|port| *port != 0)
                 .ok_or_else(|| ("port", "Enter a number from 1 to 65535, or leave it empty.".to_owned()))?,
         };
-        let own = inside.holds(&host, port);
+        let own = inside.holds(None, &host, port);
         if !own && !host::is_public_name(&host) {
             return Err((
                 "host",
@@ -823,7 +824,7 @@ mod tests {
     fn read(changes: &[(&str, &str)]) -> Result<Server, (&'static str, String)> {
         Server::read(
             &settings(changes),
-            &Inside::read("mail.corp:25,127.0.0.1:1025").unwrap(),
+            &config::servers("mail.corp:25,127.0.0.1:1025").unwrap(),
         )
     }
 

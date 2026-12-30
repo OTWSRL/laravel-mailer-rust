@@ -1040,11 +1040,11 @@ async fn a_setting_that_can_not_be_true_stops_the_start() {
     std::fs::write(&broken, written).unwrap();
     let broken = broken.display().to_string();
     for (setting, value, told) in [
-        ("MAILER_HOSTS_INSIDE", "mail.corp", "isn't a mail server and its port"),
+        ("MAILER_HOSTS_INSIDE", "mail.corp", "isn't a server and its port"),
         (
             "MAILER_HOSTS_INSIDE",
             "mail.corp:587,10.0.0.1:x",
-            "isn't a mail server and its port",
+            "isn't a server and its port",
         ),
         ("MAILER_TIMEZONE", "Rome", "is no time zone's name"),
         ("MAILER_CA_FILE", "/nowhere/authority.pem", "can't be read"),

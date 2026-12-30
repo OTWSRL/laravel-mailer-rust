@@ -588,7 +588,6 @@ mod tests {
             }
         }
 
-        let _never = crate::host::never_found("never.example.test");
         let app = laravel::Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_env("MAIL_MAILER", "fetches")
@@ -602,7 +601,7 @@ mod tests {
             })
             .create();
         app.scope(async || {
-            let file = Attachment::from_url("https://never.example.test/a.pdf");
+            let file = Attachment::from_url(crate::http::NEVER);
             let message = Message::new().subject("Hello").text("Hello").attach(file);
             laravel::mail::to("ada@example.test").send(message).await.map(drop)
         })
