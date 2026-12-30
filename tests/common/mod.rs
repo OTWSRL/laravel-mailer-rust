@@ -5,6 +5,7 @@
 pub mod post_office;
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -49,6 +50,11 @@ impl From<&Account> for laravel::mail::Address {
 }
 
 otwdesign_admin::admin_user!(Account, new { staff: false });
+
+/// Says what a test leaves out where it runs now. It goes past `eprintln!`, of which nothing is seen when the test passes.
+pub fn left_out(what: &str) {
+    let _ = writeln!(std::io::stderr(), "Left out: {what}");
+}
 
 /// An account with the role `role`, or with none when `role` is empty.
 pub async fn account(name: &str, role: &str) -> laravel::Result<Account> {
