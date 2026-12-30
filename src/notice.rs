@@ -195,6 +195,9 @@ pub(crate) async fn after<U: AdminUser>(by: &Person, before: State, about: Vec<&
 pub(crate) async fn owe<U: AdminUser>(by: Option<&Person>, mut before: State, about: Vec<&str>) -> laravel::Result<()> {
     // "Do not send any email" holds back everything but this: it would be the first thing to switch on.
     before.choices.stopped = false;
+    // The managers are told up to a number: behind this row a change that comes later has the higher one. They are read
+    // behind it, too: see [`forget`]. First this row, then theirs: whoever else writes several of those does it so.
+    store::hold().await?;
     let mut people = addresses::<U>().await?;
     if let Some(by) = by {
         people.insert(mark(by.email()), by.email().to_owned());
@@ -225,7 +228,6 @@ pub(crate) async fn owe<U: AdminUser>(by: Option<&Person>, mut before: State, ab
     let Some(first) = first else {
         return Ok(());
     };
-    // First this row, then the managers': whoever else writes several of those does it in this order.
     store::settings_row().update(values! { owed: id }).await?;
     // Everybody who is known is told of it, those of now and those from before.
     remember(people, first - 1).await?;
@@ -284,8 +286,7 @@ async fn remember(people: BTreeMap<String, String>, told: i64) -> laravel::Resul
 
 /// Writes down who manages users now, and lets go who did a month ago.
 pub(crate) async fn look<U: AdminUser>() -> laravel::Result<()> {
-    let people = addresses::<U>().await?;
-    transaction_within(HOLDS, async move |_| {
+    transaction_within(HOLDS, async |_| {
         // Behind the same row as a change, so that neither waits for the other in a circle.
         let owed: Option<Option<i64>> = store::settings_row().lock_for_update().value("owed").await?;
         // Whoever is new has heard of nothing, and is owed nothing: they came after the change.
@@ -295,7 +296,8 @@ pub(crate) async fn look<U: AdminUser>() -> laravel::Result<()> {
             Some(owed) => Some(owed),
             None => db::table(CHANGES).use_write_connection().max("id").await?,
         };
-        remember(people, newest.unwrap_or(0)).await
+        // Read behind that row: see [`forget`].
+        remember(addresses::<U>().await?, newest.unwrap_or(0)).await
     })
     .await?;
     db::table(MANAGERS)
@@ -342,23 +344,30 @@ fn forgotten() -> Timestamp {
 }
 
 /// Forgets an address, given as the log [writes](as_sent) it.
+///
+/// It holds the settings' row, as everybody does who writes down who manages users, and they read that only behind it.
+/// Otherwise one who had read it already would write the address down again.
 pub(crate) async fn forget(written: &str) -> laravel::Result<()> {
     let theirs = mark_of(written);
-    // Compared here: databases don't agree on which letters are the same.
-    let by: Vec<String> = db::table(CHANGES)
-        .use_write_connection()
-        .distinct()
-        .pluck("by_address")
-        .await?;
-    for by in by.iter().filter(|by| mark(by) == theirs) {
-        db::table(CHANGES)
-            .filter(col("by_address").eq(by.as_str()))
-            .update(values! { by_address: SOMEBODY })
+    transaction_within(HOLDS, async move |_| {
+        store::hold().await?;
+        // Compared here: databases don't agree on which letters are the same.
+        let by: Vec<String> = db::table(CHANGES)
+            .use_write_connection()
+            .distinct()
+            .pluck("by_address")
             .await?;
-    }
-    db::table(MANAGERS).filter(col("mark").eq(theirs)).delete().await?;
+        for by in by.iter().filter(|by| mark(by) == theirs) {
+            db::table(CHANGES)
+                .filter(col("by_address").eq(by.as_str()))
+                .update(values! { by_address: SOMEBODY })
+                .await?;
+        }
+        db::table(MANAGERS).filter(col("mark").eq(theirs)).delete().await?;
 
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// With each mail that goes: tells whoever is owed a word, `owed` says whether somebody is, and looks now

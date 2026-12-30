@@ -72,17 +72,12 @@ async fn at_rest(world: &World) -> usize {
     asked
 }
 
-/// Has `mailer:forget` take `address` away until `is_gone`. One mail in a hundred begins a clean-up beside everything, and
-/// that writes down who manages users, so the command may come just before that. It does so once: `who` manages nobody
-/// any more.
-async fn forget(app: &Application, who: &Account, address: &str, mut is_gone: impl AsyncFnMut() -> bool) {
-    who.remove_role("administrator").await.unwrap();
-    until(async || {
-        app.command_args(["mailer:forget", address]).await.assert_successful();
+/// Has `mailer:forget` take `address` away once `who` manages nobody any more.
+async fn forget(app: &Application, who: &Account, address: &str) -> laravel::Result<()> {
+    who.remove_role("administrator").await?;
+    app.command_args(["mailer:forget", address]).await.assert_successful();
 
-        is_gone().await
-    })
-    .await;
+    Ok(())
 }
 
 /// Makes `change` in a transaction of its own and begins `other` before it is kept, which it is as soon as another
@@ -503,17 +498,12 @@ async fn a_forgotten_address_stands_at_no_change() -> laravel::Result<()> {
         let mut browser = Browser::of(&app, &ada).await;
         browser.save(SETTINGS, PASSWORD, &[("main", &barn.to_string())]).await;
         assert_eq!(at_rest(&world).await, 4);
-        forget(&app, &ada, "ADA@example.test", async || {
-            let mut is_gone = true;
-            for (table, named) in [("mailer_changes", "by_address"), ("mailer_managers", "address")] {
-                let kept: Vec<String> = db::table(table).pluck(named).await.unwrap();
-                assert!(!kept.is_empty(), "{table} holds the others' still");
-                is_gone &= kept.iter().all(|one| !one.to_lowercase().contains("ada@"));
-            }
-
-            is_gone
-        })
-        .await;
+        forget(&app, &ada, "ADA@example.test").await?;
+        for (table, named) in [("mailer_changes", "by_address"), ("mailer_managers", "address")] {
+            let kept: Vec<String> = db::table(table).pluck(named).await?;
+            assert!(!kept.is_empty(), "{table} holds the others' still");
+            assert!(kept.iter().all(|one| !one.to_lowercase().contains("ada@")), "{kept:?}");
+        }
 
         // The others hear of the change none the less.
         for name in ["Coop", "Barn"] {
@@ -876,10 +866,8 @@ async fn a_change_by_an_address_that_looks_like_ones_own_was_somebody_elses() ->
                 .await
         };
         assert_eq!(known().await?, 1);
-        forget(&app, &eve, r"\u{200b}ada@example.test", async || {
-            known().await.unwrap() == 0
-        })
-        .await;
+        forget(&app, &eve, r"\u{200b}ada@example.test").await?;
+        assert_eq!(known().await?, 0);
         assert_eq!(rows("mailer_managers").await?, 1, "Ada's own stays");
 
         Ok(())
@@ -1115,6 +1103,182 @@ async fn two_commands_at_once_put_the_row_back_once() -> laravel::Result<()> {
         })
         .await?;
     }
+
+    Ok(())
+}
+
+/// The managers are told up to a number. A change that had to wait for another gets its own after that one, or whoever
+/// has heard of the other would never hear of it.
+#[laravel::test]
+async fn a_change_that_waited_for_another_is_the_newer_one() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let app = apart(&world, "numbered", with_the_key).await;
+    let ada = app.scope(async || account("Ada", "administrator").await).await?;
+    let coop = app.scope(async || loft("Coop").await).await?;
+    app.scope(async || choose(Some(coop), None).await).await?;
+    let mut browser = Browser::of(&app, &ada).await;
+    let path = format!("/admin/email-connections/{coop}/edit");
+    let attic = [("pigeons_loft", "Attic"), ("pigeons_whistle", "whistle of Attic")];
+
+    // As the command `mailer:own` does it.
+    let theirs = "somebody on the server";
+    let holds = async || settings(values! { changed_at: laravel::now().timestamp() }).await;
+    let writes = async || {
+        let change = values! { by_address: theirs, about: "how email goes", created_at: laravel::now().timestamp() };
+        let id = db::table("mailer_changes").insert_get_id(change, "id").await?;
+
+        settings(values! { owed: id }).await
+    };
+    while_it_is_held_by(&app, holds, writes, async |_, free| {
+        drop(free);
+        browser.save(&path, PASSWORD, &attic).await;
+    })
+    .await?;
+    assert_eq!(said(browser.last()), "");
+    app.scope(async || {
+        let by: Vec<String> = db::table("mailer_changes")
+            .order_by(col("id").asc())
+            .pluck("by_address")
+            .await?;
+        assert_eq!(by, [theirs, "ada@example.test"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The addresses of those who are told of changes.
+async fn known(app: &Application) -> laravel::Result<Vec<String>> {
+    app.scope(async || {
+        db::table("mailer_managers")
+            .order_by(col("address").asc())
+            .pluck("address")
+            .await
+    })
+    .await
+}
+
+/// Cy stops managing users and has their address deleted, all before either is kept.
+async fn leaves(cy: &Account) -> laravel::Result<()> {
+    settings(values! { changed_at: laravel::now().timestamp() }).await?;
+    cy.remove_role("administrator").await?;
+    db::table("mailer_managers")
+        .filter(col("address").eq(cy.email.as_str()))
+        .delete()
+        .await?;
+
+    Ok(())
+}
+
+/// Who manages users is written down as it is once the settings are held, and not as it was before.
+#[laravel::test]
+async fn an_address_that_was_deleted_is_not_written_down_again() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "left", with_the_key).await;
+    let (ada, cy, coop) = app
+        .scope(async || {
+            let (ada, cy) = (
+                account("Ada", "administrator").await?,
+                account("Cy", "administrator").await?,
+            );
+            let coop = loft("Coop").await?;
+            choose(Some(coop), None).await?;
+
+            Ok::<_, laravel::Error>((ada, cy, coop))
+        })
+        .await?;
+    clean(&app).await;
+    assert_eq!(known(&app).await?, ["ada@example.test", "cy@example.test"]);
+
+    // By the clean-up.
+    while_it_is_held(
+        &app,
+        async || leaves(&cy).await,
+        async || app.command("mailer:clean").await,
+    )
+    .await?
+    .assert_successful();
+    assert_eq!(known(&app).await?, ["ada@example.test"]);
+
+    // With a change to the connection that is in use. On MySQL and MariaDB one sees them as they were when it began.
+    if database().0 != "postgres" {
+        return Ok(());
+    }
+    app.scope(async || cy.assign_role("administrator").await).await?;
+    clean(&app).await;
+    assert_eq!(known(&app).await?.len(), 2);
+    let mut browser = Browser::of(&app, &ada).await;
+    let path = format!("/admin/email-connections/{coop}/edit");
+    let attic = [("pigeons_loft", "Attic"), ("pigeons_whistle", "whistle of Attic")];
+    while_it_is_held(
+        &app,
+        async || leaves(&cy).await,
+        async || {
+            browser.save(&path, PASSWORD, &attic).await;
+        },
+    )
+    .await?;
+    assert_eq!(said(browser.last()), "");
+    app.scope(async || {
+        assert_eq!(rows("mailer_changes").await?, 1);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    assert_eq!(known(&app).await?, ["ada@example.test"]);
+
+    Ok(())
+}
+
+/// Whoever looks who manages users may have read that somebody still does. The command waits for that look and deletes
+/// what it wrote down.
+#[laravel::test]
+async fn an_address_is_deleted_behind_a_look_that_has_begun() -> laravel::Result<()> {
+    if database().0 == "sqlite" {
+        return Ok(());
+    }
+    let world = World::default();
+    let app = apart(&world, "looked", with_the_key).await;
+    app.scope(async || account("Ada", "administrator").await).await?;
+    clean(&app).await;
+    let cy = app.scope(async || account("Cy", "administrator").await).await?;
+
+    // The look has read that Cy manages users, and waits for whoever brings Ada a word.
+    let ada = async || {
+        let theirs = db::table("mailer_managers").filter(col("address").eq("ada@example.test"));
+
+        theirs.update(values! { tries: 1 }).await.map(drop)
+    };
+    while_it_is_held_by(
+        &app,
+        ada,
+        async || Ok(()),
+        async |one_waits, free| {
+            let forgetting = async {
+                one_waits.await.expect("the look waits");
+                app.scope(async || cy.remove_role("administrator").await).await?;
+                let mut command = std::pin::pin!(app.command("mailer:forget cy@example.test").into_future());
+                let ended = tokio::time::timeout(std::time::Duration::from_millis(500), &mut command).await;
+                drop(free);
+                let ended = match ended {
+                    Ok(ended) => ended,
+                    Err(_) => command.await,
+                };
+                ended.assert_successful();
+
+                Ok::<_, laravel::Error>(())
+            };
+            let (looked, forgotten) = tokio::join!(app.command("mailer:clean"), forgetting);
+            looked.assert_successful();
+
+            forgotten
+        },
+    )
+    .await??;
+    assert_eq!(known(&app).await?, ["ada@example.test"]);
 
     Ok(())
 }
