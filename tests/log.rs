@@ -1177,7 +1177,8 @@ async fn the_second_look_takes_those_of_the_same_minutes_together() -> laravel::
         let seen = looked.clone();
         db::listen(move |query| {
             let looks = query.sql.starts_with("select") && query.sql.contains("to_address");
-            seen.fetch_add(usize::from(looks), Ordering::Relaxed);
+            let in_their_minutes = looks && query.sql.contains("created_at");
+            seen.fetch_add(usize::from(in_their_minutes), Ordering::Relaxed);
         });
         app.command("mailer:clean").await.assert_successful();
         assert_eq!(looked.load(Ordering::Relaxed), 1, "one look for the three of them");

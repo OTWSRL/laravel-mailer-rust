@@ -368,7 +368,7 @@ async fn forget_all() -> laravel::Result<u64> {
         if new.is_empty() {
             break;
         }
-        gone += forget(&new, col("id").gt(0), Asked::was_before).await?;
+        gone += forget(&new, None, Asked::was_before).await?;
         through(&new).update(values! { is_through: true }).await?;
     }
     loop {
@@ -383,11 +383,8 @@ async fn forget_all() -> laravel::Result<u64> {
                 continue;
             };
             // An entry has the time at which it began to wait for the database.
-            let meanwhile = col("created_at").between(
-                first.created_at - log::WRITING_BEHIND - CLOCKS.seconds(),
-                last.created_at + ON_ITS_WAY.minutes() + CLOCKS.seconds(),
-            );
-            gone += forget(those, meanwhile, Asked::was_before).await?;
+            let until = last.created_at + ON_ITS_WAY.minutes() + CLOCKS.seconds();
+            gone += forget(those, Some((first.created_at - LATE, until)), Asked::was_before).await?;
         }
         through(&old).update(values! { address: None::<String> }).await?;
     }
@@ -431,7 +428,7 @@ pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
             "id",
         )
         .await?;
-    let gone = forget(&[one], col("id").gt(0), |_, _| true).await?;
+    let gone = forget(&[one], None, |_, _| true).await?;
     db::table(FORGET)
         .filter(col("id").eq(note))
         .update(values! { is_through: true })
@@ -440,18 +437,27 @@ pub(crate) async fn forget_one(address: &str) -> laravel::Result<u64> {
     Ok(gone)
 }
 
-/// Deletes the entries that name the address of one of `asked`, wherever they name it, of those `which` holds
-/// for, when `goes` says so of the one and of the mail's id.
+/// Deletes the entries that name the address of one of `asked`, wherever they name it, of the whole log or of what was
+/// written `meanwhile`, when `goes` says so of the one and of the mail's id.
 ///
 /// The database finds them by its own collation, for which `ada@` and `áda@` may be one address, and
 /// the letters are compared here: nobody's entries go with somebody else's.
-async fn forget(asked: &[Asked], which: Condition, goes: fn(&Asked, &str) -> bool) -> laravel::Result<u64> {
+async fn forget(
+    asked: &[Asked],
+    meanwhile: Option<(Timestamp, Timestamp)>,
+    goes: fn(&Asked, &str) -> bool,
+) -> laravel::Result<u64> {
     #[derive(db::FromRow)]
     struct Named {
         id: i64,
         mail: String,
         to_address: String,
         others: Option<String>,
+    }
+    #[derive(db::FromRow)]
+    struct Ends {
+        first: Option<i64>,
+        last: Option<i64>,
     }
 
     let addresses: BTreeSet<&str> = asked.iter().map(|one| one.address.as_str()).collect();
@@ -473,13 +479,33 @@ async fn forget(asked: &[Asked], which: Condition, goes: fn(&Asked, &str) -> boo
             .any(|address| asked.iter().any(|one| one.address == address && goes(one, &entry.mail)))
     };
 
-    let those = || db::table(LOG).use_write_connection().filter(which.clone());
-    let (first, last): (Option<i64>, Option<i64>) = (those().min("id").await?, those().max("id").await?);
-    let (Some(first), Some(end)) = (first, last) else {
-        return Ok(0);
+    let those = || {
+        let entries = db::table(LOG).use_write_connection();
+        match meanwhile {
+            Some((from, until)) => entries.filter(col("created_at").between(from, until)),
+            None => entries,
+        }
+    };
+    let (mut done, end) = match meanwhile {
+        // Sums, as in `newest_before`: asked for the lowest id itself, PostgreSQL may go through all the older entries.
+        Some(_) => {
+            let ends = those().select([
+                db::raw!("min(id + 0)").alias("first"),
+                db::raw!("max(id + 0)").alias("last"),
+            ]);
+            let Some(Ends {
+                first: Some(first),
+                last: Some(last),
+            }) = ends.first().await?
+            else {
+                return Ok(0);
+            };
+
+            (first - 1, last)
+        }
+        None => (0, log::newest().await?.unwrap_or(0)),
     };
     let mut gone = 0;
-    let mut done = first - 1;
     while let Some(from) = next(LOG, "id", done).await?.filter(|from| *from <= end) {
         let to = end.min(from + STRETCH - 1);
         let found: Vec<Named> = those()
