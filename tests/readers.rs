@@ -52,6 +52,7 @@ fn lock() -> Option<&'static str> {
 #[laravel::test]
 async fn the_log_in_everybodys_tabs_leaves_the_database_to_everybody_else() -> laravel::Result<()> {
     let Some(lock) = lock() else {
+        left_out("a test can't lock one table there and use the others");
         return Ok(());
     };
     let world = World::default();
@@ -103,6 +104,7 @@ async fn the_log_in_everybodys_tabs_leaves_the_database_to_everybody_else() -> l
 #[laravel::test]
 async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> laravel::Result<()> {
     let Some(lock) = lock() else {
+        left_out("a test can't lock one table there and use the others");
         return Ok(());
     };
     let world = World::default();
@@ -172,6 +174,7 @@ async fn sixteen_searches_at_once_leave_the_database_to_everybody_else() -> lara
 #[laravel::test]
 async fn an_answer_that_took_long_is_for_who_may_have_it_then() -> laravel::Result<()> {
     let Some(lock) = lock() else {
+        left_out("a test can't lock one table there and use the others");
         return Ok(());
     };
     let world = World::default();

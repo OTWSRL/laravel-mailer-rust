@@ -322,6 +322,7 @@ async fn a_mail_inside_a_transaction_goes_and_leaves_the_transaction_whole() -> 
         // Neither does a failure to read the settings take the caller's work with it. (On MySQL and
         // MariaDB a table that goes ends the test's own transaction, and a failure takes nothing.)
         if ["mysql", "mariadb"].contains(&database().0.as_str()) {
+            left_out("the part without the settings: a table that goes ends the test's own transaction there");
             return Ok(());
         }
         db::default_connection()?.schema().drop("mailer_settings").await?;

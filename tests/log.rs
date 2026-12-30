@@ -499,6 +499,7 @@ async fn a_log_that_cannot_be_written_fails_no_mail() -> laravel::Result<()> {
             assert!(!lines[0].to_lowercase().contains(said), "{lines:?}");
         }
         if ["mysql", "mariadb"].contains(&database().0.as_str()) {
+            left_out("the part inside a transaction: a table that goes ends the test's own there");
             return Ok(());
         }
         // Nor does it take the caller's work with it.

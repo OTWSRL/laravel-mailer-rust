@@ -69,7 +69,7 @@ fn a_service_that_breaks_down_prints_no_key() {
 #[laravel::test]
 async fn breaks_down() -> laravel::Result<()> {
     if !is_alone() {
-        left_out("`breaks_down`: the test above starts it in a process of its own, where it does its work.");
+        left_out("the test above starts it in a process of its own, where it does its work");
         return Ok(());
     }
     let world = World::default();
@@ -119,7 +119,7 @@ fn a_server_that_somebody_named_is_asked_without_a_proxy() {
 #[laravel::test]
 async fn asks_two_servers() -> laravel::Result<()> {
     if !is_alone() {
-        left_out("`asks_two_servers`: the test above starts it in a process of its own, where it does its work.");
+        left_out("the test above starts it in a process of its own, where it does its work");
         return Ok(());
     }
     let port = std::env::var("MAILER_TEST_INSIDE")?;

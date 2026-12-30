@@ -356,6 +356,7 @@ async fn whoever_stands_on_a_mail_twice_has_it_once() -> laravel::Result<()> {
 #[laravel::test]
 async fn inside_a_transaction_nobody_waits_for_a_queue_that_waits_for_them() -> laravel::Result<()> {
     if database().0 != "sqlite" {
+        left_out("a queue takes jobs there while a transaction goes on");
         return Ok(());
     }
     let _alone = alone().await;

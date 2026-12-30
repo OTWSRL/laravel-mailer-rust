@@ -852,7 +852,7 @@ async fn a_long_transaction_full_of_mails_holds_up_nobody() -> laravel::Result<(
 #[laravel::test]
 async fn a_change_of_the_settings_counts_inside_a_transaction_that_began_before() -> laravel::Result<()> {
     if database().0 == "sqlite" {
-        // Nobody can change anything there while a transaction writes.
+        left_out("nobody can change anything there while a transaction writes");
         return Ok(());
     }
     let world = World::default();
@@ -898,7 +898,10 @@ async fn a_log_that_is_locked_holds_a_mail_for_two_seconds() -> laravel::Result<
     let lock = match database().0.as_str() {
         "postgres" => "lock table mailer_log in access exclusive mode",
         "mysql" | "mariadb" => "lock tables mailer_log write",
-        _ => return Ok(()),
+        _ => {
+            left_out("a test can't lock one table there and use the others");
+            return Ok(());
+        }
     };
     let world = World::default();
     let app = apart(&world, "locked_log", |builder| builder).await;
@@ -931,7 +934,10 @@ async fn a_queue_that_is_locked_leaves_it_open_whether_the_rest_get_the_mail() -
     let lock = match database().0.as_str() {
         "postgres" => "lock table jobs in access exclusive mode",
         "mysql" | "mariadb" => "lock tables jobs write",
-        _ => return Ok(()),
+        _ => {
+            left_out("a test can't lock one table there and use the others");
+            return Ok(());
+        }
     };
     let world = World::default();
     world.state().answer = Some(|_, letter| {
@@ -1082,6 +1088,7 @@ fn what_ends_with_the_application_is_named_in_its_log() {
 #[laravel::test]
 async fn a_mail_and_the_clean_up_never_wait_for_each_other() -> laravel::Result<()> {
     if !["mysql", "mariadb"].contains(&database().0.as_str()) {
+        left_out("the room behind the last row is held on MySQL and MariaDB alone");
         return Ok(());
     }
     keep_the_log();
@@ -1136,6 +1143,7 @@ async fn a_mail_and_the_clean_up_never_wait_for_each_other() -> laravel::Result<
 #[laravel::test]
 async fn a_deletion_and_the_clean_up_never_wait_for_each_other() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out("one connection writes there at a time, so neither holds a row that the other waits for");
         return Ok(());
     }
     let world = World::default();
@@ -1191,6 +1199,7 @@ async fn a_deletion_and_the_clean_up_never_wait_for_each_other() -> laravel::Res
 #[laravel::test]
 async fn a_clean_up_that_has_to_wait_holds_the_log_for_ten_seconds() -> laravel::Result<()> {
     if !["mysql", "mariadb"].contains(&database().0.as_str()) {
+        left_out("the room of the newest entries is held on MySQL and MariaDB alone");
         return Ok(());
     }
     keep_the_log();
@@ -1301,7 +1310,10 @@ async fn settings_that_are_locked_are_waited_for_three_seconds_and_hold_no_conne
     let lock = match database().0.as_str() {
         "postgres" => "lock table mailer_settings in access exclusive mode",
         "mysql" | "mariadb" => "lock tables mailer_settings write",
-        _ => return Ok(()),
+        _ => {
+            left_out("a test can't lock one table there and use the others");
+            return Ok(());
+        }
     };
     let world = World::default();
     let app = apart(&world, "locked", |builder| builder).await;
@@ -1346,7 +1358,10 @@ async fn settings_that_are_locked_hold_no_transaction_that_sends_a_mail() -> lar
     let lock = match database().0.as_str() {
         "postgres" => "lock table mailer_settings in access exclusive mode",
         "mysql" | "mariadb" => "lock tables mailer_settings write",
-        _ => return Ok(()),
+        _ => {
+            left_out("a test can't lock one table there and use the others");
+            return Ok(());
+        }
     };
     let world = World::default();
     let app = apart(&world, "locked_inside", |builder| builder).await;

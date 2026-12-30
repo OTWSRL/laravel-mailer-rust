@@ -5,6 +5,7 @@
 pub mod post_office;
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -51,9 +52,26 @@ impl From<&Account> for laravel::mail::Address {
 
 otwdesign_admin::admin_user!(Account, new { staff: false });
 
-/// Says what a test leaves out where it runs now. It goes past `eprintln!`, of which nothing is seen when the test passes.
-pub fn left_out(what: &str) {
-    let _ = writeln!(std::io::stderr(), "Left out: {what}");
+/// Says that this test leaves something out on the database it runs on, and why.
+pub fn left_out(why: &str) {
+    says(&format!("Left out on {}", database().0), why);
+}
+
+/// Says that this test leaves something out for want of something on this machine.
+pub fn missing(why: &str) {
+    says("Missing here", why);
+}
+
+/// Says it on the error stream, and in the list that `./test-all.sh` shows at its end.
+fn says(what: &str, why: &str) {
+    let test = std::thread::current();
+    let line = format!("{what}: {}: {why}\n", test.name().unwrap_or("a test"));
+    // Not by `eprintln!`, of which nothing is seen when the test passes.
+    let _ = std::io::stderr().write_all(line.as_bytes());
+    if let Some(list) = std::env::var_os("MAILER_TEST_LEFT_OUT") {
+        let list = OpenOptions::new().create(true).append(true).open(list);
+        list.and_then(|mut list| list.write_all(line.as_bytes())).unwrap();
+    }
 }
 
 /// An account with the role `role`, or with none when `role` is empty.

@@ -750,7 +750,7 @@ async fn a_server_of_ones_own_is_asked_at_the_port_that_was_named_and_at_no_othe
             .await
             .is_none()
         {
-            left_out("a server of one's own by the name `files.localhost`, which this system doesn't know.");
+            missing("the system doesn't know the name `files.localhost`");
             return Ok(());
         }
         let ask = async |port: u16| {

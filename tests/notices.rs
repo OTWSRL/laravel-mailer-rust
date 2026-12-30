@@ -848,7 +848,7 @@ async fn a_change_by_an_address_that_looks_like_ones_own_was_somebody_elses() ->
             .update(values! { email: "\u{200b}ada@example.test" })
             .await;
         if another.is_err() && std::env::var("MAILER_TEST_DATABASE_URL").is_ok_and(|url| !url.starts_with("postgres")) {
-            // For MySQL and MariaDB it is Ada's, so nobody else can have it.
+            left_out("the address is Ada's there, so nobody else can have it");
             return Ok(());
         }
         another?;
@@ -1188,6 +1188,7 @@ async fn a_command_that_another_one_was_in_the_way_of_begins_again() -> laravel:
 #[laravel::test]
 async fn a_change_that_waited_for_another_is_the_newer_one() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out("one connection writes there at a time, so no change waits beside another");
         return Ok(());
     }
     let world = World::default();
@@ -1280,6 +1281,7 @@ async fn an_address_that_was_deleted_is_not_written_down_again() -> laravel::Res
 
     // With a change to the connection that is in use. On MySQL and MariaDB one sees them as they were when it began.
     if database().0 != "postgres" {
+        left_out("the part in which the connection in use is changed: another change isn't seen in it there");
         return Ok(());
     }
     app.scope(async || cy.assign_role("administrator").await).await?;
@@ -1310,6 +1312,7 @@ async fn an_address_that_was_deleted_is_not_written_down_again() -> laravel::Res
 #[laravel::test]
 async fn an_address_is_deleted_behind_a_look_that_has_begun() -> laravel::Result<()> {
     if database().0 == "sqlite" {
+        left_out("one connection writes there at a time, so no command waits for a look beside it");
         return Ok(());
     }
     let world = World::default();
