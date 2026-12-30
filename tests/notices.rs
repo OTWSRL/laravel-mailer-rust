@@ -1082,6 +1082,46 @@ async fn the_command_goes_by_what_was_saved_while_it_waited() -> laravel::Result
     Ok(())
 }
 
+/// The other way round: the form was sent before the command was through. It shows how the settings stood, and is out of
+/// date by now.
+#[laravel::test]
+async fn a_form_that_waited_for_the_command_is_out_of_date() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "own_first", with_the_key).await;
+    let ada = app.scope(async || account("Ada", "administrator").await).await?;
+    let (coop, barn) = app
+        .scope(async || Ok::<_, laravel::Error>((loft("Coop").await?, loft("Barn").await?)))
+        .await?;
+    let mut browser = Browser::of(&app, &ada).await;
+    // What the command finds is of three kinds, and it changes each.
+    for chosen in [
+        values! { main_id: coop, backup_id: None::<i64>, stopped: false },
+        values! { main_id: coop, backup_id: barn, stopped: false },
+        values! { main_id: None::<i64>, backup_id: None::<i64>, stopped: true },
+    ] {
+        app.scope(async || settings(chosen).await).await?;
+        let command = async || settings(values! { main_id: None::<i64>, backup_id: None::<i64>, stopped: false }).await;
+        while_it_is_held(&app, command, async || {
+            browser.save(SETTINGS, PASSWORD, &[("days", "40")]).await;
+        })
+        .await?;
+        app.scope(async || {
+            let row = || db::table("mailer_settings");
+            let main: Option<Option<i64>> = row().value("main_id").await?;
+            assert_eq!(main.flatten(), None);
+            assert_eq!(row().value::<bool>("stopped").await?, Some(false));
+            assert_eq!(row().value::<i64>("days").await?, Some(30));
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        let said = browser.notice(SETTINGS).await;
+        assert!(said.contains("changed after this form was opened"), "{said}");
+    }
+
+    Ok(())
+}
+
 /// Twice at the same moment, where the settings' row is gone: one of them puts it back and says so, and the other finds
 /// it.
 #[laravel::test]

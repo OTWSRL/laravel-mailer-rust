@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use laravel::db::{self, values};
+use laravel::db::{self, col, values};
 use laravel::prelude::*;
 use otwdesign_admin::{AdminUser, Asks, Field, Group, Invalid, Person, SettingsScreen, Values, When};
 
@@ -162,7 +162,11 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
             true => log::newest().await?.unwrap_or(0),
             false => new.kept_after,
         };
+        let held = &before.choices;
         let written = store::settings_row()
+            // The saves of the screens come one after another, and the command `mailer:own` in between: what it has
+            // changed since the settings were read stays.
+            .filter(col("main_id").eq(held.main) & col("backup_id").eq(held.backup) & col("stopped").eq(held.stopped))
             .update(values! {
                 main_id: new.main,
                 backup_id: new.backup,
@@ -178,6 +182,9 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
                 changed_at: now(),
             })
             .await?;
+        if written == 0 && !before.is_lost {
+            return Ok(Err(Invalid::stale()));
+        }
         if written == 0 {
             return Ok(Err(Invalid::form(
                 "Nothing was saved: the mail settings have no row in the database, and none could be written.",
