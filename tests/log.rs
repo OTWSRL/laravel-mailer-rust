@@ -1601,6 +1601,10 @@ async fn whoever_is_named_by_more_than_an_address_is_told_so() -> laravel::Resul
 
 /// A database that others read from may be a moment behind. What is deleted is looked for where it
 /// is written. Here the copy has the tables and none of the entries.
+///
+/// A mail may begin the clean-up, which goes on beside this test. So each look has a scope of its own: in the one the mails
+/// were sent in, everything is read where it is written while the clean-up changes something. And how many entries the
+/// command deleted itself says nothing, for the clean-up may have been the quicker of the two.
 #[laravel::test]
 async fn what_is_deleted_is_looked_for_where_it_is_written() -> laravel::Result<()> {
     let world = World::default();
@@ -1610,6 +1614,7 @@ async fn what_is_deleted_is_looked_for_where_it_is_written() -> laravel::Result<
             .with_env("DB_STICKY", "false")
     })
     .await;
+    let copied = async || app.scope(async || rows("mailer_log").await).await;
     let written = async || {
         app.scope(async || db::table("mailer_log").use_write_connection().count().await)
             .await
@@ -1618,14 +1623,13 @@ async fn what_is_deleted_is_looked_for_where_it_is_written() -> laravel::Result<
         coop().await?;
         send("One").await?;
         send("Two").await?;
-        assert_eq!(rows("mailer_log").await?, 0, "the copy is behind");
 
         Ok::<_, laravel::Error>(())
     })
     .await?;
+    assert_eq!(copied().await?, 0, "the copy is behind");
     assert_eq!(written().await?, 2);
-    let said = app.command("mailer:forget ada@example.test").await;
-    said.assert_error_output_contains("Deleted 2 entries");
+    app.command("mailer:forget ada@example.test").await.assert_successful();
     assert_eq!(written().await?, 0);
 
     app.scope(async || {

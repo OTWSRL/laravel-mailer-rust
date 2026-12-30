@@ -43,13 +43,14 @@ impl Queries {
     }
 
     /// What `work` comes to, and the statements it runs. Behind one mail in a hundred the log is cleaned up, which is
-    /// none of the mail's own: then it is counted once more.
+    /// none of the mail's own: then it is counted once more. The clean-up begins with the presses of people, and by the time
+    /// the mail is through it may have come no further.
     async fn of<T>(&self, mut work: impl AsyncFnMut() -> laravel::Result<T>) -> laravel::Result<(T, Vec<String>)> {
         loop {
             self.quiet().await;
             let done = work().await?;
             let ran = self.take();
-            if !ran.iter().any(|sql| sql.contains("mailer_forget")) {
+            if !ran.iter().any(|sql| sql.contains("mailer_presses")) {
                 return Ok((done, ran));
             }
         }
