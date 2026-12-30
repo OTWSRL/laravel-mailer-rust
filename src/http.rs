@@ -303,7 +303,7 @@ mod tests {
                     hosts_inside: String::new(),
                     instead_of: String::new(),
                     ca_file: String::new(),
-                    timezone: "UTC".to_owned(),
+                    timezone: String::new(),
                     contents_mb: 500,
                 });
             })

@@ -438,7 +438,7 @@ cargo run -- mailer:status
 | `MAILER_HOSTS_INSIDE` | Your own mail servers that aren't on the public internet, each with its port, with commas between them: `mail.corp:587,127.0.0.1:1025`. Only these are reached inside the network, and only to these may a password go unencrypted |
 | `MAILER_CA_FILE` | A file of certificates (PEM) that a mail server's certificate may be signed with, beside those the system trusts |
 | `MAILER_CONTENTS_MB` | 500 at first: how much of what emails said is kept, all of it together, where the settings ask for keeping it |
-| `MAILER_TIMEZONE` | The time zone the email screens show times in, `UTC` at first, such as `Europe/Rome` |
+| `MAILER_TIMEZONE` | The time zone the email screens show times in, such as `Europe/Rome`. Unset, it is the site's, which the admin's `ADMIN_TIMEZONE` names: `UTC` unless that is set |
 
 One that can't be read stops the application when it starts, and says which, and so does a `MAIL_MAILER` that names no
 mailer. No password belongs here: they are typed in the

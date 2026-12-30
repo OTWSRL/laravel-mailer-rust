@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use laravel::db::{self, col, values};
 use laravel::testing::prelude::*;
-use laravel::time::ToSpan;
+use laravel::time::{Timestamp, ToSpan};
 use otwdesign_mailer::{MANAGE_MAIL, READ_MAIL_LOG, RegistersMailer};
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
@@ -1164,6 +1164,48 @@ async fn the_log_is_listed_narrowed_and_searched() -> laravel::Result<()> {
         Ok(())
     })
     .await
+}
+
+/// The site's zone, the admin's, is this package's too, unless it is set to one of its own.
+#[laravel::test]
+async fn times_are_in_the_sites_zone_unless_this_package_has_its_own() -> laravel::Result<()> {
+    for (site, own, zone, time) in [
+        (None, None, "UTC", "2026/07/01 at 10:30 pm"),
+        (Some("Europe/Rome"), None, "Europe/Rome", "2026/07/02 at 12:30 am"),
+        (Some("Europe/Rome"), Some(""), "Europe/Rome", "2026/07/02 at 12:30 am"),
+        (
+            Some("Europe/Rome"),
+            Some("America/New_York"),
+            "America/New York",
+            "2026/07/01 at 6:30 pm",
+        ),
+    ] {
+        let world = World::default();
+        let set = [("ADMIN_TIMEZONE", site), ("MAILER_TIMEZONE", own)];
+        let app = set
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .fold(with(&world), |app, (name, value)| app.with_env(name, value))
+            .create();
+        app.scope(async || {
+            app.travel_to("2026-07-01T22:30:00Z".parse::<Timestamp>().unwrap());
+            choose(Some(loft("Coop").await?), None).await?;
+            send("A greeting").await?;
+            let ada = account("Ada", "administrator").await?;
+            let mut browser = Browser::of(&app, &ada).await;
+            let all = list(&mut browser, LOG).await;
+            assert_eq!(all[0][4], time, "{site:?}, {own:?}");
+            let page = browser.page(LOG).await.to_string();
+            assert!(page.contains(&format!("Times are in {zone}.")), "{page}");
+            let entry = browser.page(&format!("{LOG}/{}/card", entries().await?[0].id)).await;
+            assert!(entry.to_string().contains(time), "{entry}");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
 }
 
 /// Whoever may read the log and doesn't manage users learns who was sent a mail and whether it went,

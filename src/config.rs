@@ -40,8 +40,9 @@ pub struct MailerConfig {
     #[env("MAILER_KEEPS_NAME", default = false)]
     pub keeps_name: bool,
     /// The time zone the email screens show times in, by its name in the time zone database, such
-    /// as `Europe/Rome`.
-    #[env("MAILER_TIMEZONE", default = "UTC")]
+    /// as `Europe/Rome`. Empty, as it is unless it is set, it is the site's, which the admin's
+    /// `ADMIN_TIMEZONE` names.
+    #[env("MAILER_TIMEZONE", default = "")]
     pub timezone: String,
     /// How much of what emails say is kept, all of them together, in megabytes, where the settings ask
     /// for keeping it at all. Past it the oldest go first, and their entries stay.
@@ -333,10 +334,10 @@ pub(crate) fn problem(config: &Config) -> Option<String> {
     if let Err(problem) = servers(&settings.hosts_inside) {
         return Some(problem);
     }
-    if when::zone(&settings.timezone).is_none() {
+    if !settings.timezone.is_empty() && when::zone(&settings.timezone).is_none() {
         return Some(format!(
             "MAILER_TIMEZONE is `{}`, which is no time zone's name. Name one from the time zone database, such as \
-             Europe/Rome",
+             Europe/Rome, or leave it unset for the site's, which ADMIN_TIMEZONE names",
             settings.timezone
         ));
     }
