@@ -218,7 +218,8 @@ async fn what_a_mail_said_is_kept_once_somebody_switched_it_on() -> laravel::Res
             })
         );
         let letter = letter.expect("it can be sent again");
-        for piece in ["way", "unseen", "ada@", "Lovelace", "Order", "autumn"] {
+        // Three letters alone would be in one of four hundred letters by chance: it is encrypted.
+        for piece in ["<b>way", "unseen", "ada@", "Lovelace", "Order", "autumn"] {
             assert!(
                 !letter.contains(piece) && !letter.contains(&STANDARD.encode(piece)),
                 "{piece}"
