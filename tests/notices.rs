@@ -7,8 +7,9 @@ use common::*;
 use laravel::db::{self, col, values};
 use laravel::testing::prelude::*;
 use laravel::time::{Span, ToSpan};
-use serde_json::json;
+use serde_json::{Value, json};
 use spatie_permission::HasRoles;
+use tokio::sync::oneshot;
 
 const SETTINGS: &str = "/admin/settings/email";
 
@@ -82,6 +83,82 @@ async fn forget(app: &Application, who: &Account, address: &str, mut is_gone: im
         is_gone().await
     })
     .await;
+}
+
+/// Makes `change` in a transaction of its own and begins `other` before it is kept, which it is as soon as another
+/// transaction waits for what it holds.
+async fn while_it_is_held<T>(
+    app: &Application,
+    change: impl AsyncFnOnce() -> laravel::Result<()>,
+    other: impl AsyncFnOnce() -> T,
+) -> laravel::Result<T> {
+    while_it_is_held_by(
+        app,
+        change,
+        async || Ok(()),
+        async |_, free| {
+            drop(free);
+
+            other().await
+        },
+    )
+    .await
+}
+
+/// The same with `more` that is changed once one waits. `other` is told of that, and says when the change may be kept by
+/// letting go what it was given.
+async fn while_it_is_held_by<T>(
+    app: &Application,
+    change: impl AsyncFnOnce() -> laravel::Result<()>,
+    more: impl AsyncFnOnce() -> laravel::Result<()>,
+    other: impl AsyncFnOnce(oneshot::Receiver<()>, oneshot::Sender<()>) -> T,
+) -> laravel::Result<T> {
+    let (made, is_made) = oneshot::channel();
+    let (waits, one_waits) = oneshot::channel();
+    let (free, is_free) = oneshot::channel::<()>();
+    let holding = app.scope(async || {
+        db::transaction(async |_| {
+            change().await?;
+            let _ = made.send(());
+            until(async || is_waited_for().await.unwrap()).await;
+            let _ = waits.send(());
+            let _ = is_free.await;
+
+            more().await
+        })
+        .await
+    });
+    let other = async {
+        is_made.await.expect("it is made");
+
+        other(one_waits, free).await
+    };
+    let (held, other) = tokio::join!(holding, other);
+    held?;
+
+    Ok(other)
+}
+
+/// Whether another transaction waits for the one this is asked in. SQLite doesn't tell: there one waits before its first
+/// statement, and is given half a second to come to it.
+async fn is_waited_for() -> laravel::Result<bool> {
+    let (after, waiting) = match database().0.as_str() {
+        "sqlite" => (500, "select 1"),
+        "postgres" => (
+            0,
+            "select count(*) from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))",
+        ),
+        // The two look again no sooner than a tenth of a second after they were asked last.
+        _ => (
+            150,
+            "select count(*) from information_schema.innodb_trx one join information_schema.processlist theirs \
+             on theirs.id = one.trx_mysql_thread_id where one.trx_state = 'LOCK WAIT' and theirs.db = database()",
+        ),
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(after)).await;
+    let waiting: Option<i64> = db::default_connection()?.query(waiting).scalar().await?;
+
+    Ok(waiting.unwrap_or(0) > 0)
 }
 
 /// The newest change that somebody is owed a word of.
@@ -956,6 +1033,88 @@ async fn the_command_that_puts_the_own_mailer_back_is_told_as_well() -> laravel:
     // Nothing changes the second time.
     app.command("mailer:own").await.assert_successful();
     assert!(world.arrived().is_empty());
+
+    Ok(())
+}
+
+/// Somebody saves the settings as the command comes. It waits for them, and what they saved is what it puts back: the
+/// site has sent mail then, and the managers hear of it by the way that was chosen last.
+#[laravel::test]
+async fn the_command_goes_by_what_was_saved_while_it_waited() -> laravel::Result<()> {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Before {
+        NothingChosen,
+        Coop,
+        NoRow,
+    }
+
+    let world = World::default();
+    for before in [Before::NothingChosen, Before::Coop, Before::NoRow] {
+        let app = apart(&world, "own", with_the_key).await;
+        let barn = app
+            .scope(async || {
+                account("Ada", "administrator").await?;
+                let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+                match before {
+                    Before::NothingChosen => {}
+                    Before::Coop => settings(values! { main_id: coop, set_up: true }).await?,
+                    Before::NoRow => drop(db::table("mailer_settings").delete().await?),
+                }
+
+                Ok::<_, laravel::Error>(barn)
+            })
+            .await?;
+        let save = async || {
+            if before == Before::NoRow {
+                let row = values! { id: 1, main_id: barn, set_up: true };
+                return db::table("mailer_settings").insert(row).await.map(drop);
+            }
+
+            settings(values! { main_id: barn, set_up: true }).await
+        };
+        while_it_is_held(&app, save, async || app.command("mailer:own").await)
+            .await?
+            .assert_successful();
+
+        app.scope(async || {
+            let main: Option<Option<i64>> = db::table("mailer_settings").value("main_id").await?;
+            let was_set_up: Option<bool> = db::table("mailer_settings").value("set_up").await?;
+            assert_eq!((main.flatten(), was_set_up), (None, Some(true)), "{before:?}");
+            let ways: Vec<String> = db::table("mailer_changes").pluck("before").await?;
+            let ways: Vec<Value> = ways.iter().map(|way| serde_json::from_str(way).unwrap()).collect();
+            assert_eq!(ways.len(), 1, "{before:?}");
+            assert_eq!(ways[0]["choices"]["main"], json!(barn), "{before:?}");
+            assert_eq!(words(&world), [("Barn".to_owned(), "ada@example.test".to_owned())]);
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Twice at the same moment, where the settings' row is gone: one of them puts it back and says so, and the other finds
+/// it.
+#[laravel::test]
+async fn two_commands_at_once_put_the_row_back_once() -> laravel::Result<()> {
+    let world = World::default();
+    let app = apart(&world, "own_twice", with_the_key).await;
+    for times in 1..=20 {
+        app.scope(async || db::table("mailer_settings").delete().await).await?;
+        let (one, other) = tokio::join!(app.command("mailer:own"), app.command("mailer:own"));
+        one.assert_successful();
+        other.assert_successful();
+        app.scope(async || {
+            assert_eq!(
+                (rows("mailer_settings").await?, rows("mailer_changes").await?),
+                (1, times)
+            );
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
 
     Ok(())
 }

@@ -285,13 +285,36 @@ pub(crate) async fn shown() -> laravel::Result<State> {
     Ok(read(None).await?.unwrap_or_else(State::lost))
 }
 
-/// Puts the settings' row back where there is none.
-pub(crate) async fn put_back() -> laravel::Result<()> {
-    db::table(SETTINGS)
+/// Puts the settings' row back where there is none, and says whether there was none.
+pub(crate) async fn put_back() -> laravel::Result<bool> {
+    let written = db::table(SETTINGS)
         .insert_or_ignore(vec![values! { id: ROW, set_up: true }])
         .await?;
 
-    Ok(())
+    Ok(written > 0)
+}
+
+/// Holds the settings' row until the caller's transaction ends, once nobody else does, and says whether there is one.
+///
+/// What is read before this may be old by the time it is written back. On MySQL and MariaDB that goes for what is read
+/// after it too, where the transaction read anything before: they show it everything as it was then.
+pub(crate) async fn hold() -> laravel::Result<bool> {
+    let row: Option<i64> = settings_row().lock_for_update().value("id").await?;
+
+    Ok(row.is_some())
+}
+
+/// The settings behind [`hold`]. Their row is put back where there was none, which is looked up before, with nothing held:
+/// on MySQL and MariaDB two who ask to hold a row that isn't there keep each other from writing it.
+pub(crate) async fn held(is_there: bool) -> laravel::Result<State> {
+    if !is_there && put_back().await? {
+        return Ok(State::lost());
+    }
+    if !hold().await? {
+        return Err(laravel::Error::msg(LOST));
+    }
+
+    shown().await
 }
 
 async fn read(also: Option<i64>) -> laravel::Result<Option<State>> {

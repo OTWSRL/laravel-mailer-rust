@@ -233,7 +233,7 @@ trap drop_copies EXIT
 trap 'exit 130' INT TERM
 drop_copies
 # The tests' `apart` (tests/common/mod.rs) names them.
-apart="mailer_second_look mailer_waiting_entries mailer_locked_inside mailer_behind mailer_behind_copy mailer_beside mailer_held mailer_locked mailer_locked_log mailer_readers mailer_snapshot mailer_tabs mailer_late mailer_crossed mailer_transaction mailer_version mailer_word mailer_one_word mailer_no_roles mailer_patient mailer_ended"
+apart="mailer_second_look mailer_waiting_entries mailer_locked_inside mailer_behind mailer_behind_copy mailer_beside mailer_held mailer_locked mailer_locked_log mailer_readers mailer_snapshot mailer_tabs mailer_late mailer_crossed mailer_transaction mailer_version mailer_word mailer_one_word mailer_no_roles mailer_patient mailer_ended mailer_own mailer_own_twice"
 for server in $servers; do
     for database in mailer_tests mailer_e2e $apart; do
         case "$server" in

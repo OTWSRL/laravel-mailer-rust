@@ -97,7 +97,8 @@ const TELLS: u64 = 20;
 
 impl<U: AdminUser> Command for Own<U> {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
-        let set_up = transaction_within(HOLDS, async |_| put_back::<U>().await).await?;
+        let is_there = store::settings_row().exists().await?;
+        let set_up = transaction_within(HOLDS, async |_| put_back::<U>(is_there).await).await?;
         tracing::info!("Email: the application's own mailer was put back from the console");
         match tokio::time::timeout(Duration::from_secs(TELLS), notice::tell_all()).await {
             Ok(Ok(_)) | Err(_) => {}
@@ -137,12 +138,10 @@ impl<U: AdminUser> Command for Own<U> {
 }
 
 /// Takes the connections and the stop out of the settings, and writes down that the managers have to hear of
-/// it. Says whether the site ever had a connection.
-async fn put_back<U: AdminUser>() -> laravel::Result<bool> {
-    let before = store::shown().await?;
-    if before.is_lost {
-        store::put_back().await?;
-    }
+/// it. Says whether the site ever had a connection. Whether the settings have a row is asked before.
+async fn put_back<U: AdminUser>(is_there: bool) -> laravel::Result<bool> {
+    // Whoever saves them at this moment is waited for, and what they saved counts.
+    let before = store::held(is_there).await?;
     let set_up = before.was_set_up();
     store::settings_row()
         .update(values! {
