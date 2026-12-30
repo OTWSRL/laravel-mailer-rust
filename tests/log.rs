@@ -2,8 +2,8 @@
 
 mod common;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -858,6 +858,18 @@ async fn the_newest_that_fit_stay_and_no_other() -> laravel::Result<()> {
     Ok(())
 }
 
+/// Does all of `work`, that of another copy of the application, while this one stands still.
+fn meanwhile(work: impl AsyncFnOnce() -> laravel::Result<()> + Send + 'static) {
+    let whole = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(work()).unwrap();
+    });
+    whole.join().unwrap();
+}
+
 /// Each copy of the application cleans up by itself, at the same time every night, and behind a mail now and then. Whatever
 /// the one has weighed, the other may delete before the first does. Here the other goes through from its beginning to its end
 /// before each statement in turn that the one has about what mails said.
@@ -874,20 +886,12 @@ async fn two_clean_ups_at_once_leave_all_that_fits() -> laravel::Result<()> {
             if !query.sql.contains("mailer_contents") || left.fetch_sub(1, Ordering::Relaxed) != 0 {
                 return Ok(());
             }
-            let world = world.clone();
-            let whole = std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                runtime.block_on(async {
-                    let other = another(&world, "twice", build);
-                    other.command("mailer:clean").await.assert_successful();
-                    // And a mail is sent meanwhile.
-                    other.scope(async || weighed(&[(601, 5_000)]).await).await.unwrap();
-                });
+            let other = another(&world, "twice", build);
+            meanwhile(async move || {
+                other.command("mailer:clean").await.assert_successful();
+                // And a mail is sent.
+                other.scope(async || weighed(&[(601, 5_000)]).await).await
             });
-            whole.join().unwrap();
 
             Ok(())
         });
@@ -919,6 +923,103 @@ async fn two_clean_ups_at_once_leave_all_that_fits() -> laravel::Result<()> {
         met += 1;
     }
     assert!(met >= 6, "the two met {met} times: once more for each statement");
+
+    Ok(())
+}
+
+/// Somebody switches the keeping `on` or off in the settings, right before a clean-up reads them or right after it, and what
+/// two mails said is there already. Gives what is kept after that clean-up, and the application to go on with.
+async fn switched(world: &World, on: bool, right_after: bool) -> laravel::Result<(Application, Vec<String>)> {
+    let name = if on { "switched_on" } else { "switched_off" };
+    // Two copies of one application have one key.
+    let build =
+        |site: ApplicationBuilder| site.with_env("APP_KEY", "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=");
+    let app = apart(world, name, build).await;
+    app.scope(async || {
+        coop().await?;
+        settings(values! { keeps_content: !on }).await?;
+        aged(2, 1, true).await?;
+        let other = Mutex::new(Some(another(world, name, build)));
+        let are_read = AtomicBool::new(false);
+        db::manager().before_executing(move |query| {
+            let reads_them = query.sql.starts_with("select") && query.sql.contains("kept_after");
+            let is_now = if right_after {
+                are_read.load(Ordering::Relaxed)
+            } else {
+                reads_them
+            };
+            are_read.fetch_or(reads_them, Ordering::Relaxed);
+            let other = if is_now { other.lock().unwrap().take() } else { None };
+            if let Some(other) = other {
+                meanwhile(async move || {
+                    other
+                        .scope(async || {
+                            if !on {
+                                send("In between").await?;
+                                return settings(values! { keeps_content: false }).await;
+                            }
+                            // As the screen saves them.
+                            let newest: Option<i64> = db::table("mailer_log").max("id").await?;
+                            settings(values! { keeps_content: true, kept_after: newest }).await?;
+                            send("In between").await.map(drop)
+                        })
+                        .await
+                });
+            }
+
+            Ok(())
+        });
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.command("mailer:clean").await.assert_successful();
+    assert_eq!(
+        world.brought_by(),
+        ["Coop"],
+        "nobody switched it while the clean-up ran"
+    );
+    let kept = kept_of(&app).await?;
+
+    Ok((app, kept))
+}
+
+/// The subjects of the mails of which it is still kept what they said. An [`aged`] one has none.
+async fn kept_of(app: &Application) -> laravel::Result<Vec<String>> {
+    app.scope(async || {
+        let kept = still_kept().await?;
+        let of_them = entries().await?.into_iter().filter(|entry| kept.contains(&entry.id));
+
+        Ok(of_them.map(|entry| entry.subject.unwrap_or_default()).collect())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn what_a_mail_said_since_keeping_was_switched_on_stays() -> laravel::Result<()> {
+    for right_after in [false, true] {
+        let (_, kept) = switched(&World::default(), true, right_after).await?;
+        assert_eq!(
+            kept,
+            ["In between"],
+            "switched on right after the settings were read: {right_after}"
+        );
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn nothing_is_kept_once_keeping_was_switched_off() -> laravel::Result<()> {
+    for right_after in [false, true] {
+        let (app, _) = switched(&World::default(), false, right_after).await?;
+        app.command("mailer:clean").await.assert_successful();
+        let kept = kept_of(&app).await?;
+        assert!(
+            kept.is_empty(),
+            "switched off right after the settings were read: {right_after}, {kept:?}"
+        );
+    }
 
     Ok(())
 }

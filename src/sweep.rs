@@ -133,6 +133,9 @@ pub(crate) async fn sweep() -> laravel::Result<u64> {
     }
     .await;
     let forgotten = forget_all().await?;
+    // Asked for before the settings are read: somebody may switch the keeping on after that, and what a mail says that is sent
+    // from then on stays. It has a higher number.
+    let newest = log::newest().await?.unwrap_or(0);
     let choices = store::state(None).await?.choices;
     let old = now() - (choices.days.clamp(1, store::MOST_DAYS) * 24).hours();
     let end = newest_before(old).await?.unwrap_or(0).max(choices.cleared_to);
@@ -141,7 +144,7 @@ pub(crate) async fn sweep() -> laravel::Result<u64> {
     let up_to = if choices.keeps_content {
         choices.kept_after
     } else {
-        log::newest().await?.unwrap_or(0)
+        newest
     };
     forget_contents(up_to).await?;
     if choices.keeps_content {
