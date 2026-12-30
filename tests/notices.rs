@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use laravel::db::{self, col, values};
 use laravel::testing::prelude::*;
-use laravel::time::{Span, ToSpan};
+use laravel::time::{Span, Timestamp, ToSpan};
 use serde_json::{Value, json};
 use spatie_permission::HasRoles;
 use tokio::sync::oneshot;
@@ -35,14 +35,21 @@ async fn is_busy() -> laravel::Result<bool> {
     let Some(newest) = newest().await? else {
         return Ok(false);
     };
+    let lately = laravel::now().timestamp() - (30 * 24).hours();
+    let owed: Vec<(i64, Timestamp)> = db::table("mailer_managers")
+        .filter(col("told").lt(newest) & col("seen_at").gt(lately))
+        .select(["tries", "next_at"])
+        .get()
+        .await?;
+    // The clock is read after the rows. Whoever has one of them in hand read it before they wrote the row, so their three
+    // minutes end within three from now, however long the database took. With a clock from before the question, somebody
+    // who was taken in hand meanwhile would have theirs a moment longer than that, and pass for one who was put off.
     let now = laravel::now().timestamp();
-    let is_in_hand = col("tries").gt(0) & col("next_at").gt(now + 2.minutes()) & col("next_at").le(now + 3.minutes());
+    let is_in_hand = |until: Timestamp| until > now + 2.minutes() && until <= now + 3.minutes();
 
-    db::table("mailer_managers")
-        .filter(col("told").lt(newest) & col("seen_at").gt(now - (30 * 24).hours()))
-        .filter(col("next_at").le(now) | is_in_hand)
-        .exists()
-        .await
+    Ok(owed
+        .into_iter()
+        .any(|(tries, next_at)| next_at <= now || tries > 0 && is_in_hand(next_at)))
 }
 
 /// The words that arrived since the last look: by whom, and to whom, in the order of the addresses.
