@@ -58,6 +58,8 @@ pub struct Office {
     pub here: (usize, usize),
     /// How long it takes over each mail.
     pub pace: Duration,
+    /// How many mails it is at, each for its [`pace`](Self::pace), and the most it was at together.
+    pub at_work: (usize, usize),
     /// How many recipients it takes in one mail.
     pub most: Option<usize>,
     /// The addresses there is nobody at.
@@ -361,10 +363,17 @@ impl Talk {
             }
         }
         mime.truncate(mime.len() - 3);
-        let pace = held(&self.office).pace;
+        let pace = {
+            let mut office = held(&self.office);
+            office.at_work.0 += 1;
+            office.at_work.1 = office.at_work.1.max(office.at_work.0);
+
+            office.pace
+        };
         tokio::time::sleep(pace).await;
         let refused = {
-            let office = held(&self.office);
+            let mut office = held(&self.office);
+            office.at_work.0 -= 1;
 
             office.refuses_from.filter(|(nth, _)| office.taken.len() + 1 >= *nth)
         };

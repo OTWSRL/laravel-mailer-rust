@@ -893,22 +893,17 @@ async fn nobody_rests_for_an_address_at_which_a_server_ends_the_call() -> larave
         for answer in ["421 4.7.0 come back later\r\n", "432 4.7.12 come back later\r\n"] {
             office.state().ends_at = [("stranger@example.test", answer)].into();
             let strange = mail::to("stranger@example.test").send(note("A question"));
-            let order = async {
+            let orders = async {
                 sleep(Duration::from_millis(250)).await;
-                let began = Instant::now();
-                let (one, other) = tokio::join!(send("An order"), send("Another"));
-                one?;
-                other?;
 
-                Ok::<_, laravel::Error>(began.elapsed())
+                tokio::join!(send("An order"), send("Another"))
             };
-            let (strange, order) = tokio::join!(strange, order);
+            let (strange, (one, other)) = tokio::join!(strange, orders);
             assert!(strange.is_err());
-            let took = order?;
-            assert!(
-                took < Duration::from_millis(1_000),
-                "{answer}: the orders took {took:?}"
-            );
+            one?;
+            other?;
+            let together = std::mem::take(&mut office.state().at_work.1);
+            assert_eq!(together, 2, "{answer}: one order waited for the other");
             // Nor does the one mail call the server again and again. It asks once more, and leaves the rest to the queue.
             assert_eq!(std::mem::take(&mut office.state().calls), 4, "{answer}");
         }
