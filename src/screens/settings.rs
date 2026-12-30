@@ -163,10 +163,12 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
             false => new.kept_after,
         };
         let held = &before.choices;
-        let written = store::settings_row()
-            // The saves of the screens come one after another, and the command `mailer:own` in between: what it has
-            // changed since the settings were read stays.
-            .filter(col("main_id").eq(held.main) & col("backup_id").eq(held.backup) & col("stopped").eq(held.stopped))
+        // The saves of the screens come one after another, and the command `mailer:own` in between: what it has changed
+        // since the settings were read stays.
+        let as_read = store::settings_row()
+            .filter(col("main_id").eq(held.main) & col("backup_id").eq(held.backup) & col("stopped").eq(held.stopped));
+        let written = as_read
+            .clone()
             .update(values! {
                 main_id: new.main,
                 backup_id: new.backup,
@@ -182,10 +184,13 @@ impl<U: AdminUser> SettingsScreen for Settings<U> {
                 changed_at: now(),
             })
             .await?;
-        if written == 0 && !before.is_lost {
+        // MySQL and MariaDB count no row that has these values already: the same settings, saved twice within a second. It is
+        // asked for with a lock, since without one they show it as it was when the transaction began.
+        let is_saved = written > 0 || as_read.lock_for_update().value::<i64>("id").await?.is_some();
+        if !is_saved && !before.is_lost {
             return Ok(Err(Invalid::stale()));
         }
-        if written == 0 {
+        if !is_saved {
             return Ok(Err(Invalid::form(
                 "Nothing was saved: the mail settings have no row in the database, and none could be written.",
             )));

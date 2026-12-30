@@ -1031,6 +1031,36 @@ async fn everybody_who_manages_users_is_told_and_switching_mail_off_first_hides_
     .await
 }
 
+/// The same settings twice within a second: the button was pressed twice, or pressed in two tabs. MySQL and MariaDB count
+/// no row then, since the second save finds each value as it writes it, the time in whole seconds too.
+#[laravel::test]
+async fn settings_that_stand_as_they_are_saved_are_saved() -> laravel::Result<()> {
+    let world = World::default();
+    let app = with(&world).create();
+    app.scope(async || {
+        let ada = account("Ada", "administrator").await?;
+        let (coop, barn) = (loft("Coop").await?, loft("Barn").await?);
+        for (main, backup, stopped) in [
+            (None, None, false),
+            (Some(coop), None, true),
+            (Some(coop), Some(barn), false),
+        ] {
+            settings(values! { main_id: main, backup_id: backup, stopped: stopped }).await?;
+            app.freeze_second();
+            let mut browser = Browser::of(&app, &ada).await;
+            for press in ["the first", "the second"] {
+                browser.save(SETTINGS, PASSWORD, &[("days", "40")]).await;
+                assert_eq!(said(browser.last()), "", "{press}");
+                assert_eq!(browser.notice(SETTINGS).await, "Settings saved.", "{press}");
+            }
+            app.travel_back();
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 /// Whoever changes where mail goes could have the site's own contact form send all it can beside it. And
 /// whoever mends a connection beside such a crowd sees whether it works.
 #[laravel::test]
