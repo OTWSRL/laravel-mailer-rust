@@ -56,6 +56,16 @@ cargo run -- admin:install    # the capabilities manage_mail and read_mail_log, 
 - **Every database the framework runs on is supported:** PostgreSQL, MySQL (the framework asks for 8.0.19), MariaDB (for 10.6:
   its `upsert` fails on an earlier one) and SQLite.
 
+## Upgrading from 0.1
+
+- **`MAILER_TIMEZONE` is empty unless it is set, and then the site's zone counts,** the admin's `ADMIN_TIMEZONE`, which is UTC
+  unless it is set. A site that sets `MAILER_TIMEZONE` goes on by it.
+- **For whoever wrote a service of their own: a client from `http::client_to(url)` asks nothing but what its rule allows.** Until now it
+  judged `url` alone, and asked any other address too. Get a client for each address.
+- **`MAILER_HOSTS_INSIDE` counts as it did,** and so do the networks that the site names in the admin's `ADMIN_NETWORKS_INSIDE`
+  now.
+- No table changes.
+
 ## The first connection
 
 In the admin, somebody who manages users:
