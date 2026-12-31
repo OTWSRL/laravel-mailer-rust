@@ -2883,7 +2883,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "otwdesign-laravel-admin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "form_urlencoded",
  "hmac",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "otwdesign-laravel-mailer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
