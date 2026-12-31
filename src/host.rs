@@ -14,6 +14,7 @@
 use std::net::SocketAddr;
 
 use otwdesign_admin::outside;
+/// The admin's own question, for the field a mail server's name is typed into.
 pub use otwdesign_admin::outside::is_public_name;
 
 use crate::config;

@@ -285,7 +285,7 @@ impl Failure {
         Self::of(End::NotKnown, why)
     }
 
-    /// The same with the service's number for it behind the reason, and what kind of number that is: `"HTTP"` and
+    /// Puts the service's number for the failure behind the reason, and what kind of number that is: `"HTTP"` and
     /// 422. One more goes beside the first.
     #[must_use]
     pub fn numbered(mut self, kind: &'static str, number: u16) -> Self {
