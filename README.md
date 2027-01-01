@@ -23,8 +23,8 @@ Add the crate beside the admin:
 
 ```toml
 [dependencies]
-otwdesign-laravel-admin = "0.3"
-otwdesign-laravel-mailer = "0.2"
+otwdesign-laravel-admin = "0.4"
+otwdesign-laravel-mailer = "0.3"
 ```
 
 Register the provider after the admin's own, naming the same user type:
@@ -55,6 +55,12 @@ cargo run -- admin:install    # the capabilities manage_mail and read_mail_log, 
 - **Until the migrations have run** the application's mail goes as it went before, and the log says so with each one.
 - **Every database the framework runs on is supported:** PostgreSQL, MySQL (the framework asks for 8.0.19), MariaDB (for 10.6:
   its `upsert` fails on an earlier one) and SQLite.
+
+## Upgrading from 0.2
+
+- **It needs the admin's 0.4.** Change the lines of all the admin's packages in your `Cargo.toml` at once: each is made for one
+  version of the admin.
+- Nothing else changes: no table, no setting and no screen.
 
 ## Upgrading from 0.1
 
