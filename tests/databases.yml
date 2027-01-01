@@ -51,11 +51,38 @@ services:
       interval: 1s
       retries: 90
 
+  # The oldest MySQL the framework runs on. Its image is made for this one kind of processor: another translates it, and is
+  # slower to start it.
+  mysql80:
+    image: mysql:8.0.19
+    platform: linux/amd64
+    command: ["--performance-schema=OFF"]
+    environment:
+      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+    ports: ["127.0.0.1:33994:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysql", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
+      interval: 1s
+      retries: 180
+
   mariadb:
     image: mariadb:11.4
     environment:
       MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
     ports: ["127.0.0.1:33992:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mariadb", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
+      interval: 1s
+      retries: 90
+
+  # The oldest MariaDB the framework runs on.
+  mariadb106:
+    image: mariadb:10.6
+    environment:
+      MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+    ports: ["127.0.0.1:33993:3306"]
     tmpfs: [/var/lib/mysql]
     healthcheck:
       test: ["CMD", "mariadb", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]

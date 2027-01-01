@@ -8,22 +8,24 @@
 # check before a release.
 #
 # ./test-all.sh --part <part> runs one of the parts the whole is in, for where a run may take only so
-# long: rust, postgres, mysql, mariadb and browsers. The three in the middle are the Rust tests and the
-# races on that server, and rust is what else isn't a browser's. It is the whole only when every one has
-# passed on one commit, which is what the last line of each names. `parts_of` below says which step is in
-# which, and `servers_of` which servers a part asks for. On GitHub each is a job of its own.
+# long: rust, postgres, mysql, mysql80, mariadb, mariadb106 and browsers. postgres, mysql and mariadb are the Rust tests
+# and the races on that server, mysql80 and mariadb106 are the Rust tests on the oldest MySQL and the oldest MariaDB, and
+# rust is what else isn't a browser's. It is the whole only when every one has passed on one commit, which is what the last
+# line of each names. `parts_of` below says which step is in which, and `servers_of` which servers a part asks for. On
+# GitHub each is a job of its own.
 #
 # The whole script then checks the package and the example site with the oldest Rust that Cargo.toml promises
 # (tests/oldest-rust.sh), which has to be installed: without it the script stops and says how.
 #
-# It runs the Rust tests and the races on PostgreSQL, MySQL and MariaDB, those Rust tests
-# on PostgreSQL 11 too that go by what the server does, and the browser tests in Chromium, Firefox and WebKit.
+# It runs the Rust tests and the races on PostgreSQL, MySQL and MariaDB, the Rust tests on MySQL 8.0.19 and MariaDB 10.6
+# too, the oldest the framework runs on, those of them on PostgreSQL 11 that go by what the server does, and the browser
+# tests in Chromium, Firefox and WebKit.
 #
 # What it uses, and what it starts and removes:
-# - The four servers of tests/databases.yml, the Compose project `mailer-tests`: PostgreSQL on 54991 and its
-#   version 11 on 54992, MySQL on 33991 and MariaDB on 33992, on this machine's own address. They have to be running: this
-#   script says how to start them, and never starts, stops or removes one. On them it makes and drops
-#   only its own databases: mailer_tests, mailer_e2e, one more for each test that needs several connections
+# - The servers of tests/databases.yml, the Compose project `mailer-tests`: PostgreSQL on 54991 and its
+#   version 11 on 54992, MySQL on 33991 and 8.0.19 on 33994, MariaDB on 33992 and 10.6 on 33993, on this machine's own
+#   address. They have to be running: this script says how to start them, and never starts, stops or removes one. On
+#   them it makes and drops only its own databases: mailer_tests, mailer_e2e, one more for each test that needs several connections
 #   at once (their names are in `apart` below), and the copies of the first that the framework makes for
 #   tests running at once.
 # - The example site on 127.0.0.1:8991 and 8992, which tests/races.sh and the browser tests start
@@ -39,7 +41,7 @@ cd "$(dirname "$0")"
 # script that has set a trap, and that would look like a run that passed.
 for script in test-all.sh tests/*.sh; do sh -n "$script"; done
 # Each of them is run with --part, and together they are the whole.
-PARTS='rust postgres mysql mariadb browsers'
+PARTS='rust postgres mysql mysql80 mariadb mariadb106 browsers'
 usage() {
     echo "usage: ./test-all.sh [--quick | --part $(printf '%s' "$PARTS" | tr ' ' '|')]" >&2
     exit 2
@@ -65,10 +67,12 @@ parts_of() {
     case "$1" in
         "The start script takes a server's name and no address" | \
             "The lock file holds one version of the framework") echo "$PARTS" ;;
-        "The servers: PostgreSQL, MySQL and MariaDB") echo "rust postgres mysql mariadb" ;;
+        "The servers: PostgreSQL, MySQL and MariaDB") echo "rust postgres mysql mysql80 mariadb mariadb106" ;;
         "Rust tests on postgres" | "Two copies at the same moment, on postgres") echo postgres ;;
         "Rust tests on mysql" | "Two copies at the same moment, on mysql") echo mysql ;;
         "Rust tests on mariadb" | "Two copies at the same moment, on mariadb") echo mariadb ;;
+        "Rust tests on MySQL 8.0.19") echo mysql80 ;;
+        "Rust tests on MariaDB 10.6") echo mariadb106 ;;
         # On SQLite, and on a server that has no part of its own.
         "Rust: format, lint" | \
             "The oldest Rust that Cargo.toml promises" | \
@@ -82,11 +86,11 @@ parts_of() {
 # The servers of tests/databases.yml that a part asks for. The whole asks for all of them.
 servers_of() {
     case "$1" in
-        postgres | mysql | mariadb) echo "$1" ;;
+        postgres | mysql | mysql80 | mariadb | mariadb106) echo "$1" ;;
         rust) echo postgres11 ;;
         # They run on SQLite.
         browsers) ;;
-        '') echo "postgres postgres11 mysql mariadb" ;;
+        '') echo "postgres postgres11 mysql mysql80 mariadb mariadb106" ;;
     esac
 }
 in_a_part() {
@@ -218,7 +222,9 @@ ports_of() {
         postgres) echo "5432 54991" ;;
         postgres11) echo "5432 54992" ;;
         mysql) echo "3306 33991" ;;
+        mysql80) echo "3306 33994" ;;
         mariadb) echo "3306 33992" ;;
+        mariadb106) echo "3306 33993" ;;
     esac
 }
 for server in $servers; do
@@ -240,7 +246,9 @@ done
 postgres() { docker exec mailer-tests-postgres-1 psql -U postgres "$@"; }
 postgres11() { docker exec mailer-tests-postgres11-1 psql -U postgres "$@"; }
 mysql() { docker exec mailer-tests-mysql-1 mysql -uroot "$@"; }
+mysql80() { docker exec mailer-tests-mysql80-1 mysql -uroot "$@"; }
 mariadb() { docker exec mailer-tests-mariadb-1 mariadb -uroot "$@"; }
+mariadb106() { docker exec mailer-tests-mariadb106-1 mariadb -uroot "$@"; }
 # The copies of the tests' database that the framework makes, by the names it gives them.
 drop_copies() {
     for server in $servers; do
@@ -276,11 +284,42 @@ for server in $servers; do
     done
 done
 
+# How a server stands, and since when: the same before a step and after it, unless the server ended in between.
+stands() { docker inspect --format '{{.State.Status}} since {{.State.StartedAt}}' "mailer-tests-$1-1" 2>/dev/null || true; }
+# Stops the script if <server> doesn't stand as it did, with that as the reason and the server's last words. What was asked
+# of it from then on says only that a connection was lost, or refused. After a step that failed it is given a moment: a
+# server writes its last words before it is gone.
+still_stands() {
+    [ "$3" -eq 0 ] || sleep 3
+    [ "$(stands "$1")" != "$2" ] || return 0
+    echo >&2
+    docker logs --tail 60 "mailer-tests-$1-1" >&2 || true
+    echo "The server mailer-tests-$1-1 ended while this step ran, and that is why the step failed. Above are its last words." >&2
+    exit 1
+}
+# Runs what asks a server: <server> <command..>. It ends as the command does, unless the server ended.
+asks() {
+    asked=$1
+    shift
+    began=$(stands "$asked")
+    status=0
+    "$@" || status=$?
+    still_stands "$asked" "$began" "$status"
+    return "$status"
+}
+# The Rust tests on one server: <server> <its address> <what cargo is told besides>.
+tests_on() {
+    on=$1
+    address=$2
+    shift 2
+    asks "$on" env MAILER_TEST_DATABASE_URL="$address/mailer_tests" cargo test --locked "$@"
+}
+
 while IFS='|' read -r name url <&3; do
     step "Rust tests on $name"
-    if here; then MAILER_TEST_DATABASE_URL="$url/mailer_tests" cargo test --locked; fi
+    if here; then tests_on "$name" "$url"; fi
     step "Two copies at the same moment, on $name"
-    if here; then ./tests/races.sh "$name"; fi
+    if here; then asks "$name" ./tests/races.sh "$name"; fi
 done 3<<LIST
 postgres|postgres://postgres@127.0.0.1:54991
 mysql|mysql://root@127.0.0.1:33991
@@ -290,9 +329,15 @@ LIST
 # With --workspace they are the programs that the tests on SQLite were built as.
 step "The log, its clean-up and the word to the managers, on PostgreSQL 11"
 if here; then
-    MAILER_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54992/mailer_tests \
-        cargo test --workspace --locked --test alone --test log --test notices --test promises --test queries
+    tests_on postgres11 postgres://postgres@127.0.0.1:54992 \
+        --workspace --test alone --test log --test notices --test promises --test queries
 fi
+
+step "Rust tests on MySQL 8.0.19"
+if here; then tests_on mysql80 mysql://root@127.0.0.1:33994; fi
+
+step "Rust tests on MariaDB 10.6"
+if here; then tests_on mariadb106 mariadb://root@127.0.0.1:33993; fi
 
 step "Browser tests in Chromium, Firefox and WebKit"
 if here; then

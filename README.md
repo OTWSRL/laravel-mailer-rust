@@ -617,11 +617,12 @@ The repository is cloned beside `laravel-admin-rust`, which `Cargo.toml` names b
 ```
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests and the races on PostgreSQL, MySQL and
-MariaDB, the tests of the log, its clean-up and the word to the managers on PostgreSQL 11 too, the oldest version the
-crate was run on, and the browser tests (`e2e/`) in Chromium, Firefox and WebKit. It needs Node, the three browsers
-(`npm ci && npx playwright install chromium firefox webkit`), the oldest Rust that `Cargo.toml` promises beside the
-newest (`tests/oldest-rust.sh` checks the package with it, and says how it is installed) and four servers, which it never
-starts or removes:
+MariaDB, the Rust tests on MySQL 8.0.19 and MariaDB 10.6 too, those of the log, its clean-up and the word to the managers on
+PostgreSQL 11 (the oldest versions the crate was run on), and the browser tests (`e2e/`) in Chromium, Firefox and WebKit. If
+a server ends in the middle of a step, the script says so as its reason, with the server's last words. It needs Node, the
+three browsers (`npm ci && npx playwright install chromium firefox webkit`), the oldest Rust that `Cargo.toml` promises
+beside the newest (`tests/oldest-rust.sh` checks the package with it, and says how it is installed) and six servers, which
+it never starts or removes. The image of MySQL 8.0.19 is for `amd64` alone; on another processor Docker has to translate it:
 
 ```sh
 docker compose -p mailer-tests -f tests/databases.yml up -d --wait
